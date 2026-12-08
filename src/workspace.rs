@@ -1,40 +1,47 @@
 use std::{cell::RefCell, rc::Rc, thread};
 
 use tokio::sync::{mpsc, oneshot, watch};
-use uuid::Uuid;
 
 mod projects;
+mod sections;
+mod writing;
+mod writing_blocks;
+mod writing_ui;
 use projects::Projects;
+use sections::SectionTree;
+
+use writing_ui::WritingState;
+pub(crate) use writing_ui::bind_keys as bind_writing_keys;
 
 use gpui_kit::{
-    AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, PromptLevel, Render, ScrollStrategy, Styled as _, Subscription,
-    Window,
+    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    Pixels, PromptLevel, Render, ScrollStrategy, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
-        Disableable as _, Icon, Sizable as _, TitleBar, VirtualListScrollHandle,
+        Disableable as _, Icon, Selectable as _, Sizable as _, TitleBar, VirtualListScrollHandle,
         alert::Alert,
         button::{Button, ButtonVariants as _},
         empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle},
-        input::{InputEvent, Textarea, TextareaState},
+        input::{InputEvent, TextareaState},
+        label::Label,
         resizable::{h_resizable, resizable_panel},
         scroll::{ScrollableElement as _, ScrollbarAxis},
         sidebar::{Sidebar, SidebarMenu, SidebarToggleButton},
+        status_bar::StatusBar,
+        tag::Tag,
         v_virtual_list,
     },
     div, img,
     prelude::FluentBuilder as _,
-    px, rgb, size,
+    px, relative, rgb, size,
 };
 
 use crate::{
-    document::{Block, BlockKind, Document, FontSize, History, Template},
+    document::{BlockKind, Document, FontSize, History, Template},
     engine::Source,
     preview::{self, Drawing, Frame, PreparedPage, Timing, Update},
-    theme::{ACCENT, BACKGROUND, BORDER, ELEVATED, MUTED_TEXT, SECONDARY_TEXT, SURFACE, TEXT},
 };
 
-const SIDEBAR_WIDTH: Pixels = px(184.);
 const MIN_EDITOR_WIDTH: Pixels = px(340.);
 const MIN_PREVIEW_WIDTH: Pixels = px(260.);
 
@@ -46,7 +53,9 @@ pub(crate) struct Workspace {
     history: History,
     projects: Projects,
     target: EditTarget,
-    draft: Entity<TextareaState>,
+    metadata: Option<(Entity<TextareaState>, Subscription)>,
+    writing: WritingState,
+    sections: SectionTree,
     trusted: bool,
     trust_pending: bool,
     sidebar_open: bool,
@@ -58,35 +67,23 @@ pub(crate) struct Workspace {
     scroll: VirtualListScrollHandle,
     flight: Rc<RefCell<Option<Compilation>>>,
     stopping: Rc<RefCell<Vec<oneshot::Receiver<()>>>>,
-    _draft_events: Subscription,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EditTarget {
-    Block(Uuid),
+    Body,
     Title,
     Author,
     Preamble,
 }
 
 impl EditTarget {
-    fn initial(document: &Document) -> Self {
-        document
-            .blocks
-            .first()
-            .map_or(Self::Title, |block| Self::Block(block.id))
-    }
-
-    fn label(self, document: &Document) -> &'static str {
+    fn label(self) -> &'static str {
         match self {
             Self::Title => "Title",
             Self::Author => "Author",
             Self::Preamble => "Custom preamble (LaTeX)",
-            Self::Block(id) => document
-                .blocks
-                .iter()
-                .find(|block| block.id == id)
-                .map_or("Block", |block| block_label(block.kind)),
+            Self::Body => "Document body",
         }
     }
 
@@ -95,11 +92,7 @@ impl EditTarget {
             Self::Title => Some(&mut document.title),
             Self::Author => Some(&mut document.author),
             Self::Preamble => Some(&mut document.preamble),
-            Self::Block(id) => document
-                .blocks
-                .iter_mut()
-                .find(|block| block.id == id)
-                .map(|block| &mut block.text),
+            Self::Body => None,
         }
     }
 
@@ -108,11 +101,7 @@ impl EditTarget {
             Self::Title => &document.title,
             Self::Author => &document.author,
             Self::Preamble => &document.preamble,
-            Self::Block(id) => document
-                .blocks
-                .iter()
-                .find(|block| block.id == id)
-                .map_or("", |block| block.text.as_str()),
+            Self::Body => "",
         }
     }
 }
@@ -129,8 +118,8 @@ impl Workspace {
 
     fn with_projects(projects: Projects, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let document = Document::example();
-        let target = EditTarget::initial(&document);
-        let (draft, draft_events) = Self::field(target.text(&document), window, cx);
+        let writing = WritingState::new(&document, window, cx);
+        let sections = SectionTree::new(&document, cx);
         projects.refresh(window, cx);
         let flight = Rc::new(RefCell::new(None::<Compilation>));
         let stopping = Rc::new(RefCell::new(Vec::new()));
@@ -153,8 +142,10 @@ impl Workspace {
         Self {
             history: History::new(document),
             projects,
-            target,
-            draft,
+            target: EditTarget::Body,
+            metadata: None,
+            writing,
+            sections,
             trusted: true,
             trust_pending: false,
             sidebar_open: true,
@@ -166,7 +157,6 @@ impl Workspace {
             scroll: VirtualListScrollHandle::new(),
             flight,
             stopping,
-            _draft_events: draft_events,
         }
     }
 
@@ -180,7 +170,12 @@ impl Workspace {
             &draft,
             window,
             |this, draft, event: &InputEvent, window, cx| {
-                if !matches!(event, InputEvent::Change) || *draft != this.draft {
+                if !matches!(event, InputEvent::Change)
+                    || !this
+                        .metadata
+                        .as_ref()
+                        .is_some_and(|(active, _)| active == draft)
+                {
                     return;
                 }
                 if this.projects.edits_blocked() {
@@ -214,105 +209,41 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.target != target {
+            self.writing.reset_context();
+        }
         self.target = target;
-        (self.draft, self._draft_events) =
-            Self::field(target.text(self.history.document()), window, cx);
+        if target == EditTarget::Body {
+            self.metadata = None;
+        } else {
+            self.metadata = Some(Self::field(
+                target.text(self.history.document()),
+                window,
+                cx,
+            ));
+        }
         if focus {
-            self.draft.update(cx, |draft, cx| draft.focus(window, cx));
+            if let Some((field, _)) = &self.metadata {
+                field.update(cx, |draft, cx| draft.focus(window, cx));
+            } else {
+                self.focus_body(window, cx);
+            }
         }
         cx.notify();
     }
 
     fn edit(&mut self, change: impl FnOnce(&mut Document), cx: &mut Context<Self>) -> bool {
-        if self.projects.edits_blocked() {
-            return false;
-        }
-        match self.history.edit(change) {
-            Ok(true) => {
-                self.document_changed(cx);
-                true
-            }
-            Ok(false) => false,
-            Err(error) => {
-                self.projects.notice = Some(error);
-                cx.notify();
-                false
-            }
-        }
+        self.commit_edit(change, self.bookmark(cx), false, cx)
     }
 
     fn document_changed(&mut self, cx: &mut Context<Self>) {
+        self.sections.sync(self.history.document(), cx);
         self.source_revision += 1;
         self.message = None;
         if let Some(flight) = self.flight.borrow().as_ref() {
             flight.source.send_replace(self.source());
         }
         self.autosave_document(cx);
-    }
-
-    fn history_step(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.projects.edits_blocked()
-            || !(if redo {
-                self.history.redo()
-            } else {
-                self.history.undo()
-            })
-        {
-            return;
-        }
-        let document = self.history.document();
-        let target = match self.target {
-            EditTarget::Block(id) if !document.blocks.iter().any(|block| block.id == id) => {
-                EditTarget::initial(document)
-            }
-            target => target,
-        };
-        self.set_target(target, false, window, cx);
-        self.document_changed(cx);
-    }
-
-    fn add_block(&mut self, kind: BlockKind, window: &mut Window, cx: &mut Context<Self>) {
-        let block = Block::new(kind);
-        let target = EditTarget::Block(block.id);
-        let selected = self.target;
-        if self.edit(
-            move |document| {
-                let at = document
-                    .blocks
-                    .iter()
-                    .position(|block| EditTarget::Block(block.id) == selected)
-                    .map_or(document.blocks.len(), |index| index + 1);
-                document.blocks.insert(at, block);
-            },
-            cx,
-        ) {
-            self.set_target(target, true, window, cx);
-        }
-    }
-
-    fn remove_block(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(index) = self
-            .history
-            .document()
-            .blocks
-            .iter()
-            .position(|block| block.id == id)
-        else {
-            return;
-        };
-        if self.edit(
-            |document| {
-                document.blocks.remove(index);
-            },
-            cx,
-        ) {
-            let blocks = &self.history.document().blocks;
-            let target = blocks
-                .get(index)
-                .or_else(|| blocks.last())
-                .map_or(EditTarget::Title, |block| EditTarget::Block(block.id));
-            self.set_target(target, false, window, cx);
-        }
     }
 
     fn replace_document(
@@ -335,9 +266,10 @@ impl Workspace {
         self.message = None;
         self.trusted = false;
         self.trust_pending = false;
-        let target = EditTarget::initial(&document);
         self.history = History::new(document);
-        self.set_target(target, false, window, cx);
+        self.sections.sync(self.history.document(), cx);
+        self.writing = WritingState::new(self.history.document(), window, cx);
+        self.set_target(EditTarget::Body, false, window, cx);
     }
 
     fn source(&self) -> Source {
@@ -516,88 +448,55 @@ impl Workspace {
             "Show sidebar"
         };
 
-        TitleBar::new()
-            .bg(rgb(BACKGROUND))
-            .border_color(rgb(BORDER))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
-                    .gap_2()
-                    .pr_2()
-                    .child(
-                        div().debug_selector(|| "sidebar-toggle".into()).child(
-                            SidebarToggleButton::new()
-                                .collapsed(!self.sidebar_open)
-                                .accessibility_label(label)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.sidebar_open = !this.sidebar_open;
-                                    cx.notify();
-                                })),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Lustrine"),
+        TitleBar::new().child(
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .pr_2()
+                .child(
+                    div().debug_selector(|| "sidebar-toggle".into()).child(
+                        SidebarToggleButton::new()
+                            .collapsed(!self.sidebar_open)
+                            .accessibility_label(label)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sidebar_open = !this.sidebar_open;
+                                cx.notify();
+                            })),
                     ),
-            )
+                )
+                .child(Label::new("Lustrine")),
+        )
     }
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let document = self.history.document();
         let busy = self.projects.edits_blocked();
-        let mut contents = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .gap_1()
-            .child(sidebar_label("Project"))
-            .child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .child(
-                        Button::new("new-project")
-                            .ghost()
-                            .xsmall()
-                            .label("New")
-                            .disabled(busy)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.new_project(window, cx)),
-                            ),
-                    )
-                    .child(
-                        Button::new("open-project")
-                            .ghost()
-                            .xsmall()
-                            .label("Open…")
-                            .disabled(busy)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.open_project(window, cx)),
-                            ),
-                    ),
-            )
-            .child(
-                div().debug_selector(|| "current-document".into()).child(
-                    Button::new("current-document")
+        let controls = div().flex_shrink_0().child(
+            div()
+                .flex()
+                .gap_1()
+                .child(
+                    Button::new("new-project")
                         .ghost()
-                        .small()
-                        .w_full()
-                        .bg(rgb(ELEVATED))
-                        .icon(symbol(IconName::FileText, 15., ACCENT))
-                        .label(short_label(document_title(document)))
+                        .xsmall()
+                        .label("New")
                         .disabled(busy)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.draft.update(cx, |draft, cx| draft.focus(window, cx));
-                        })),
+                        .on_click(cx.listener(|this, _, window, cx| this.new_project(window, cx))),
+                )
+                .child(
+                    Button::new("open-project")
+                        .ghost()
+                        .xsmall()
+                        .label("Open…")
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, window, cx| this.open_project(window, cx))),
                 ),
-            );
+        );
+        let mut contents = div().flex().flex_col().w_full().gap_1();
         if !self.projects.recoveries.is_empty() {
-            contents = contents.child(sidebar_label("Recovery drafts"));
+            contents = contents.child(Label::new("Recovery drafts"));
             for (index, recovery) in self.projects.recoveries.iter().enumerate() {
                 let id = recovery.id;
                 let label = if recovery.title.trim().is_empty() {
@@ -644,7 +543,7 @@ impl Workspace {
             }
         }
         if !self.projects.recents.is_empty() {
-            contents = contents.child(sidebar_label("Recent projects"));
+            contents = contents.child(Label::new("Recent projects"));
             for (index, recent) in self.projects.recents.iter().enumerate() {
                 let path = recent.path.clone();
                 let label = if recent.title.trim().is_empty() {
@@ -668,41 +567,32 @@ impl Workspace {
                 );
             }
         }
-        Sidebar::<SidebarMenu>::new("documents-sidebar")
-            .collapsible(false)
-            .w(SIDEBAR_WIDTH)
-            .header(
+        div()
+            .relative()
+            .h_full()
+            .flex_shrink_0()
+            .child(Sidebar::<SidebarMenu>::new("documents-sidebar").collapsible(false))
+            .child(
                 div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_y_scrollbar()
-                    .child(contents),
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .child(controls)
+                    .child(self.sections.render(self.history.document(), busy, cx))
+                    .when(
+                        !self.projects.recoveries.is_empty() || !self.projects.recents.is_empty(),
+                        |sidebar| {
+                            sidebar.child(contents.max_h(relative(0.35)).overflow_y_scrollbar())
+                        },
+                    ),
             )
     }
 
     fn editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let document = self.history.document();
         let busy = self.projects.edits_blocked();
-        let label = self.target.label(document);
-        let hint = match self.target {
-            EditTarget::Preamble => "Advanced: trusted LaTeX after the generated packages.",
-            EditTarget::Block(id) => match document
-                .blocks
-                .iter()
-                .find(|block| block.id == id)
-                .map(|block| block.kind)
-            {
-                Some(BlockKind::Equation) => {
-                    "Enter a LaTeX math expression without display delimiters."
-                }
-                Some(BlockKind::RawLatex) => {
-                    "Advanced: inserted as trusted LaTeX, without escaping."
-                }
-                _ => "Plain text. Add a paragraph to start a new paragraph in the output.",
-            },
-            _ => "Plain text. This appears in the document’s title area.",
-        };
         let controls = div()
             .flex()
             .items_center()
@@ -748,7 +638,6 @@ impl Workspace {
             .flex()
             .flex_col()
             .min_h_0()
-            .bg(rgb(BACKGROUND))
             .child(pane_bar("Document").child(controls))
             .when_some(self.projects.notice.as_ref(), |pane, notice| {
                 pane.child(
@@ -763,68 +652,7 @@ impl Workspace {
                         ),
                 )
             })
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .px_3()
-                    .py_3()
-                    .child(
-                        div()
-                            .overflow_hidden()
-                            .text_size(px(23.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(short_label(document_title(document))),
-                    )
-                    .child(self.document_properties(cx))
-                    .child(self.block_controls(cx))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
-                            .when_some(
-                                match self.target {
-                                    EditTarget::Block(id) => Some(id),
-                                    _ => None,
-                                },
-                                |bar, id| {
-                                    bar.child(
-                                        Button::new("remove-block")
-                                            .ghost()
-                                            .xsmall()
-                                            .label("Remove block")
-                                            .disabled(busy)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.remove_block(id, window, cx)
-                                            })),
-                                    )
-                                },
-                            ),
-                    )
-                    .child(
-                        Textarea::new(&self.draft)
-                            .aria_label(label)
-                            .disabled(busy)
-                            .w_full()
-                            .flex_1()
-                            .min_h_0()
-                            .bg(rgb(BACKGROUND))
-                            .text_size(px(15.)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(rgb(MUTED_TEXT))
-                            .child(hint),
-                    ),
-            )
+            .child(self.writing_surface(cx))
     }
 
     fn document_properties(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
@@ -845,7 +673,7 @@ impl Workspace {
                     .ghost()
                     .label(label)
                     .disabled(busy)
-                    .when(self.target == target, |button| button.bg(rgb(ELEVATED)))
+                    .selected(self.target == target)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.set_target(target, true, window, cx)
                     }))
@@ -898,78 +726,6 @@ impl Workspace {
             )
     }
 
-    fn block_controls(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
-        let blocks = &self.history.document().blocks;
-        let busy = self.projects.edits_blocked();
-        let selected = blocks
-            .iter()
-            .position(|block| self.target == EditTarget::Block(block.id));
-        let adjacent = [
-            (
-                "previous-block",
-                "‹",
-                "Previous block",
-                selected
-                    .and_then(|index| index.checked_sub(1))
-                    .and_then(|index| blocks.get(index)),
-            ),
-            (
-                "next-block",
-                "›",
-                "Next block",
-                selected.map_or_else(|| blocks.first(), |index| blocks.get(index + 1)),
-            ),
-        ];
-        let add = [
-            ("add-paragraph", "+ Text", BlockKind::Paragraph),
-            ("add-heading", "+ Heading", BlockKind::Heading),
-            ("add-equation", "+ Math", BlockKind::Equation),
-            ("add-raw", "+ LaTeX", BlockKind::RawLatex),
-        ];
-        div()
-            .border_y_1()
-            .border_color(rgb(BORDER))
-            .py_1()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_1()
-            .children(adjacent.map(|(key, label, help, block)| {
-                let block = block.map(|block| block.id);
-                Button::new(key)
-                    .xsmall()
-                    .ghost()
-                    .label(label)
-                    .tooltip(help)
-                    .accessibility_label(help)
-                    .disabled(busy || block.is_none())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if let Some(id) = block {
-                            this.set_target(EditTarget::Block(id), true, window, cx);
-                        }
-                    }))
-            }))
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(rgb(MUTED_TEXT))
-                    .child(match selected {
-                        Some(index) => format!("{}/{}", index + 1, blocks.len()),
-                        None => format!("{} blocks", blocks.len()),
-                    }),
-            )
-            .children(add.map(|(key, title, kind)| {
-                Button::new(key)
-                    .xsmall()
-                    .ghost()
-                    .label(title)
-                    .disabled(busy)
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.add_block(kind, window, cx)),
-                    )
-            }))
-    }
-
     fn preview(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let running = self.flight.borrow().is_some();
         let body = match &self.frame {
@@ -984,7 +740,6 @@ impl Workspace {
             .flex_col()
             .size_full()
             .min_h_0()
-            .bg(rgb(SURFACE))
             .child(
                 pane_bar("Preview").child(
                     div()
@@ -1147,9 +902,6 @@ impl Render for Workspace {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(rgb(BACKGROUND))
-            .text_color(rgb(TEXT))
-            .text_size(px(13.))
             .child(self.title_bar(cx))
             .child(
                 div()
@@ -1175,19 +927,9 @@ impl Render for Workspace {
                     ),
             )
             .child(
-                div()
-                    .h(px(28.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .flex_shrink_0()
-                    .border_t_1()
-                    .border_color(rgb(BORDER))
-                    .px_3()
-                    .text_size(px(11.))
-                    .text_color(rgb(MUTED_TEXT))
-                    .child(self.projects.status(self.history.document()))
-                    .child(self.preview_status()),
+                StatusBar::new()
+                    .left(self.projects.status(self.history.document()))
+                    .right(self.preview_status()),
             )
     }
 }
@@ -1195,7 +937,11 @@ impl Render for Workspace {
 fn block_label(kind: BlockKind) -> &'static str {
     match kind {
         BlockKind::Paragraph => "Paragraph",
-        BlockKind::Heading => "Heading",
+        BlockKind::Heading => "Section",
+        BlockKind::Subheading => "Subsection",
+        BlockKind::Subsubheading => "Subsubsection",
+        BlockKind::BulletItem => "Bullet list",
+        BlockKind::NumberedItem => "Numbered list",
         BlockKind::Equation => "Display equation",
         BlockKind::RawLatex => "Raw LaTeX",
     }
@@ -1217,15 +963,6 @@ fn short_label(label: &str) -> String {
         label.push(if chars.next().is_some() { '…' } else { last });
     }
     label
-}
-
-fn sidebar_label(label: &'static str) -> gpui_kit::Div {
-    div()
-        .px_2()
-        .pt_2()
-        .text_size(px(11.))
-        .text_color(rgb(MUTED_TEXT))
-        .child(label)
 }
 
 fn frame_images(frame: &Frame) -> impl Iterator<Item = &std::sync::Arc<gpui_kit::RenderImage>> {
@@ -1255,15 +992,11 @@ fn preview_page(
                     .absolute()
                     .bottom_2()
                     .right_2()
-                    .rounded_sm()
-                    .bg(rgb(SURFACE))
-                    .px_2()
-                    .text_size(px(11.))
-                    .child(if *revision == source_revision {
+                    .child(Tag::secondary().child(if *revision == source_revision {
                         "PDF fallback"
                     } else {
                         "Older PDF preview"
-                    }),
+                    })),
             )
             .into_any_element(),
         Drawing::Unavailable(reason) => div()
@@ -1295,7 +1028,7 @@ fn preview_page(
 fn preview_notice(title: &'static str, description: &'static str) -> Empty {
     Empty::new().header(
         EmptyHeader::new()
-            .media(EmptyMedia::new().child(symbol(IconName::BookOpen, 24., MUTED_TEXT)))
+            .media(EmptyMedia::new().child(Icon::new(IconName::BookOpen)))
             .title(EmptyTitle::new().child(title))
             .description(EmptyDescription::new().child(description)),
     )
@@ -1309,19 +1042,8 @@ fn pane_bar(label: &'static str) -> gpui_kit::Div {
         .justify_between()
         .items_center()
         .gap_2()
-        .border_b_1()
-        .border_color(rgb(BORDER))
         .px_4()
-        .child(
-            div()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(SECONDARY_TEXT))
-                .child(label),
-        )
-}
-
-fn symbol(icon: IconName, size: f32, color: u32) -> Icon {
-    Icon::new(icon).size(px(size)).text_color(rgb(color))
+        .child(Label::new(label))
 }
 
 #[cfg(all(test, debug_assertions))]

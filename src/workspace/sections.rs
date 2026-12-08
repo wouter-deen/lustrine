@@ -1,0 +1,477 @@
+use std::{collections::HashMap, mem};
+
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, ScrollStrategy, Styled as _, Subscription,
+    assets::IconName,
+    base::actions::Confirm,
+    component::{
+        Disableable as _, Icon, Sizable as _,
+        button::Button,
+        list::ListItem,
+        tree::{Tree, TreeItem, TreeState},
+    },
+    div,
+    prelude::FluentBuilder as _,
+    px,
+};
+use uuid::Uuid;
+
+use crate::document::{BlockKind, Document};
+
+use super::{Workspace, document_title};
+
+const INDENT: f32 = 12.0;
+
+pub(super) struct SectionTree {
+    state: Entity<TreeState>,
+    document_id: Uuid,
+    heading_indices: HashMap<Uuid, usize>,
+    heading_kinds: HashMap<Uuid, BlockKind>,
+    cached_nodes: Vec<HeadingNode>,
+    cached_title: String,
+    _state_observation: Subscription,
+}
+
+impl SectionTree {
+    pub(super) fn new(document: &Document, cx: &mut Context<Workspace>) -> Self {
+        let headings = heading_nodes(document);
+        let (heading_indices, heading_kinds) = heading_maps(&headings);
+        let items = tree_items(document, &headings, &HashMap::new());
+        let state = cx.new(|cx| {
+            let mut state = TreeState::new(cx).items(items);
+            state.set_selected_index(Some(0), cx);
+            state
+        });
+        let state_observation = cx.observe(&state, |_, _, cx| cx.notify());
+
+        Self {
+            state,
+            document_id: document.id,
+            heading_indices,
+            heading_kinds,
+            cached_nodes: headings,
+            cached_title: document_title(document).into(),
+            _state_observation: state_observation,
+        }
+    }
+
+    pub(super) fn sync(&mut self, document: &Document, cx: &mut Context<Workspace>) {
+        let same_document = self.document_id == document.id;
+        let headings = heading_nodes(document);
+        let title = document_title(document);
+        if same_document && self.cached_nodes == headings && self.cached_title == title {
+            return;
+        }
+        let (expanded, selected) = if same_document {
+            let state = self.state.read(cx);
+            (
+                expanded_items(state),
+                state.selected_item().map(|item| item.id.clone()),
+            )
+        } else {
+            (HashMap::new(), None)
+        };
+
+        let (heading_indices, heading_kinds) = heading_maps(&headings);
+        let items = tree_items(document, &headings, &expanded);
+        self.state.update(cx, |state, cx| {
+            state.set_items(items, cx);
+            let index = selected
+                .as_ref()
+                .and_then(|id| state.index_of(id))
+                .unwrap_or(0);
+            state.set_selected_index(Some(index), cx);
+        });
+
+        self.document_id = document.id;
+        self.heading_indices = heading_indices;
+        self.heading_kinds = heading_kinds;
+        self.cached_nodes = headings;
+        self.cached_title = title.into();
+    }
+
+    pub(super) fn render(
+        &self,
+        document: &Document,
+        busy: bool,
+        cx: &mut Context<Workspace>,
+    ) -> impl IntoElement {
+        let workspace = cx.entity().downgrade();
+        let jump_workspace = workspace.clone();
+        let heading_indices = self.heading_indices.clone();
+        let tree = Tree::new(&self.state, move |index, entry, _selected, _, _| {
+            let item_id = entry.item().id.clone();
+            let is_document = entry.is_root();
+            let section_id = if is_document {
+                None
+            } else {
+                Uuid::parse_str(item_id.as_ref()).ok()
+            };
+            let selector = if is_document {
+                "current-document".to_owned()
+            } else if let Some(id) = section_id {
+                heading_indices.get(&id).map_or_else(
+                    || format!("section-{id}"),
+                    |block_index| format!("outline-heading-{block_index}"),
+                )
+            } else {
+                format!("section-entry-{index}")
+            };
+            let label = entry.item().label.clone();
+            let depth = entry.depth();
+            let click_workspace = jump_workspace.clone();
+
+            ListItem::new(("section-tree-entry", index))
+                .debug_selector(move || selector.clone())
+                .accessibility_label(label.clone())
+                .disabled(busy)
+                .pl(px(INDENT * (depth as f32 + 1.0)))
+                .child(
+                    div()
+                        .flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap_1()
+                        .child(div().w_4().flex_shrink_0().when(entry.is_folder(), |slot| {
+                            slot.child(
+                                Icon::new(if entry.is_expanded() {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .xsmall(),
+                            )
+                        }))
+                        .when(is_document, |row| {
+                            row.child(Icon::new(IconName::FileText).small())
+                        })
+                        .child(
+                            div()
+                                .debug_selector(|| format!("section-label-{index}"))
+                                .min_w_0()
+                                .truncate()
+                                .child(label),
+                        ),
+                )
+                .on_click(move |_, window, cx| {
+                    let _ = click_workspace.update(cx, |this, cx| {
+                        this.jump_to_section(section_id, window, cx);
+                    });
+                })
+        })
+        .flex_1()
+        .min_h_0();
+
+        let root_id = document_root_id(document.id);
+        let selected = self
+            .state
+            .read(cx)
+            .selected_item()
+            .map(|item| item.id.clone());
+        let add_action = selected
+            .or_else(|| Some(root_id.clone().into()))
+            .and_then(|selected| {
+                if selected.as_ref() == root_id {
+                    Some((None, "Add section"))
+                } else {
+                    let id = Uuid::parse_str(selected.as_ref()).ok()?;
+                    match self.heading_kinds.get(&id)? {
+                        BlockKind::Heading => Some((Some(id), "Add subsection")),
+                        BlockKind::Subheading => Some((Some(id), "Add subsubsection")),
+                        BlockKind::Subsubheading => None,
+                        _ => None,
+                    }
+                }
+            });
+        let action = add_action.map(|(parent, label)| {
+            let action_workspace = workspace.clone();
+            Button::new("add-section-child")
+                .debug_selector(|| "add-section-child".into())
+                .small()
+                .w_full()
+                .icon(IconName::Plus)
+                .label(label)
+                .accessibility_label(label)
+                .disabled(busy)
+                .on_click(move |_, window, cx| {
+                    let _ = action_workspace.update(cx, |this, cx| {
+                        this.add_section_child(parent, window, cx);
+                    });
+                })
+        });
+
+        let state = self.state.clone();
+        div()
+            .id("section-tree-panel")
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .w_full()
+            .capture_action(cx.listener(move |this, _: &Confirm, window, cx| {
+                if busy {
+                    return;
+                }
+                if let Some(entry) = state.read(cx).selected_entry() {
+                    let section = if entry.is_root() {
+                        None
+                    } else {
+                        Uuid::parse_str(entry.item().id.as_ref()).ok()
+                    };
+                    this.jump_to_section(section, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .when_some(action, |this, action| {
+                this.child(div().flex_shrink_0().child(action))
+            })
+            .child(tree)
+    }
+
+    pub(super) fn reveal(&self, id: Uuid, cx: &mut App) {
+        let item_id = id.to_string().into();
+        self.state.update(cx, |state, cx| {
+            state.reveal_item(&item_id, ScrollStrategy::Center, cx);
+            if let Some(index) = state.index_of(&item_id) {
+                state.set_selected_index(Some(index), cx);
+            }
+        });
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HeadingNode {
+    block_index: usize,
+    parent: Option<usize>,
+    id: Uuid,
+    kind: BlockKind,
+    label: String,
+}
+
+fn heading_nodes(document: &Document) -> Vec<HeadingNode> {
+    let mut nodes = Vec::new();
+    let mut ancestors: Vec<(usize, usize)> = Vec::new();
+
+    for (block_index, block) in document.blocks.iter().enumerate() {
+        let Some(level) = heading_level(block.kind) else {
+            continue;
+        };
+
+        while ancestors
+            .last()
+            .is_some_and(|(ancestor_level, _)| *ancestor_level >= level)
+        {
+            ancestors.pop();
+        }
+        let parent = ancestors.last().map(|(_, node_index)| *node_index);
+        let label = if block.text.trim().is_empty() {
+            match block.kind {
+                BlockKind::Heading => "Untitled section",
+                BlockKind::Subheading => "Untitled subsection",
+                _ => "Untitled subsubsection",
+            }
+            .to_owned()
+        } else {
+            block.text.trim().to_owned()
+        };
+        let node_index = nodes.len();
+        nodes.push(HeadingNode {
+            block_index,
+            parent,
+            id: block.id,
+            kind: block.kind,
+            label,
+        });
+        ancestors.push((level, node_index));
+    }
+
+    nodes
+}
+
+fn heading_maps(headings: &[HeadingNode]) -> (HashMap<Uuid, usize>, HashMap<Uuid, BlockKind>) {
+    let indices = headings
+        .iter()
+        .map(|heading| (heading.id, heading.block_index))
+        .collect();
+    let kinds = headings
+        .iter()
+        .map(|heading| (heading.id, heading.kind))
+        .collect();
+    (indices, kinds)
+}
+
+fn tree_items(
+    document: &Document,
+    headings: &[HeadingNode],
+    expanded: &HashMap<String, bool>,
+) -> Vec<TreeItem> {
+    let mut pending_children = (0..headings.len()).map(|_| Vec::new()).collect::<Vec<_>>();
+    let mut root_children = Vec::new();
+
+    for (node_index, heading) in headings.iter().enumerate().rev() {
+        let id = heading.id.to_string();
+        let children = mem::take(&mut pending_children[node_index]);
+        let mut item = TreeItem::new(id.clone(), heading.label.clone())
+            .expanded(expanded.get(&id).copied().unwrap_or(true));
+        item.children = children;
+        item.children.reverse();
+
+        if let Some(parent) = heading.parent {
+            pending_children[parent].push(item);
+        } else {
+            root_children.push(item);
+        }
+    }
+    root_children.reverse();
+
+    let root_id = document_root_id(document.id);
+    let mut root = TreeItem::new(root_id.clone(), document_title(document))
+        .expanded(expanded.get(&root_id).copied().unwrap_or(true));
+    root.children = root_children;
+    vec![root]
+}
+
+fn expanded_items(state: &TreeState) -> HashMap<String, bool> {
+    let Some(root) = state.entry(0).filter(|entry| entry.is_root()) else {
+        return HashMap::new();
+    };
+    let mut expanded = HashMap::new();
+    let mut pending = vec![root.item()];
+
+    while let Some(item) = pending.pop() {
+        expanded.insert(item.id.to_string(), item.is_expanded());
+        pending.extend(item.children.iter());
+    }
+
+    expanded
+}
+
+fn document_root_id(id: Uuid) -> String {
+    format!("document:{id}")
+}
+
+fn heading_level(kind: BlockKind) -> Option<usize> {
+    match kind {
+        BlockKind::Heading => Some(0),
+        BlockKind::Subheading => Some(1),
+        BlockKind::Subsubheading => Some(2),
+        _ => None,
+    }
+}
+
+pub(super) fn child_insertion(
+    document: &Document,
+    parent: Option<Uuid>,
+) -> Option<(usize, BlockKind)> {
+    let Some(parent) = parent else {
+        return Some((document.blocks.len(), BlockKind::Heading));
+    };
+    let (parent_index, parent_level, child_kind) = document
+        .blocks
+        .iter()
+        .enumerate()
+        .find(|(_, block)| block.id == parent)
+        .and_then(|(index, block)| {
+            let level = heading_level(block.kind)?;
+            let child_kind = match block.kind {
+                BlockKind::Heading => BlockKind::Subheading,
+                BlockKind::Subheading => BlockKind::Subsubheading,
+                BlockKind::Subsubheading => return None,
+                _ => return None,
+            };
+            Some((index, level, child_kind))
+        })?;
+
+    let insertion = document
+        .blocks
+        .iter()
+        .enumerate()
+        .skip(parent_index + 1)
+        .find(|(_, block)| heading_level(block.kind).is_some_and(|level| level <= parent_level))
+        .map_or(document.blocks.len(), |(index, _)| index);
+
+    Some((insertion, child_kind))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::Block;
+
+    #[test]
+    fn heading_hierarchy_uses_nearest_lower_preceding_level() {
+        let mut document = Document::new();
+        document.blocks = vec![
+            Block::new(BlockKind::Subsubheading),
+            Block::new(BlockKind::Heading),
+            Block::new(BlockKind::Subsubheading),
+            Block::new(BlockKind::Subheading),
+            Block::new(BlockKind::Subsubheading),
+            Block::new(BlockKind::Heading),
+        ];
+
+        let nodes = heading_nodes(&document);
+        assert_eq!(
+            nodes
+                .iter()
+                .map(|node| (node.block_index, node.parent))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, None),
+                (1, None),
+                (2, Some(1)),
+                (3, Some(1)),
+                (4, Some(3)),
+                (5, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn child_insertion_follows_parent_subtree_and_respects_levels() {
+        let mut document = Document::new();
+        let top = Block::new(BlockKind::Heading);
+        let mid = Block::new(BlockKind::Subheading);
+        let low = Block::new(BlockKind::Subsubheading);
+        let next_mid = Block::new(BlockKind::Subheading);
+        let next_top = Block::new(BlockKind::Heading);
+        let (top_id, mid_id, low_id, next_mid_id, next_top_id) =
+            (top.id, mid.id, low.id, next_mid.id, next_top.id);
+        document.blocks = vec![
+            Block::new(BlockKind::Paragraph),
+            top,
+            mid,
+            low,
+            Block::new(BlockKind::Paragraph),
+            next_mid,
+            next_top,
+        ];
+
+        assert_eq!(
+            child_insertion(&document, None),
+            Some((document.blocks.len(), BlockKind::Heading))
+        );
+        assert_eq!(
+            child_insertion(&document, Some(top_id)),
+            Some((6, BlockKind::Subheading))
+        );
+        assert_eq!(
+            child_insertion(&document, Some(mid_id)),
+            Some((5, BlockKind::Subsubheading))
+        );
+        assert_eq!(
+            child_insertion(&document, Some(low_id)),
+            None,
+            "subsubheadings cannot create a fourth level"
+        );
+        assert_eq!(
+            child_insertion(&document, Some(next_mid_id)),
+            Some((6, BlockKind::Subsubheading))
+        );
+        assert_eq!(
+            child_insertion(&document, Some(next_top_id)),
+            Some((document.blocks.len(), BlockKind::Subheading))
+        );
+    }
+}

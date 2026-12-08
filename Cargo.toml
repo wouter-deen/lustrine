@@ -1,8 +1,12 @@
 [package]
 name = "lustrine"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 publish = false
+
+[[bin]]
+name = "Lustrine"
+path = "src/main.rs"
 
 [dependencies]
 gpui-kit = { version = "=0.11.0", default-features = false, features = [
@@ -27,6 +31,7 @@ tokio = { version = "1", features = [
     "macros",
 ] }
 ttf-parser = "0.25"
+unicode-segmentation = "1"
 uuid = { version = "1", features = ["serde", "v4"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

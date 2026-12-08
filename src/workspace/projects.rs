@@ -1011,7 +1011,6 @@ mod tests {
         app.background_executor.allow_parking();
         app.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::apply(cx);
         });
         app.add_window(|window, cx| {
             Workspace::with_projects(Projects::in_directory(root.into()), window, cx)

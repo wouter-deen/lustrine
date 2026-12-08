@@ -7,7 +7,7 @@ mod pdf;
 mod preview;
 mod render;
 mod storage;
-mod theme;
+
 mod workspace;
 
 use gpui_kit::{
@@ -99,6 +99,7 @@ fn configure_menus(cx: &mut App) {
             "ctrl-shift-s",
         ]
     };
+    workspace::bind_writing_keys(cx);
     cx.bind_keys([
         KeyBinding::new(quit, Quit, None),
         KeyBinding::new(close, CloseWindow, None),
@@ -109,6 +110,15 @@ fn configure_menus(cx: &mut App) {
     ]);
     cx.set_menus([
         Menu::new("Lustrine").items([MenuItem::action("Quit Lustrine", Quit)]),
+        Menu::new("Edit").items([
+            MenuItem::action("Undo", gpui_kit::base::input::Undo),
+            MenuItem::action("Redo", gpui_kit::base::input::Redo),
+            MenuItem::separator(),
+            MenuItem::action("Cut", gpui_kit::base::input::Cut),
+            MenuItem::action("Copy", gpui_kit::base::input::Copy),
+            MenuItem::action("Paste", gpui_kit::base::input::Paste),
+            MenuItem::action("Select All", gpui_kit::base::input::SelectAll),
+        ]),
         Menu::new("File").items([
             MenuItem::action("New Project", NewProject),
             MenuItem::action("Open Project…", OpenProject),
@@ -129,7 +139,7 @@ fn main() {
         dock_icon::set_unbundled_icon();
 
         gpui_kit::init(cx);
-        theme::apply(cx);
+
         cx.set_quit_mode(QuitMode::LastWindowClosed);
         configure_menus(cx);
 

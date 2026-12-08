@@ -1,13 +1,25 @@
 # Changelog
 
-## 0.1.0 — Document Foundation
+## 0.2.0 — Writing Experience
 
-- Replaced the scratch buffer with a basic block editor for paragraphs, headings, display equations, and raw LaTeX. Added title, author, preamble, two page presets, font size, and document-level undo/redo; this is not a rich-text editor.
+- Use Kit’s default appearance and code editor with line numbers. Fit cards to wrapped content up to the internal-scroll limit, and keep the document scrollbar fixed to the editor pane.
+- Navigate the sidebar’s document tree and add a section, subsection, or subsubsection as a child of the selected entry.
+
+- Presented every semantic block in its own native GPUI Kit Editor card, stacked in document order with an always-visible type label or list marker. Cards support paragraphs, three heading levels, bullet and numbered list items, and inline bold, italic, and code marks. Added a block-type dropdown, **Block** menu, slash commands, document outline, and block reordering; long blocks are limited to 20 display rows and scroll internally.
+- Added one shared semantic projection for block-boundary navigation, keyboard selection (Shift+arrows and select-all), plain-text paste/copy, and common grouped bounded undo/redo. Mouse dragging selects within a card; use the keyboard to select across cards. Rich-text clipboard interoperability is not promised.
+- Kept document metadata and existing display-equation and raw-LaTeX blocks. Project files now write schema v2 and read v0/v1 projects; recovery reads v1 snapshots and writes v2. Existing `.lustrine` paths and the SQLite database remain unchanged.
+- Advanced equation workflows, templates, themes, view modes, and human-readable diagnostics remain deferred to v0.3.0. Preview trust confirmation and the independent PDF-export warning remain in place; LuaLaTeX is not sandboxed.
+
+[v0.2.0 review walkthrough](docs/development.md#v020-review-walkthrough) · [Release boundary](docs/roadmap.md#v020--writing-experience-current-release)
+
+## 0.1.0 — Document Foundation (Phase 2 history)
+
+- Replaced the scratch buffer with a basic block editor for paragraphs, headings, display equations, and raw LaTeX. Added title, author, preamble, two page presets, font size, and document-level undo/redo; rich-text editing was not in Phase 2.
 - Added stable document and block IDs, deterministic LuaLaTeX generation, and block-to-source byte ranges. The unsaved two-page **Editing in place** sample now drives the native live preview.
 - Added New, Open, Save, and Save As for portable, versioned, single-file `.lus` projects with atomic saves. Existing `.lustrine` files still open and save in place. Recent projects use a migrated local SQLite database. Autosave writes separate recovery snapshots; recovering opens an unsaved copy instead of replacing the original.
 - Added standard `.tex` export and independent two-pass LuaLaTeX PDF export. Neither export overwrites an existing destination. New, opened, and recovered documents ask before starting preview; every PDF export warns. LuaLaTeX remains unsandboxed.
 
-[Phase 2 review walkthrough](docs/development.md#phase-2-review-walkthrough) · [Release boundary](docs/roadmap.md#v010--document-foundation-current-release)
+[Historical Phase 2 review walkthrough](docs/development.md#phase-2-review-walkthrough) · [Phase 2 release record](docs/roadmap.md#v010--document-foundation-completed-phase-2-history)
 
 ## 0.0.3 — Live multipage preview
 

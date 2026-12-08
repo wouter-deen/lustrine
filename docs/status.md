@@ -1,20 +1,49 @@
-# Status — v0.1.0 Document Foundation
+# Status — v0.2.0 Writing Experience
 
-The operator approved v0.0.3 and authorized Phase 2. **v0.1.0 is ready for operator review; v0.2.0 has not started.** The review build is in the working tree based on `1662799`.
+**Phase 3 / v0.2.0 is ready for operator review.** This is a working-tree build based on `733e13c`, not a new commit or tag. Launch with `cargo run --locked` and follow the [v0.2.0 review walkthrough](development.md#v020-review-walkthrough). The v0.3.0 gate remains closed.
 
-## Phase 2 review walkthrough
+## Section tree and stock editor follow-up
+
+- The workspace uses the default Kit appearance. Each block has Kit’s stock code-editor gutter and line numbers. Geometry tests verify wrapped-row sizing, internal scrolling at the long-card cap, and that the document scrollbar overlay remains attached to the fixed viewport while cards scroll beneath it.
+- The sidebar uses Kit’s tree, with the document as root and up to three semantic heading levels below it. A click-through test added a section, subsection, subsubsection, and sibling section, then navigated back to the nested editor. The project schema and preview engine are unchanged.
+- On Apple Silicon macOS, formatting, locked check, strict Clippy, editor diagnostics, and the development build passed. **120 standard tests** and **10 opt-in real-engine/export tests** passed. `cargo run --locked` initialized isolated SQLite state and exposed an on-screen window during the eight-second smoke test. Verification used GPUI geometry and interaction tests, not a manual visual walkthrough. No other platforms or historical benchmark were retested.
+
+## Stacked block editors follow-up
+
+- Every block now has its own native GPUI Kit `Editor` in a labeled card. Tests verify distinct editor entities, document order and vertical layout, wrapping that grows a card without overlapping the next one, and edits scoped to the clicked card. Cross-card keyboard selection, clipboard, shared undo/redo, and the trusted TeX boundary still pass. Mouse drag selection stays within one card.
+- On the same Apple Silicon macOS host, formatting, locked check, strict Clippy, editor diagnostics, the development build, **115 standard tests**, and **10 opt-in real-engine/export tests** passed. `cargo run --locked` initialized isolated SQLite state and exposed an on-screen window in the eight-second smoke test. Screen recording permission was unavailable, so no screenshot or visual walkthrough was verified. The historical benchmark and other platforms were not retested.
+
+## v0.2.0 initial verification
+
+- **Host and checks:** Apple Silicon macOS 27.2.1 (26B131), Rust and Cargo 1.99.0, rtex 0.0.9, LuaHBTeX 1.15.0 / TeX Live 2022 and Ghostscript 9.55.0. Formatting, `git diff --check`, locked workspace check, strict Clippy, editor diagnostics, and the locked development build passed. **112 standard tests** and **10 opt-in real-engine/export tests** passed; the historical typing benchmark was not run. `cargo tree --locked -i gpui-pre` showed one GPUI 0.3.14 backend.
+- **Writing:** GPUI tests exercised cross-block selection and plain-text cut/copy/paste, Unicode movement and deletion, marked-text commits, selection direction and caret restoration on undo, grouped typing history, slash menu mouse and keyboard interaction, semantic formatting, reordering, and outline navigation. The save-focus regression and rapid document-switch preview guard still pass.
+- **Persistence and typesetting:** Legacy v0/v1 projects and v1 recovery snapshots load; rich v2 projects and recovery round-trip. Tests cover oversized collections, conflicts and interrupted saves, and legacy `.lustrine` names. The real rtex workspace test rendered both pages natively after a text edit and a bold formatting edit. The preview-independent `.tex` and LuaLaTeX PDF export test exercised overlapping marks, inline code, both list kinds, and the PDF trust warning.
+- **Independent review:** Review and follow-up exposed whole-buffer and byte-identical IME preedit pitfalls, a prose/TeX boundary that could discard semantics, undo selection mistakes, multicursor gestures and large allocation paths. Regressions cover IME commit preservation and trusted boundaries, coherent undo, and oversized clipboard/model/project inputs. GPT-6 Luna handled scoped implementation, tests and docs; GPT-6.2 Sol handled editor integration, semantic transactions and independent review. No execution budget or model spend was exposed.
+- **Limits:** `cargo run --locked` stayed up through an eight-second launch smoke check and initialized an isolated SQLite database. The native window query timed out, so no visual walkthrough or screenshot was verified. Physical IME input, long-document UI performance, optimized builds, and other platforms were not verified. The clipboard exchanges plain text, not semantic formatting; the existing LuaLaTeX trust boundary is unchanged. Equation tooling, themes, and view modes remain outside this release.
+
+## v0.1.0 Document Foundation (historical)
+
+The operator approved v0.0.3 and authorized Phase 2. The historical v0.1.0 review build was based on `1662799`.
+
+### Phase 2 review walkthrough
 
 Run `cargo run --locked` and follow the [Phase 2 walkthrough](development.md#phase-2-review-walkthrough). Review editing, named save/close/reopen, recovery as an unsaved copy, switching between projects, and LaTeX/PDF export.
 
-## Phase 2 verification
+### Phase 2 verification
 
 - **Host and checks:** Apple M3 Pro, macOS 27.2.1 (26B131), Rust and Cargo 1.99.0, rtex 0.0.9, TeX Live 2022 and Ghostscript 9.55. Formatting, workspace check, strict Clippy, editor diagnostics, the development build, **77 standard tests** and **10 opt-in real-engine/export tests** passed. The separate historical typing benchmark was not part of this run.
 - **Document and preview:** The GPUI integration edited content, undid and redid changes, saved, closed and reopened the same structured document. Another test rejected queued old-session frames after switching projects. The real rtex workspace test rendered the structured two-page sample as native pages and followed an edit.
 - **Persistence:** Tests covered project and SQLite migration, failed and conflicting saves, recovery before a named save can publish, recovery while the file picker is open and on quit, and recovery independent of damaged SQLite. The workspace tests verified new `.lus` saves and reopening, saving `.lustrine` files in place, and Save As from `.lustrine` to `.lus`. An independent review found save and recovery gaps; the fixes were reviewed and the interrupted-save regression passed.
 - **File menu:** Reproduced the missing Open dialog through GPUI’s active-window menu dispatch. After deferring workspace commands until dispatch returns the window, the regression passed for Open, Save As, LaTeX export, PDF export, and the Open shortcut with editor focus.
 - **Save flicker follow-up:** The GPUI regression held an in-place save at the commit lock. It reproduced dropped typing before the fix and passed afterward: Cmd+S preserved focus, saved the submitted snapshot, and kept later edits unsaved and recoverable. On the host above, formatting, strict Clippy, editor diagnostics, the build, 78 standard tests, and all 10 opt-in real-engine/export tests passed. The app initialized isolated local state in an eight-second launch smoke check; visual confirmation of the flicker fix remains part of the operator walkthrough.
+- **App name:** `NSRunningApplication.localizedName` reported `lustrine` before and `Lustrine` after capitalizing the executable launched by `cargo run --locked`. The Cargo package and project files were unchanged. On the host above, formatting, strict Clippy, editor diagnostics, the build, 78 standard tests, and 10 opt-in real-engine/export tests passed. The Dock label was not visually inspected.
 - **Export:** A workspace test exported the generated sample to `.tex` and a real LuaLaTeX PDF with preview off, including cancellation of the PDF warning. The separate LuaLaTeX test verified reference resolution and that compilation failure preserved an existing PDF.
 - **Limits:** The app launched and initialized a temporary local data directory in an eight-second startup smoke check. The environment did not expose a visible window for visual inspection; the operator walkthrough, other platforms, and optimized builds were not verified in this pass. LuaLaTeX remains unsandboxed; use only trusted source. Force-quitting before the latest recovery write completes can lose that edit. The save lock does not coordinate with non-Lustrine writers.
+
+### Phase 2 repository layout review
+
+- Kept the single-crate layout and documented module ownership and the Phase 2 exit criteria in tracked files so that the review works without local planning notes. No source or asset moves; the v0.2.0 gate is unchanged.
+- On Apple Silicon macOS 27.2.1 (26B131), Rust/Cargo 1.99.0, rtex 0.0.9, TeX Live 2022 and Ghostscript 9.55.0: formatting, strict Clippy, editor diagnostics, the build, 78 standard tests and 10 opt-in real-engine/export tests passed. `cargo tree --locked -i gpui-pre` showed a single GPUI 0.3.14 backend. `cargo run --locked` initialized isolated local state and stayed up through an eight-second smoke check. No visual walkthrough, benchmark or other-platform verification was performed.
 
 ## v0.0.3 Real-time Preview (historical)
 
@@ -68,7 +97,7 @@ GPT-6 Luna handled scoped fallback, benchmark, and documentation work. GPT-6.2 S
 
 ## Phase 1 exit review
 
-Before the operator authorized Phase 2, the review found that checkout `1662799` supported the Phase 1 proof of concept in [master-prompt.md §10](../master-prompt.md#10-phase-1--native-application-and-rendering-proof-of-concept).
+Before the operator authorized Phase 2, the review found that checkout `1662799` demonstrated the Phase 1 native application and rendering proof of concept.
 
 - **Checks rerun:** On Apple M3 Pro/macOS 27.2.1 with rtex 0.0.9, TeX Live 2022 and Ghostscript 9.55, formatting, strict Clippy, 33 standard tests, the build, editor diagnostics, and all eight opt-in integration tests passed. `cargo run --locked` stayed up for an eight-second startup smoke check; no fresh visual walkthrough was performed. Deliberate one-shot dependency failures named the invalid `LUSTRINE_RTEX` override or pointed to the LuaLaTeX setup instructions; the latter did not explicitly identify the bad `RTEX_TEXLIVE_BIN` path.
 - **Native rendering:** The live integration verified an edited native paragraph before full-layout reconciliation and reuse of the untouched second page. Independent review reproduced the one-pixel-tolerance match between the v0.0.2 native capture and the standalone LuaLaTeX PDF for the [first-typesetting fixture](../fixtures/README.md). This is historical one-fixture evidence, not an automated parity test or a fresh comparison of the live renderer.

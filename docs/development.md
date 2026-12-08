@@ -9,7 +9,7 @@ xcode-select --install
 rustup toolchain install stable --component rustfmt --component clippy
 ```
 
-Launch with `cargo run --locked` from the repository root. Editing, saving/opening `.lus` projects, and writing `.tex` exports do not need a TeX installation. SQLite is bundled through `rusqlite`; no separate SQLite install is needed.
+Launch with `cargo run --locked` from the repository root. The executable is named `Lustrine` (capital L), so macOS uses the same name when running it without an app bundle. Editing, saving/opening `.lus` projects, and writing `.tex` exports do not need a TeX installation. SQLite is bundled through `rusqlite`; no separate SQLite install is needed.
 
 For live preview, build the pinned rtex release from the repository root. Keep it outside Cargo's `target/` directory so `cargo clean` cannot remove the engine:
 
@@ -47,7 +47,7 @@ cargo build --locked
 cargo run --locked
 ```
 
-The standard tests exercise the model, schema migration, atomic/no-clobber writes, recovery, named save/reopen, and stale preview event rejection without external TeX tools. With rtex, TeX Live, and Ghostscript configured, run the real-engine opt-in suite:
+The standard tests cover model and writing-edit paths, including Unicode/selection/clipboard handling, slash formatting, and shared undo/redo, as well as schema migration, atomic/no-clobber writes, recovery, named save/reopen, and stale preview event rejection without external TeX tools. With rtex, TeX Live, and Ghostscript configured, run the real-engine opt-in suite:
 
 ```sh
 cargo test --locked -- --ignored --skip real_rtex_typing_pipeline --test-threads=2
@@ -59,11 +59,22 @@ This suite covers real rtex rendering and updates, fallback, and the structured 
 cargo test --locked real_lualatex_export -- --ignored
 ```
 
-Use the walkthrough below to inspect the exported PDF visually. Run the [v0.0.3 timing benchmark](performance.md#lustrine-live-preview-pipeline-v003-follow-up) separately, without competing tests, when comparing historical results. Record actual check results and platform limitations in [Status](status.md). These commands are verification steps, not a pass report or approval to start v0.2.0.
+Use the [v0.2.0 review walkthrough](#v020-review-walkthrough) to inspect the current writing experience and preview. Run the [v0.0.3 timing benchmark](performance.md#lustrine-live-preview-pipeline-v003-follow-up) separately, without competing tests, when comparing historical results. Record actual check results and platform limitations in [Status](status.md); this document makes no claim that the checks or walkthrough were run. Passing checks alone does not authorize v0.3.0.
+
+## v0.2.0 review walkthrough
+
+This is a test plan, not a verification report. Use disposable files and a separate `LUSTRINE_DATA_DIR` if you want to avoid affecting existing local state. Use only source you trust for preview or PDF export: LuaLaTeX is not sandboxed.
+
+1. **Check the default editor and scrollbars.** Launch the unsaved **Editing in place** sample. Cards should have Kit's default editor appearance and numbered gutter, with a type label above each editor. Wrap a short paragraph, then make it longer than 20 display rows. The card should grow to fit, then scroll internally at the cap; the document scrollbar should stay at the right edge of the editor pane as you scroll between cards. Open **Details**, then return to writing.
+2. **Build a section tree.** Create a blank project. With the document root selected, click **Add section**, then name the focused heading. Select the new section and choose **Add subsection**, then repeat with **Add subsubsection**. Check indentation, expansion, and navigation, then select the root to add a sibling section. The toolbar and `/` commands still change block types; verify that changes to section headings appear in the tree.
+3. **Format, navigate, select, and use the clipboard.** Select prose and try Cmd+B, Cmd+I, and Cmd+Shift+C. Type and move the caret around multibyte Unicode text. Use keyboard boundary navigation, Shift+arrows across blocks, and select-all; then copy and paste plain text across block boundaries. Mouse dragging selects within a card; use the keyboard to select across cards. Do not expect rich-text clipboard interoperability.
+4. **Check grouped history and reordering.** Type a short run of characters without a pause and undo once; check that the typing run is grouped. Make a separate formatting or block change and check it remains a separate history step. Select a block and use Option+Shift+Up/Down to reorder it; verify the text, marks, and outline stay with the block as applicable.
+5. **Check project and legacy-format compatibility.** Save a new project as `.lus`, close and reopen it, and compare content, marks, block types, metadata, and settings. With disposable copies, open a legacy flat-v0 or envelope-v1 project and a v1 recovery snapshot, then save and confirm new project/recovery writes use v2. Open an existing `.lustrine` file, save at its original path, and use **Save As…** for a `.lus` copy. Keep the existing SQLite data in place; it is not part of this format migration.
+6. **Check live preview and trust prompts.** With rtex 0.0.9 and LuaLaTeX configured, edit known-safe content and choose **Start live**. Confirm that a new, opened, or recovered document asks before its first preview; cancel should leave preview stopped. Confirm only when the source is trusted. PDF export asks independently each time. Shell escape is disabled, but LuaLaTeX is not sandboxed; do not preview or compile untrusted source.
 
 ## Phase 2 review walkthrough
 
-Use disposable files and a separate `LUSTRINE_DATA_DIR` if you want to test without affecting existing local state. Use only trusted source for preview or PDF export: LuaLaTeX is not sandboxed.
+Historical v0.1.0 / Phase 2 review instructions retained for context; use the v0.2.0 walkthrough above for the current release. Use disposable files and a separate `LUSTRINE_DATA_DIR` if you want to test without affecting existing local state. Use only trusted source for preview or PDF export: LuaLaTeX is not sandboxed.
 
 1. **Edit and preview the built-in sample.** Launch and confirm **Editing in place** is an unsaved draft. Click **Start live**, change `careful` to `precise` in the first block, and check that the preview updates. Move to page two, zoom, and pause/restart. The sample is initially trusted, but does not typeset at launch.
 2. **Create and edit a project.** Choose **File → New Project** for a blank paragraph. Change title, author, page preset or size, then add a heading and a math block (no outer display delimiters). Use **Undo** and **Redo** across changes. Check that the old preview is cleared and that **Start live** prompts for trust; cancel first, then confirm if you trust the source.

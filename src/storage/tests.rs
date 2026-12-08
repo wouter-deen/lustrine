@@ -8,28 +8,138 @@ fn document() -> Document {
     document
 }
 
+const OLD_DOCUMENT_JSON: &str = r#"{"id":"11111111-1111-4111-8111-111111111111","title":"Old project","author":"Ada","settings":{"template":"compact","font_size":"10pt"},"preamble":"\\newcommand{\\old}{yes}","blocks":[{"id":"22222222-2222-4222-8222-222222222222","kind":"paragraph","text":"Old wire shape"}]}"#;
+
+fn repeated_json_array(item: &str, count: usize) -> String {
+    let mut array = String::with_capacity(count.saturating_mul(item.len() + 1) + 2);
+    array.push('[');
+    for index in 0..count {
+        if index != 0 {
+            array.push(',');
+        }
+        array.push_str(item);
+    }
+    array.push(']');
+    array
+}
+
+fn old_document() -> Document {
+    use crate::document::{BlockKind, FontSize, Settings, Template};
+
+    let mut block = Block::new(BlockKind::Paragraph);
+    block.id = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+    block.text = "Old wire shape".into();
+    Document {
+        id: Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap(),
+        title: "Old project".into(),
+        author: "Ada".into(),
+        settings: Settings {
+            template: Template::Compact,
+            font_size: FontSize::Pt10,
+        },
+        preamble: r"\newcommand{\old}{yes}".into(),
+        blocks: vec![block],
+    }
+}
+
+fn rich_document() -> Document {
+    use crate::document::{BlockKind, Mark, TextStyle};
+
+    let mut paragraph = Block::new(BlockKind::Paragraph);
+    paragraph.text = "Bold italic code".into();
+    paragraph.marks = vec![
+        Mark {
+            range: 0..4,
+            style: TextStyle::Bold,
+        },
+        Mark {
+            range: 5..11,
+            style: TextStyle::Italic,
+        },
+        Mark {
+            range: 12..16,
+            style: TextStyle::Code,
+        },
+    ];
+    let mut blocks = vec![paragraph];
+    for (kind, text) in [
+        (BlockKind::Subheading, "Subheading"),
+        (BlockKind::Subsubheading, "Subsubheading"),
+        (BlockKind::BulletItem, "Bullet"),
+        (BlockKind::NumberedItem, "Numbered"),
+    ] {
+        let mut block = Block::new(kind);
+        block.text = text.into();
+        blocks.push(block);
+    }
+    let mut document = Document::new();
+    document.title = "Rich portable draft".into();
+    document.blocks = blocks;
+    document
+}
+
 #[test]
-fn portable_project_round_trips_and_migrates_flat_v0() {
+fn portable_project_reads_actual_v0_and_v1_wire_shapes_and_writes_v2() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("portable.lustrine");
-    let document = document();
-    let mut flat = serde_json::to_value(&document).unwrap();
-    flat.as_object_mut()
-        .unwrap()
-        .insert("version".into(), 0.into());
-    let legacy_bytes = serde_json::to_vec(&flat).unwrap();
-    fs::write(&path, &legacy_bytes).unwrap();
+    let expected = old_document();
+    let flat_v0 = format!("{{\"version\":0,{}", &OLD_DOCUMENT_JSON[1..]);
+    let envelope_v1 = format!(r#"{{"version":1,"document":{OLD_DOCUMENT_JSON}}}"#);
 
-    assert_eq!(load_project(&path).unwrap(), document);
-    assert_eq!(fs::read(&path).unwrap(), legacy_bytes);
-    save_project(&path, &document, true).unwrap();
+    for old_wire in [flat_v0, envelope_v1] {
+        fs::write(&path, old_wire.as_bytes()).unwrap();
+        assert_eq!(load_project(&path).unwrap(), expected);
+        assert_eq!(fs::read(&path).unwrap(), old_wire.as_bytes());
+    }
+
+    save_project(&path, &expected, true).unwrap();
     let envelope: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(envelope["version"], 1);
+    assert_eq!(envelope["version"], 2);
     assert_eq!(
         envelope["document"],
-        serde_json::to_value(&document).unwrap()
+        serde_json::to_value(&expected).unwrap()
     );
-    assert_eq!(load_project(&path).unwrap(), document);
+    assert_eq!(load_project(&path).unwrap(), expected);
+}
+
+#[test]
+fn rich_v2_project_and_recovery_round_trip_marks_and_writing_block_kinds() {
+    let directory = tempfile::tempdir().unwrap();
+    let project_path = directory.path().join("rich.lus");
+    let recovery_root = directory.path().join("app-data");
+    let document = rich_document();
+
+    save_checked(&project_path, &document, None).unwrap();
+    let encoded: serde_json::Value =
+        serde_json::from_slice(&fs::read(&project_path).unwrap()).unwrap();
+    assert_eq!(encoded["version"], PROJECT_VERSION);
+    assert_eq!(
+        encoded["document"]["blocks"][0]["marks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(encoded["document"]["blocks"][1]["kind"], "subheading");
+    assert_eq!(encoded["document"]["blocks"][2]["kind"], "subsubheading");
+    assert_eq!(encoded["document"]["blocks"][3]["kind"], "bullet_item");
+    assert_eq!(encoded["document"]["blocks"][4]["kind"], "numbered_item");
+    assert_eq!(load_project(&project_path).unwrap(), document);
+
+    let recovery = RecoveryStore::open(&recovery_root).unwrap();
+    recovery
+        .write_recovery(&document, Some(&project_path), 42)
+        .unwrap();
+    let (_, header) = open_recovery(&recovery.recovery_path(document.id), document.id).unwrap();
+    assert_eq!(header.version, RECOVERY_VERSION);
+    assert_eq!(header.revision, 42);
+    assert_eq!(
+        recovery.load_recovery(document.id).unwrap(),
+        (
+            document,
+            Some(normalize_project_path(&project_path).unwrap())
+        )
+    );
 }
 
 #[test]
@@ -56,10 +166,10 @@ fn malformed_and_unsupported_projects_are_rejected() {
             r#"{"version":99,"future":{}}"#,
             "unsupported schema version 99",
         ),
-        (r#"{"version":1,"version":1}"#, "duplicate field"),
-        (r#"{"version":1,"document":{}}"#, "decode project"),
+        (r#"{"version":2,"version":2}"#, "duplicate field"),
+        (r#"{"version":2,"document":{}}"#, "decode project"),
         (
-            r#"{"version":1,"document":null,"unexpected":true}"#,
+            r#"{"version":2,"document":null,"unexpected":true}"#,
             "decode project",
         ),
         (r#"{"document":{}}"#, "missing field `version`"),
@@ -74,7 +184,7 @@ fn malformed_and_unsupported_projects_are_rejected() {
     let mut invalid = document();
     invalid.id = Uuid::nil();
     let json = serde_json::to_vec(&ProjectEnvelope {
-        version: 1,
+        version: PROJECT_VERSION,
         document: invalid,
     })
     .unwrap();
@@ -235,6 +345,45 @@ fn no_clobber_treats_a_dangling_symlink_as_an_existing_entry() {
 }
 
 #[test]
+fn old_recovery_v1_wire_shape_loads_without_losing_document_or_metadata() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("app-data");
+    let project = directory.path().join("old.lustrine");
+    let expected = old_document();
+    let store = RecoveryStore::open(&root).unwrap();
+    let header = RecoveryHeader {
+        version: LEGACY_RECOVERY_VERSION,
+        id: expected.id,
+        path: Some(encode_project_path(&project).unwrap()),
+        title: expected.title.clone(),
+        revision: 17,
+    };
+    let snapshot = store.recovery_path(expected.id);
+    let mut old_wire = serde_json::to_vec(&header).unwrap();
+    old_wire.push(b'\n');
+    old_wire.extend_from_slice(OLD_DOCUMENT_JSON.as_bytes());
+    old_wire.push(b'\n');
+    fs::write(&snapshot, &old_wire).unwrap();
+
+    let (entries, warnings) = store.list_recoveries().unwrap();
+    assert!(warnings.is_empty());
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].id, expected.id);
+    assert_eq!(entries[0].title, expected.title);
+    assert_eq!(
+        entries[0].path,
+        Some(normalize_project_path(&project).unwrap())
+    );
+    let (_, loaded_header) = open_recovery(&snapshot, expected.id).unwrap();
+    assert_eq!(loaded_header.revision, 17);
+    assert_eq!(loaded_header.version, LEGACY_RECOVERY_VERSION);
+    assert_eq!(
+        store.load_recovery(expected.id).unwrap(),
+        (expected, Some(normalize_project_path(&project).unwrap()))
+    );
+}
+
+#[test]
 fn recovery_reopens_without_touching_the_project_and_requires_explicit_clear() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("app-data");
@@ -268,6 +417,7 @@ fn recovery_reopens_without_touching_the_project_and_requires_explicit_clear() {
     assert_eq!(entry.path.as_ref(), Some(&project_path));
     assert_eq!(entry.title, edited.title);
     let (_, header) = open_recovery(&store.recovery_path(saved.id), saved.id).unwrap();
+    assert_eq!(header.version, RECOVERY_VERSION);
     assert_eq!(header.revision, 5);
     assert_eq!(
         store.load_recovery(saved.id).unwrap(),
@@ -445,6 +595,90 @@ fn project_and_recovery_reads_are_bounded() {
             .load_recovery(document.id)
             .unwrap_err()
             .contains("byte limit")
+    );
+}
+
+#[test]
+fn project_versions_and_recovery_reject_oversized_block_arrays_during_preflight() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("too-many-blocks.lus");
+    let blocks = repeated_json_array("{}", MAX_BLOCKS + 1);
+
+    for version in [0, LEGACY_PROJECT_VERSION, PROJECT_VERSION] {
+        let json = if version == 0 {
+            format!(r#"{{"version":0,"blocks":{blocks}}}"#)
+        } else {
+            format!(r#"{{"version":{version},"document":{{"blocks":{blocks}}}}}"#)
+        };
+        fs::write(&path, json).unwrap();
+        let error = load_project(&path).unwrap_err();
+        assert!(error.contains("block limit"), "{error}");
+    }
+
+    let store = RecoveryStore::open(directory.path()).unwrap();
+    let id = Uuid::new_v4();
+    let title = "Too many blocks";
+    let header = RecoveryHeader {
+        version: RECOVERY_VERSION,
+        id,
+        path: None,
+        title: title.into(),
+        revision: 1,
+    };
+    let snapshot = store.recovery_path(id);
+    let mut json = serde_json::to_vec(&header).unwrap();
+    json.push(b'\n');
+    json.extend_from_slice(format!(r#"{{"blocks":{blocks}}}"#).as_bytes());
+    json.push(b'\n');
+    fs::write(&snapshot, json).unwrap();
+
+    let error = store.load_recovery(id).unwrap_err();
+    assert!(error.contains("block limit"), "{error}");
+}
+
+#[test]
+fn project_and_recovery_reject_aggregate_marks_during_preflight() {
+    let directory = tempfile::tempdir().unwrap();
+    let id = Uuid::new_v4();
+    let max_marks = MAX_SOURCE_BYTES / std::mem::size_of::<Mark>();
+    assert!(max_marks * std::mem::size_of::<Mark>() <= MAX_SOURCE_BYTES);
+    assert!((max_marks + 1) * std::mem::size_of::<Mark>() > MAX_SOURCE_BYTES);
+    let marks_per_block = max_marks / 2 + 1;
+    let marks = repeated_json_array("null", marks_per_block);
+    let blocks = format!(r#"[{{"marks":{marks}}},{{"marks":{marks}}}]"#);
+    let document = format!(r#"{{"id":"{id}","title":"Too many marks","blocks":{blocks}}}"#);
+
+    let project_path = directory.path().join("too-many-marks.lus");
+    fs::write(
+        &project_path,
+        format!(r#"{{"version":2,"document":{document}}}"#),
+    )
+    .unwrap();
+    let error = load_project(&project_path).unwrap_err();
+    assert!(
+        error.contains("aggregate formatting-mark budget"),
+        "{error}"
+    );
+
+    let store = RecoveryStore::open(directory.path()).unwrap();
+    let header = RecoveryHeader {
+        version: RECOVERY_VERSION,
+        id,
+        path: None,
+        title: "Too many marks".into(),
+        revision: 1,
+    };
+    let snapshot = store.recovery_path(id);
+    let mut json = serde_json::to_vec(&header).unwrap();
+    json.push(b'\n');
+    json.extend_from_slice(document.as_bytes());
+    json.push(b'\n');
+    fs::write(&snapshot, json).unwrap();
+
+    let error = store.load_recovery(id).unwrap_err();
+    assert!(
+        error.contains("aggregate formatting-mark budget"),
+        "{error}"
     );
 }
 

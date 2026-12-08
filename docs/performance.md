@@ -5,7 +5,7 @@
 Reproduce the two-page, 12-second typing burst (one edit about every 75 ms):
 
 ```sh
-cargo test --locked --bin lustrine real_rtex_typing_pipeline -- --ignored --nocapture --test-threads=1
+cargo test --locked --bin Lustrine real_rtex_typing_pipeline -- --ignored --nocapture --test-threads=1
 ```
 
 This measures submission to a revision-matched prepared frame, including rtex transport and Lustrine's compositor, **not** screen presentation. It reports rtex's own timing separately. On the Apple M3 Pro/macOS 27.2.1 with rtex 0.0.9 and TeX Live 2022:

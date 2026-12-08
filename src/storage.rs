@@ -6,22 +6,29 @@ use std::{
 };
 
 use rusqlite::{Connection, TransactionBehavior, params};
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Serialize,
+    de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor},
+};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
-use crate::document::{Block, Document, Settings};
+use crate::document::{Block, Document, MAX_BLOCKS, MAX_SOURCE_BYTES, Mark, Settings};
 
-const PROJECT_VERSION: u64 = 1;
-const RECOVERY_VERSION: u64 = 1;
+const PROJECT_VERSION: u64 = 2;
+const RECOVERY_VERSION: u64 = 2;
+const LEGACY_PROJECT_VERSION: u64 = 1;
+const LEGACY_RECOVERY_VERSION: u64 = 1;
 const DATABASE_VERSION: i64 = 2;
 const DATABASE_FILE: &str = "state.sqlite3";
 const RECOVERY_DIR: &str = "recovery";
-// The model permits 2 MiB of text and 4096 blocks. Even at six JSON bytes per
-// text byte, this leaves 4 MiB for IDs, keys, settings and pretty-print overhead.
-const MAX_DOCUMENT_JSON: u64 = 16 * 1024 * 1024;
+// Model validation charges each mark's in-memory size against the 2 MiB text
+// budget. This leaves ample room for JSON expansion while keeping project and
+// recovery document payloads under the same explicit 64 MiB bound.
+const MAX_DOCUMENT_JSON: u64 = 64 * 1024 * 1024;
 // A title and a native path encoded as a JSON byte array, including delimiters.
 const MAX_RECOVERY_HEADER: u64 = 512 * 1024;
+const MAX_DOCUMENT_MARKS: usize = MAX_SOURCE_BYTES / std::mem::size_of::<Mark>();
 
 #[derive(Deserialize)]
 struct ProjectVersion {
@@ -33,6 +40,200 @@ struct ProjectVersion {
 struct ProjectEnvelope<T> {
     version: u64,
     document: T,
+}
+
+#[derive(Deserialize)]
+struct ProjectDocumentBudgetProbe {
+    #[serde(rename = "document")]
+    _document: DocumentBudgetProbe,
+}
+
+struct DocumentBudgetProbe;
+
+impl<'de> Deserialize<'de> for DocumentBudgetProbe {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct DocumentVisitor;
+
+        impl<'de> Visitor<'de> for DocumentVisitor {
+            type Value = DocumentBudgetProbe;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a document object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut mark_count = 0;
+                while let Some(field) = map.next_key::<String>()? {
+                    if field == "blocks" {
+                        map.next_value_seed(BlocksBudgetSeed {
+                            mark_count: &mut mark_count,
+                        })?;
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(DocumentBudgetProbe)
+            }
+        }
+
+        deserializer.deserialize_map(DocumentVisitor)
+    }
+}
+
+struct BlocksBudgetSeed<'a> {
+    mark_count: &'a mut usize,
+}
+
+impl<'de> DeserializeSeed<'de> for BlocksBudgetSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct BlocksVisitor<'a> {
+            mark_count: &'a mut usize,
+        }
+
+        impl<'de> Visitor<'de> for BlocksVisitor<'_> {
+            type Value = ();
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a bounded block array")
+            }
+
+            fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut count = 0;
+                while let Some(()) = sequence.next_element_seed(BlockBudgetSeed {
+                    mark_count: &mut *self.mark_count,
+                })? {
+                    count += 1;
+                    if count > MAX_BLOCKS {
+                        return Err(de::Error::custom(format_args!(
+                            "document exceeds the {MAX_BLOCKS}-block limit"
+                        )));
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        deserializer.deserialize_seq(BlocksVisitor {
+            mark_count: self.mark_count,
+        })
+    }
+}
+
+struct BlockBudgetSeed<'a> {
+    mark_count: &'a mut usize,
+}
+
+impl<'de> DeserializeSeed<'de> for BlockBudgetSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct BlockVisitor<'a> {
+            mark_count: &'a mut usize,
+        }
+
+        impl<'de> Visitor<'de> for BlockVisitor<'_> {
+            type Value = ();
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a block object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                while let Some(field) = map.next_key::<String>()? {
+                    if field == "marks" {
+                        map.next_value_seed(MarksBudgetSeed {
+                            mark_count: &mut *self.mark_count,
+                        })?;
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        deserializer.deserialize_map(BlockVisitor {
+            mark_count: self.mark_count,
+        })
+    }
+}
+
+struct MarksBudgetSeed<'a> {
+    mark_count: &'a mut usize,
+}
+
+impl<'de> DeserializeSeed<'de> for MarksBudgetSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct MarksVisitor<'a> {
+            mark_count: &'a mut usize,
+        }
+
+        impl<'de> Visitor<'de> for MarksVisitor<'_> {
+            type Value = ();
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a bounded mark array")
+            }
+
+            fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while sequence.next_element::<IgnoredAny>()?.is_some() {
+                    *self.mark_count += 1;
+                    if *self.mark_count > MAX_DOCUMENT_MARKS {
+                        return Err(de::Error::custom(format_args!(
+                            "document exceeds the {MAX_SOURCE_BYTES}-byte aggregate formatting-mark budget"
+                        )));
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        deserializer.deserialize_seq(MarksVisitor {
+            mark_count: self.mark_count,
+        })
+    }
+}
+
+// Count only the bounded arrays here; the regular schema decode below remains
+// responsible for duplicate keys, unknown fields, and all model values.
+fn preflight_project_document(input: &[u8], version: u64) -> Result<(), serde_json::Error> {
+    if version == 0 {
+        serde_json::from_slice::<DocumentBudgetProbe>(input).map(|_| ())
+    } else {
+        serde_json::from_slice::<ProjectDocumentBudgetProbe>(input).map(|_| ())
+    }
+}
+
+fn preflight_recovery_document(input: &[u8]) -> Result<(), serde_json::Error> {
+    serde_json::from_slice::<DocumentBudgetProbe>(input).map(|_| ())
 }
 
 // Keep the flat v0 fields explicit: serde's flatten is incompatible with
@@ -74,10 +275,16 @@ fn read_project(path: &Path, follow_links: bool) -> Result<Document, String> {
     let version = serde_json::from_slice::<ProjectVersion>(&input)
         .map_err(|error| at(path, "read project version", error))?
         .version;
+    if matches!(version, 0 | LEGACY_PROJECT_VERSION | PROJECT_VERSION) {
+        preflight_project_document(&input, version)
+            .map_err(|error| at(path, "decode project", error))?;
+    }
     let document = match version {
         0 => serde_json::from_slice::<LegacyProject>(&input).map(Document::from),
-        PROJECT_VERSION => serde_json::from_slice::<ProjectEnvelope<Document>>(&input)
-            .map(|project| project.document),
+        LEGACY_PROJECT_VERSION | PROJECT_VERSION => {
+            serde_json::from_slice::<ProjectEnvelope<Document>>(&input)
+                .map(|project| project.document)
+        }
         _ => {
             return Err(at(
                 path,
@@ -335,6 +542,8 @@ impl RecoveryStore {
             &snapshot,
             "read recovery document",
         )?;
+        preflight_recovery_document(&payload)
+            .map_err(|error| at(&snapshot, "decode recovery document", error))?;
         let document: Document = serde_json::from_slice(&payload)
             .map_err(|error| at(&snapshot, "decode recovery document", error))?;
         if document.id != id || document.title != header.title {
@@ -485,7 +694,7 @@ fn open_recovery(snapshot: &Path, id: Uuid) -> Result<(BufReader<File>, Recovery
     )?;
     let header: RecoveryHeader = serde_json::from_slice(&line)
         .map_err(|error| at(snapshot, "decode recovery header", error))?;
-    if header.version != RECOVERY_VERSION {
+    if !matches!(header.version, LEGACY_RECOVERY_VERSION | RECOVERY_VERSION) {
         return Err(at(
             snapshot,
             "load recovery",

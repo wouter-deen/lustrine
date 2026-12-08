@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 pub(crate) const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_METADATA_BYTES: usize = 4096;
-const MAX_BLOCKS: usize = 4096;
+pub(crate) const MAX_BLOCKS: usize = 4096;
 const MAX_HISTORY_ENTRIES: usize = 64;
 const MAX_HISTORY_BYTES: usize = 16 * 1024 * 1024;
 
@@ -30,6 +30,8 @@ pub(crate) struct Block {
     pub id: Uuid,
     pub kind: BlockKind,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<Mark>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,10 +39,29 @@ pub(crate) struct Block {
 pub(crate) enum BlockKind {
     Paragraph,
     Heading,
+    Subheading,
+    Subsubheading,
+    BulletItem,
+    NumberedItem,
     /// Trusted LaTeX math body, without outer display delimiters.
     Equation,
     /// Trusted LaTeX passed through as written.
     RawLatex,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TextStyle {
+    Bold,
+    Italic,
+    Code,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Mark {
+    pub range: Range<usize>,
+    pub style: TextStyle,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,7 +103,8 @@ pub(crate) struct Generated {
 pub(crate) struct BlockMapping {
     pub block_id: Uuid,
     /// Half-open UTF-8 byte range in `Generated::source`, including any block
-    /// wrapper but not the following separator. Empty ranges own no bytes.
+    /// wrapper but not the following separator. Grouped-list environment wrappers
+    /// belong to the first and last item mappings. Empty ranges own no bytes.
     pub range: Range<usize>,
 }
 
@@ -92,8 +114,81 @@ impl Block {
             id: Uuid::new_v4(),
             kind,
             text: String::new(),
+            marks: Vec::new(),
         }
     }
+}
+
+impl TextStyle {
+    fn index(self) -> usize {
+        match self {
+            Self::Bold => 0,
+            Self::Italic => 1,
+            Self::Code => 2,
+        }
+    }
+}
+
+fn check_text(text: &str, bytes: &mut usize) -> Result<(), &'static str> {
+    *bytes = (*bytes).saturating_add(text.len());
+    if *bytes > MAX_SOURCE_BYTES {
+        return Err("Document text exceeds the 2 MiB limit.");
+    }
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+    {
+        return Err("Document text contains an unsupported control character.");
+    }
+    Ok(())
+}
+
+fn validate_marks(block: &Block, index: usize, bytes: &mut usize) -> Result<(), String> {
+    if block.marks.is_empty() {
+        return Ok(());
+    }
+    if matches!(block.kind, BlockKind::Equation | BlockKind::RawLatex) {
+        return Err(format!(
+            "Block {} cannot contain text formatting marks.",
+            index + 1
+        ));
+    }
+
+    *bytes = (*bytes).saturating_add(block.marks.len().saturating_mul(mem::size_of::<Mark>()));
+    if *bytes > MAX_SOURCE_BYTES {
+        return Err("Document text and formatting marks exceed the 2 MiB limit.".into());
+    }
+
+    let mut ranges: [Vec<Range<usize>>; 3] = std::array::from_fn(|_| Vec::new());
+    for mark in &block.marks {
+        if mark.range.start >= mark.range.end {
+            return Err(format!(
+                "Block {} contains an empty or reversed formatting range.",
+                index + 1
+            ));
+        }
+        if mark.range.end > block.text.len()
+            || !block.text.is_char_boundary(mark.range.start)
+            || !block.text.is_char_boundary(mark.range.end)
+        {
+            return Err(format!(
+                "Block {} contains a formatting range outside UTF-8 character boundaries.",
+                index + 1
+            ));
+        }
+        ranges[mark.style.index()].push(mark.range.clone());
+    }
+
+    for spans in &mut ranges {
+        spans.sort_unstable_by_key(|range| (range.start, range.end));
+        if spans.windows(2).any(|pair| pair[1].start < pair[0].end) {
+            return Err(format!(
+                "Block {} contains overlapping marks with the same style.",
+                index + 1
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl Document {
@@ -168,21 +263,8 @@ impl Document {
         }
 
         let mut bytes = 0usize;
-        let mut check_text = |text: &str| {
-            bytes = bytes.saturating_add(text.len());
-            if bytes > MAX_SOURCE_BYTES {
-                return Err("Document text exceeds the 2 MiB limit.");
-            }
-            if text
-                .chars()
-                .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
-            {
-                return Err("Document text contains an unsupported control character.");
-            }
-            Ok(())
-        };
         for text in [&self.title, &self.author, &self.preamble] {
-            check_text(text)?;
+            check_text(text, &mut bytes)?;
         }
         let mut ids = HashSet::with_capacity(self.blocks.len() + 1);
         ids.insert(self.id);
@@ -190,11 +272,63 @@ impl Document {
             if block.id.is_nil() || !ids.insert(block.id) {
                 return Err(format!("Block {} has a nil or duplicate ID.", index + 1));
             }
-            check_text(&block.text)?;
+            check_text(&block.text, &mut bytes)?;
+            validate_marks(block, index, &mut bytes)?;
         }
 
         self.write_source(&mut Output::default(), |_, _| {})
             .map_err(|_| "Generated LaTeX exceeds the 2 MiB limit.".into())
+    }
+
+    /// Returns the immediate body of a heading, or the front matter before the
+    /// first heading when `section` is `None`. An unknown heading has no body.
+    pub(crate) fn section_source(&self, section: Option<Uuid>) -> Option<String> {
+        let range = self.section_body_range(section)?;
+        Some(project_section_body(&self.blocks[range]))
+    }
+
+    /// Changes only the selected body, keeping its first block ID when possible.
+    /// An unchanged projection leaves legacy semantic blocks and marks intact.
+    pub(crate) fn replace_section_source(&mut self, section: Option<Uuid>, source: String) -> bool {
+        let Some(range) = self.section_body_range(section) else {
+            return false;
+        };
+        let body = &self.blocks[range.clone()];
+        let unchanged = match body {
+            [block] if block.kind == BlockKind::RawLatex => block.text == source,
+            _ => project_section_body(body) == source,
+        };
+        if unchanged {
+            return false;
+        }
+        let mut block = match body.first() {
+            Some(first) => Block {
+                id: first.id,
+                kind: BlockKind::RawLatex,
+                text: String::new(),
+                marks: Vec::new(),
+            },
+            None => Block::new(BlockKind::RawLatex),
+        };
+        block.text = source;
+        self.blocks.splice(range, [block]);
+        true
+    }
+
+    fn section_body_range(&self, section: Option<Uuid>) -> Option<Range<usize>> {
+        let start = match section {
+            None => 0,
+            Some(id) => self
+                .blocks
+                .iter()
+                .position(|block| block.id == id && is_section_heading(block.kind))?
+                + 1,
+        };
+        let end = self.blocks[start..]
+            .iter()
+            .position(|block| is_section_heading(block.kind))
+            .map_or(self.blocks.len(), |offset| start + offset);
+        Some(start..end)
     }
 
     /// Generates a single LuaLaTeX source file (the engine's `main.tex`). No
@@ -230,10 +364,12 @@ impl Document {
         writeln!(out, r"\documentclass[{size}]{{article}}")?;
         writeln!(out, r"\usepackage[{geometry}]{{geometry}}")?;
         out.write_str("\\usepackage{fontspec}\n")?;
+        // Load amsmath before unicode-math for both legacy equations and raw
+        // section bodies, which may contain environments such as align.
         if self
             .blocks
             .iter()
-            .any(|block| block.kind == BlockKind::Equation)
+            .any(|block| matches!(block.kind, BlockKind::Equation | BlockKind::RawLatex))
         {
             out.write_str("\\usepackage{amsmath}\n")?;
         }
@@ -262,14 +398,62 @@ impl Document {
         }
         out.write_char('\n')?;
 
-        let mut has_body = has_title;
-        for block in &self.blocks {
+        if !write_blocks(&self.blocks, out, map)? && !has_title {
+            // An empty document still exports a blank page, not an empty PDF job.
+            out.write_str("\\null\n")?;has_body = has_title;
+        let mut index = 0;
+        while index < self.blocks.len() {
+            let block = &self.blocks[index];
+            if matches!(block.kind, BlockKind::BulletItem | BlockKind::NumberedItem) {
+                let kind = block.kind;
+                let end = (index + 1..self.blocks.len())
+                    .find(|&next| self.blocks[next].kind != kind)
+                    .unwrap_or(self.blocks.len());
+                let environment = match kind {
+                    BlockKind::BulletItem => "itemize",
+                    BlockKind::NumberedItem => "enumerate",
+                    _ => unreachable!(),
+                };
+                let group_start = out.len;
+                writeln!(out, "\\begin{{{environment}}}")?;
+                for item_index in index..end {
+                    let item = &self.blocks[item_index];
+                    let start = if item_index == index {
+                        group_start
+                    } else {
+                        out.len
+                    };
+                    out.write_str("\\item ")?;
+                    write_marked_plain(out, &item.text, &item.marks)?;
+                    let is_last = item_index + 1 == end;
+                    if is_last {
+                        write!(out, "\n\\end{{{environment}}}")?;
+                    }
+                    map(item.id, start..out.len);
+                    if !is_last {
+                        out.write_char('\n')?;
+                    }
+                }
+                has_body = true;
+                out.write_str("\n\n")?;
+                index = end;
+                continue;
+            }
+
             let start = out.len;
             match block.kind {
-                BlockKind::Paragraph => write_plain(out, &block.text)?,
-                BlockKind::Heading if !plain_empty(&block.text) => {
-                    out.write_str("\\section*{")?;
-                    write_plain(out, &block.text)?;
+                BlockKind::Paragraph => write_marked_plain(out, &block.text, &block.marks)?,
+                BlockKind::Heading | BlockKind::Subheading | BlockKind::Subsubheading
+                    if !plain_empty(&block.text) =>
+                {
+                    let command = match block.kind {
+                        BlockKind::Heading => "section",
+                        BlockKind::Subheading => "subsection",
+                        BlockKind::Subsubheading => "subsubsection",
+                        _ => unreachable!(),
+                    };
+                    write!(out, "\\{command}*{{")?;
+                    write_marked_plain(out, &block.text, &block.marks)?;
                     out.write_char('}')?;
                 }
                 BlockKind::Equation if !plain_empty(&block.text) => {
@@ -284,6 +468,7 @@ impl Document {
                 // The live engine sees ordinary TeX paragraph boundaries.
                 out.write_str("\n\n")?;
             }
+            index += 1;
         }
         if !has_body {
             // An empty document still exports a blank page, not an empty PDF job.
@@ -293,7 +478,7 @@ impl Document {
     }
 }
 
-/// The same emitter drives generation and allocation-free size validation.
+/// The same emitter drives generation and bounded size validation.
 #[derive(Default)]
 struct Output<'a> {
     source: Option<&'a mut String>,
@@ -332,23 +517,135 @@ fn write_plain(out: &mut impl fmt::Write, text: &str) -> fmt::Result {
         if mem::take(&mut space) {
             out.write_char(' ')?;
         }
-        out.write_str(match c {
-            '\\' => r"\textbackslash{}",
-            '{' => r"\{",
-            '}' => r"\}",
-            '$' => r"\$",
-            '&' => r"\&",
-            '#' => r"\#",
-            '^' => r"\textasciicircum{}",
-            '_' => r"\_",
-            '%' => r"\%",
-            '~' => r"\textasciitilde{}",
-            _ => {
-                out.write_char(c)?;
-                continue;
-            }
-        })?;
+        write_plain_char(out, c)?;
     }
+    Ok(())
+}
+
+fn write_plain_char(out: &mut impl fmt::Write, c: char) -> fmt::Result {
+    match c {
+        '\\' => out.write_str(r"\textbackslash{}"),
+        '{' => out.write_str(r"\{"),
+        '}' => out.write_str(r"\}"),
+        '$' => out.write_str(r"\$"),
+        '&' => out.write_str(r"\&"),
+        '#' => out.write_str(r"\#"),
+        '^' => out.write_str(r"\textasciicircum{}"),
+        '_' => out.write_str(r"\_"),
+        '%' => out.write_str(r"\%"),
+        '~' => out.write_str(r"\textasciitilde{}"),
+        _ => out.write_char(c),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StyleEvent {
+    offset: usize,
+    style: TextStyle,
+    starts: bool,
+}
+
+fn write_marked_plain(out: &mut impl fmt::Write, text: &str, marks: &[Mark]) -> fmt::Result {
+    if marks.is_empty() {
+        return write_plain(out, text);
+    }
+
+    let mut events = Vec::with_capacity(marks.len().saturating_mul(2));
+    for mark in marks {
+        if mark.range.start < mark.range.end
+            && mark.range.end <= text.len()
+            && text.is_char_boundary(mark.range.start)
+            && text.is_char_boundary(mark.range.end)
+        {
+            events.push(StyleEvent {
+                offset: mark.range.start,
+                style: mark.style,
+                starts: true,
+            });
+            events.push(StyleEvent {
+                offset: mark.range.end,
+                style: mark.style,
+                starts: false,
+            });
+        }
+    }
+    events.sort_unstable_by_key(|event| (event.offset, event.style.index()));
+
+    let mut counts = [0usize; 3];
+    let mut event_index = 0;
+    let mut active = [false; 3];
+    let mut pending_space: Option<[bool; 3]> = None;
+    let mut emitted = false;
+
+    for (offset, character) in text.char_indices() {
+        while event_index < events.len() && events[event_index].offset <= offset {
+            let event = events[event_index];
+            let count = &mut counts[event.style.index()];
+            if event.starts {
+                *count += 1;
+            } else {
+                *count = count.saturating_sub(1);
+            }
+            event_index += 1;
+        }
+        let styles = counts.map(|count| count > 0);
+        if plain_space(character) {
+            if emitted {
+                if let Some(pending) = &mut pending_space {
+                    for (pending_style, style) in pending.iter_mut().zip(styles) {
+                        *pending_style |= style;
+                    }
+                } else {
+                    pending_space = Some(styles);
+                }
+            }
+            continue;
+        }
+        if let Some(space_styles) = pending_space.take() {
+            write_styled_char(out, &mut active, space_styles, ' ')?;
+        }
+        write_styled_char(out, &mut active, styles, character)?;
+        emitted = true;
+    }
+    transition_styles(out, &mut active, [false; 3])
+}
+
+fn write_styled_char(
+    out: &mut impl fmt::Write,
+    active: &mut [bool; 3],
+    styles: [bool; 3],
+    character: char,
+) -> fmt::Result {
+    transition_styles(out, active, styles)?;
+    write_plain_char(out, character)
+}
+
+fn transition_styles(
+    out: &mut impl fmt::Write,
+    active: &mut [bool; 3],
+    desired: [bool; 3],
+) -> fmt::Result {
+    let common = active
+        .iter()
+        .zip(desired.iter())
+        .take_while(|(current, next)| current == next)
+        .count();
+    for style in (common..3).rev() {
+        if active[style] {
+            out.write_char('}')?;
+        }
+    }
+    for (style, enabled) in desired.into_iter().enumerate().skip(common) {
+        if enabled {
+            out.write_str(match style {
+                0 => r"\textbf{",
+                1 => r"\textit{",
+                2 => r"\texttt{",
+                _ => unreachable!(),
+            })?;
+        }
+    }
+    *active = desired;
     Ok(())
 }
 
@@ -381,6 +678,14 @@ impl History {
     /// Applies a transaction to a draft. Failed and unchanged edits leave all
     /// history (including any redo branch) and the revision untouched.
     pub(crate) fn edit(&mut self, edit: impl FnOnce(&mut Document)) -> Result<bool, String> {
+        self.edit_grouped(edit, false)
+    }
+
+    pub(crate) fn edit_grouped(
+        &mut self,
+        edit: impl FnOnce(&mut Document),
+        merge: bool,
+    ) -> Result<bool, String> {
         let mut draft = self.document.clone();
         edit(&mut draft);
         if draft == self.document {
@@ -390,7 +695,10 @@ impl History {
             return Err("An edit cannot change the document ID.".into());
         }
         draft.validate()?;
-        self.undo.push(mem::replace(&mut self.document, draft));
+        let previous = mem::replace(&mut self.document, draft);
+        if !merge || !self.can_undo() || self.can_redo() {
+            self.undo.push(previous);
+        }
         self.redo = Snapshots::default();
         self.advance_revision();
         Ok(true)
@@ -452,8 +760,15 @@ impl Snapshots {
             + document
                 .blocks
                 .iter()
-                .map(|block| block.text.capacity())
-                .sum::<usize>();
+                .map(|block| {
+                    block.text.capacity().saturating_add(
+                        block
+                            .marks
+                            .capacity()
+                            .saturating_mul(mem::size_of::<Mark>()),
+                    )
+                })
+                .fold(0usize, usize::saturating_add);
         self.entries.push_back((document, bytes));
         self.bytes += bytes;
         while self.entries.len() > MAX_HISTORY_ENTRIES || self.bytes > MAX_HISTORY_BYTES {
@@ -570,6 +885,198 @@ mod tests {
             &source[generated.blocks[0].range.end..generated.blocks[1].range.start],
             "\n\n"
         );
+    }
+
+    #[test]
+    fn legacy_blocks_default_to_no_marks_and_empty_marks_stay_omitted() {
+        let document = Document::new();
+        let mut value = serde_json::to_value(&document).unwrap();
+        let block = value["blocks"][0].as_object_mut().unwrap();
+        assert!(!block.contains_key("marks"));
+
+        let restored: Document = serde_json::from_value(value.clone()).unwrap();
+        assert!(restored.blocks[0].marks.is_empty());
+        assert_eq!(serde_json::to_value(restored).unwrap(), value);
+
+        value["blocks"][0]["marks"] = serde_json::json!([{
+            "range": { "start": 0, "end": 1 },
+            "style": "bold"
+        }]);
+        let restored: Document = serde_json::from_value(value).unwrap();
+        assert_eq!(restored.blocks[0].marks[0].style, TextStyle::Bold);
+    }
+
+    #[test]
+    fn marks_validate_utf8_boundaries_overlaps_and_listed_styles() {
+        let mut document = Document::new();
+        document.blocks[0].text = "éabc".into();
+        document.blocks[0].marks = vec![
+            Mark {
+                range: 3..5,
+                style: TextStyle::Italic,
+            },
+            Mark {
+                range: 2..4,
+                style: TextStyle::Bold,
+            },
+            Mark {
+                range: 4..5,
+                style: TextStyle::Bold,
+            },
+            Mark {
+                range: 0..2,
+                style: TextStyle::Code,
+            },
+        ];
+        document.validate().unwrap();
+
+        document.blocks[0].marks.push(Mark {
+            range: 3..5,
+            style: TextStyle::Bold,
+        });
+        assert!(
+            document
+                .validate()
+                .unwrap_err()
+                .contains("overlapping marks")
+        );
+        document.blocks[0].marks.pop();
+
+        for range in [2..2, 1..2, 0..6] {
+            document.blocks[0].marks = vec![Mark {
+                range,
+                style: TextStyle::Bold,
+            }];
+            assert!(document.validate().is_err());
+        }
+
+        document.blocks[0].marks = vec![Mark {
+            range: 0..1,
+            style: TextStyle::Bold,
+        }];
+        document.blocks[0].kind = BlockKind::Equation;
+        assert!(document.validate().unwrap_err().contains("cannot contain"));
+        document.blocks[0].kind = BlockKind::RawLatex;
+        assert!(document.validate().unwrap_err().contains("cannot contain"));
+    }
+
+    #[test]
+    fn marks_are_bounded_by_validation_and_counted_in_history_memory() {
+        let mut document = Document::new();
+        let count = MAX_SOURCE_BYTES / mem::size_of::<Mark>() + 1;
+        document.blocks[0].text = "x".repeat(count);
+        document.blocks[0].marks = (0..count)
+            .map(|index| Mark {
+                range: index..index + 1,
+                style: TextStyle::Bold,
+            })
+            .collect();
+        assert!(
+            document
+                .validate()
+                .unwrap_err()
+                .contains("formatting marks")
+        );
+
+        let mut history = History::new(Document::new());
+        history
+            .edit(|document| {
+                document.blocks[0].text = "x".into();
+                document.blocks[0].marks.reserve(8);
+                document.blocks[0].marks.push(Mark {
+                    range: 0..1,
+                    style: TextStyle::Bold,
+                });
+            })
+            .unwrap();
+        history
+            .edit(|document| document.blocks[0].text.push('y'))
+            .unwrap();
+        let (snapshot, retained_bytes) = history.undo.entries.back().unwrap();
+        let expected = mem::size_of::<(Document, usize)>()
+            + snapshot.title.capacity()
+            + snapshot.author.capacity()
+            + snapshot.preamble.capacity()
+            + snapshot.blocks.capacity() * mem::size_of::<Block>()
+            + snapshot
+                .blocks
+                .iter()
+                .map(|block| {
+                    block.text.capacity() + block.marks.capacity() * mem::size_of::<Mark>()
+                })
+                .sum::<usize>();
+        assert_eq!(*retained_bytes, expected);
+    }
+
+    #[test]
+    fn inline_marks_and_semantic_blocks_emit_deterministic_wrappers_and_mappings() {
+        let mut document = Document::new();
+        let mut heading = Block::new(BlockKind::Heading);
+        heading.text = "One".into();
+        let mut subheading = Block::new(BlockKind::Subheading);
+        subheading.text = "Two".into();
+        subheading.marks.push(Mark {
+            range: 0..3,
+            style: TextStyle::Code,
+        });
+        let mut subsubheading = Block::new(BlockKind::Subsubheading);
+        subsubheading.text = "Three".into();
+        let mut bullet = Block::new(BlockKind::BulletItem);
+        bullet.text = "Alpha".into();
+        bullet.marks.push(Mark {
+            range: 0..5,
+            style: TextStyle::Bold,
+        });
+        let mut second_bullet = Block::new(BlockKind::BulletItem);
+        second_bullet.text = "Beta".into();
+        let mut paragraph = Block::new(BlockKind::Paragraph);
+        paragraph.text = "a&bcde".into();
+        paragraph.marks = vec![
+            Mark {
+                range: 0..4,
+                style: TextStyle::Bold,
+            },
+            Mark {
+                range: 2..6,
+                style: TextStyle::Italic,
+            },
+        ];
+        let mut number = Block::new(BlockKind::NumberedItem);
+        number.text = "First".into();
+        let mut second_number = Block::new(BlockKind::NumberedItem);
+        second_number.text = "Second".into();
+        document.blocks = vec![
+            heading,
+            subheading,
+            subsubheading,
+            bullet,
+            second_bullet,
+            paragraph,
+            number,
+            second_number,
+        ];
+        document.validate().unwrap();
+
+        let generated = document.generate();
+        let mapped: Vec<_> = generated
+            .blocks
+            .iter()
+            .map(|mapping| &generated.source[mapping.range.clone()])
+            .collect();
+        assert_eq!(mapped[0], r"\section*{One}");
+        assert_eq!(mapped[1], r"\subsection*{\texttt{Two}}");
+        assert_eq!(mapped[2], r"\subsubsection*{Three}");
+        assert_eq!(mapped[3], "\\begin{itemize}\n\\item \\textbf{Alpha}");
+        assert_eq!(mapped[4], "\\item Beta\n\\end{itemize}");
+        assert_eq!(mapped[5], r"\textbf{a\&\textit{bc}}\textit{de}");
+        assert_eq!(mapped[6], "\\begin{enumerate}\n\\item First");
+        assert_eq!(mapped[7], "\\item Second\n\\end{enumerate}");
+        assert_eq!(generated.blocks.len(), document.blocks.len());
+        for mapping in &generated.blocks {
+            assert!(mapping.range.end <= generated.source.len());
+            assert!(generated.source.is_char_boundary(mapping.range.start));
+            assert!(generated.source.is_char_boundary(mapping.range.end));
+        }
     }
 
     #[test]
