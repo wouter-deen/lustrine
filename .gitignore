@@ -2,3 +2,9 @@ master-prompt.md
 incremental-release.md
 /target/
 .DS_Store
+/fixtures/*.aux
+/fixtures/*.log
+/fixtures/*.fdb_latexmk
+/fixtures/*.fls
+/fixtures/*.pdf
+/fixtures/*.png

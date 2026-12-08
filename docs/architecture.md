@@ -1,13 +1,15 @@
 # Architecture
 
-## v0.0.1 — Foundation (current release)
+## v0.0.2 — First typesetting preview
 
-Lustrine is one Cargo binary, not a multi-crate workspace. `src/main.rs` bootstraps GPUI Kit, applies the theme, configures the native window and composes the workspace. The dependency is pinned to `gpui-kit` 0.11.0, which selects the compatible GPUI snapshot (`gpui-pre` 0.3.14); do not introduce a second GPUI dependency. GPUI Kit's asset bundle provides the Lucide assets.
+Lustrine is one Cargo binary, not a multi-crate workspace. `src/main.rs` bootstraps GPUI Kit, applies the theme, configures the native window and composes the workspace. The application uses `gpui-kit` 0.11.0 and its compatible GPUI backend; do not introduce a second GPUI dependency. Standard controls use Kit components, including `TitleBar`, `Sidebar`, `SidebarToggleButton`, `Button`, `Textarea`, the split group, `Empty`, and `Alert`. The toggle is placed next to the left-hand sidebar.
 
-`src/theme.rs` owns Lustrine's semantic palette and maps it onto GPUI Kit's theme. The workspace owns the native desktop layout through Kit's `TitleBar` and resizable group. Its formatting toolbar is a foundation only and shows an availability notice instead of inert controls. The typeset preview and formatting functionality are explicitly unavailable; the scratch document is in-memory plain text only. There is no file persistence, LaTeX engine, or document rendering in this release.
+The sample source is populated in memory and is not persisted. Typesetting is explicit and compiles a snapshot of the editable scratch source into a temporary project. Trust is required: this is not an OS sandbox. A Tokio worker communicates with the exact rtex 0.0.9 JSON-line protocol and receives genuine LuaLaTeX output. The current pipeline renders only the first page directly in GPUI. `ttf-parser` reads standalone OpenType and TrueType faces for positioned glyph paths; rule quads and a paper background are drawn by the native renderer. Unsupported operations and fonts, and degraded output, are diagnosed rather than displayed as though complete.
 
-## Planned boundaries
+There is no PDF runtime, persistence, incremental typesetting, zoom, cross-run page cache, or performance benchmark suite. The UI's reported rtex wall time is engine timing, not end-to-end latency.
 
-As the application grows, prefer clear module ownership before splitting into crates. Keep document/domain data independent of GPUI and the rendering engine; keep UI state in GPUI entities; communicate with future background work asynchronously. Do not block the UI thread on compilation or other expensive work, and do not add abstraction or crates ahead of demonstrated need.
+## Module boundaries
 
-The future native-rendering subsystem is not implemented in v0.0.1. Its planned boundary is an engine adapter, display-list/page data and a GPUI-native preview renderer. It must not be confused with the current unavailable preview. See [Rendering](rendering.md) and [Roadmap](roadmap.md).
+Prefer clear module ownership before splitting into crates. Keep UI state local to its GPUI modules and keep engine process work off the UI thread. The engine adapter must match the pinned upstream protocol rather than an assumed or approximate schema. Keep unsupported or incomplete output visible through diagnostics; do not silently omit content. Do not introduce future storage, networking, or other dependencies before the release that needs them.
+
+See [Rendering](rendering.md), [Performance](performance.md), and [Roadmap](roadmap.md) for current behavior and release boundaries.

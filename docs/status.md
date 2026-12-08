@@ -1,31 +1,28 @@
-# Status — v0.0.1 Foundation
+# Status — v0.0.2 First Typesetting
 
-Phase 1, Foundation only. Ready for operator review. **v0.0.2 is not authorized by this release.**
+Phase 1. Ready for operator review. **v0.0.3 has not started.**
 
-## What is available
+![Lustrine First Typesetting with the editor and native preview](first-typesetting.png)
 
-A native dark workspace with a title bar, a collapsible document sidebar, an editable plain-text draft, and an editor/preview split. The formatting toolbar shows an availability notice rather than nonfunctional buttons. The preview does not show a document, and draft text exists only until the window closes.
-
-![Lustrine Foundation workspace, captured from the native GPUI frame](foundation.png)
-
-The frame capture does not include AppKit's native window controls.
+Captured from GPUI's native frame; AppKit's traffic lights are not part of that frame.
 
 ## Review walkthrough
 
-Run `cargo run --locked` from the repository root, or open `target/debug/lustrine` from a terminal after building.
+Configure rtex 0.0.9 and LuaLaTeX using [Development](development.md), then run `cargo run --locked`.
 
-1. Review the dark palette, type sizes, spacing, and native title bar controls.
-2. Select **Untitled draft** in the sidebar and type several lines. Try moving the caret and selecting text.
-3. Hide and show the sidebar; confirm the text stays. Drag the divider in both directions, including at a narrower window width.
-4. Check that the formatting and preview areas clearly say what is unavailable.
-5. Close the window with the red button or `⌘W`, then relaunch; the draft should open empty. `⌘Q` also quits the app.
+1. Click **Typeset**. The first page should show Latin Modern prose, italics, an inline fraction, and a displayed fraction and radical.
+2. Edit the heading or an equation. The footer should mark the preview stale. Click **Typeset** again to refresh it.
+3. Try an undefined command, then undo it and typeset again. The invalid source should show a diagnostic, not a purported typeset page.
+4. Use the sidebar icon next to **Lustrine** on the left. Hide and show the sidebar, then drag the divider and confirm the draft stays intact.
+
+The app accepts only trusted source as an operating policy. The compiler is **not sandboxed**, despite disabled shell escape and temporary compilation files. No document is saved. The preview is first-page-only, with no as-you-type preview, PDF fallback, zoom, or export.
 
 ## Verification
 
-Apple M3 Pro, macOS 27.2.1 (26B131), stable Rust and Cargo 1.99.0, Apple Command Line Tools. The GPUI snapshot compiled and the app opened a 1200 × 760 native window. Inspected an image of the GPUI frame captured from the native Metal renderer; desktop window capture was unavailable. No Intel macOS, Windows, or Linux testing.
+- **Host:** Apple M3 Pro, macOS 27.2.1 (26B131), Rust and Cargo 1.99.0, GPUI Kit 0.11.0 / GPUI 0.3.14. The development binary launched in a 1200 × 760 native window. Intel macOS, Linux, and Windows were not tested.
+- **Checks:** `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked` (12 passed), `cargo build --locked`, and editor diagnostics passed. All three opt-in tests passed with rtex 0.0.9 (upstream `d88a3fd`) and TeX Live 2026: real sample and shell-escape verification, nonstandard-origin rejection, and the Kit Typeset interaction with stale-preview labeling.
+- **Reference comparison:** The native Metal frame and standalone LuaLaTeX PDF rasterized by Ghostscript had the same 864 × 960 px page and the same thresholded ink bounds (680 × 596 px at +91+92). At an ink cutoff of 217/255 the binary masks overlapped at 75.1%; 100.00% of ink in each image had ink in the other within a one-pixel neighborhood, at the reported precision. This tests one fixture, not pixel-identical rasterization or full LaTeX fidelity. See [the fixture](../fixtures/README.md).
+- **Lifecycle:** In native test runs, quitting the app and removing the last window during typesetting both left no running processes in the rtex process group. Shutdown is best effort; forced termination was not tested.
+- **Timing:** The captured one-shot compile reported 10.324 s of rtex wall time on this host. This is a sample, not a benchmark or end-to-end latency. The UI shows progress while the worker runs.
 
-`cargo fmt --all -- --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked` (3 passed), and `cargo build --locked` all passed. Editor diagnostics reported no issues and all local documentation links resolved. The host dependency graph resolves to a single GPUI backend (`gpui-pre` 0.3.14).
-
-The GPUI interaction tests cover typing via sidebar focus, preserving draft text when toggling the sidebar, dragging the divider, and keeping both panes visible and within their minimums at the minimum window width. Native shortcut and traffic-light behavior remain in the manual walkthrough.
-
-LuaLaTeX is present (TeX Live 2022); no `rtex` executable was found on `PATH`. Neither is needed for Foundation. No rendering validation or performance benchmarks apply yet. GPT-6 Luna handled scoped theme, documentation and initial test work; GPT-6.2 Sol handled integration and independent review. No execution budget or model spend was exposed.
+GPT-6 Luna handled scoped sidebar, fixture and documentation tasks. GPT-6.2 Sol handled the engine adapter, integration and independent review. No execution budget or model spend was exposed.

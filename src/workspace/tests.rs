@@ -27,6 +27,27 @@ fn open_workspace(cx: &TestAppContext, width: Pixels) -> (Entity<Workspace>, Vis
     (workspace, visual)
 }
 
+#[gpui::test]
+#[ignore = "requires rtex 0.0.9 and provisioned TeX Live"]
+fn typeset_button_renders_sample_and_marks_it_stale_after_editing(cx: &mut TestAppContext) {
+    let (workspace, mut cx) = open_workspace(cx, px(1200.));
+    let button = bounds(&mut cx, "typeset-control");
+    cx.simulate_click(button.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let workspace = workspace.read(cx);
+        assert!(
+            matches!(workspace.preview, super::Preview::Ready { total: 1, .. }),
+            "{}",
+            workspace.preview_status()
+        );
+    });
+    let document = bounds(&mut cx, "scratch-document");
+    cx.simulate_click(document.center(), Modifiers::default());
+    cx.simulate_input("% Review edit\n");
+    cx.update(|_, cx| assert!(workspace.read(cx).source_changed));
+}
+
 fn bounds(cx: &mut VisualTestContext, selector: &'static str) -> Bounds<Pixels> {
     cx.debug_bounds(selector)
         .unwrap_or_else(|| panic!("missing rendered bounds for {selector}"))
@@ -35,6 +56,10 @@ fn bounds(cx: &mut VisualTestContext, selector: &'static str) -> Bounds<Pixels> 
 #[gpui::test]
 fn sidebar_document_focuses_the_draft_and_toggling_preserves_text(cx: &mut TestAppContext) {
     let (workspace, mut cx) = open_workspace(cx, px(1200.));
+    cx.update(|window, cx| {
+        let draft = workspace.read(cx).draft.clone();
+        draft.update(cx, |draft, cx| draft.set_value("", window, cx));
+    });
     let document = bounds(&mut cx, "scratch-document");
     cx.simulate_click(document.center(), Modifiers::default());
     cx.update(|window, cx| {
@@ -44,9 +69,11 @@ fn sidebar_document_focuses_the_draft_and_toggling_preserves_text(cx: &mut TestA
     cx.simulate_input("Coverage text");
 
     let toggle = bounds(&mut cx, "sidebar-toggle");
+    assert!(toggle.center().x < px(600.));
     cx.simulate_click(toggle.center(), Modifiers::default());
     cx.update(|_, cx| assert!(!workspace.read(cx).sidebar_open));
     let toggle = bounds(&mut cx, "sidebar-toggle");
+    assert!(toggle.center().x < px(600.));
     cx.simulate_click(toggle.center(), Modifiers::default());
     cx.update(|_, cx| {
         let workspace = workspace.read(cx);

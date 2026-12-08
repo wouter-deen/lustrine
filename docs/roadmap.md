@@ -1,14 +1,17 @@
 # Roadmap
 
-Only **v0.0.1 — Foundation** is approved for implementation. Each later version is planned, not authorization to begin work. Stop at each release boundary for operator review and wait for explicit approval before starting the next release.
+The operator approved **v0.0.2 — First Typesetting**. Stop at its review boundary and wait for explicit approval before starting v0.0.3.
 
-## v0.0.1 — Foundation (current release)
+## v0.0.2 — First Typesetting (current release)
 
-Establish a native application bootstrap, semantic dark theme, title bar and workspace layout. The workspace includes a resizable editor/preview arrangement, explicit unavailable states for typesetting and formatting, and an in-memory plain-text scratch document. No file operations or rendering are in scope. Review visual identity, layout, density and native feel.
+Verify genuine rtex/LuaLaTeX output, decoded into exact OpenType/TrueType glyph outlines and rules drawn directly by GPUI. Include an editable LaTeX fixture, diagnostics and a reference PDF comparison. The preview is explicit, first-page-only, and limited to trusted source. Keep the sidebar toggle on the left with the sidebar.
+
+## Prior release
+
+**v0.0.1 — Foundation:** native window, semantic dark theme, resizable workspace and temporary scratch input.
 
 ## Planned releases
 
-- **v0.0.2 — First typesetting:** rtex/LuaLaTeX integration, asynchronous engine adapter, display-list decoding and direct GPUI rendering, with correctness fixtures and diagnostics. Do not substitute rasterized PDF as the primary renderer.
 - **v0.0.3 — Real-time preview:** incremental updates, revision handling, caches, multipage preview, zoom, recovery and initial performance benchmarks.
 - **v0.1.0 — Document foundation:** structured document model, deterministic LaTeX generation, project persistence, database, save/open workflows and basic export.
 - **v0.2.0 — Writing experience:** structured editing, selection, clipboard, formatting, outline, commands and undo/redo.

@@ -29,6 +29,9 @@ pub(crate) fn apply(cx: &mut App) {
         theme.ring = color(ACCENT);
         theme.title_bar = color(BACKGROUND);
         theme.title_bar_border = color(BORDER);
+        theme.sidebar = color(SURFACE);
+        theme.sidebar_border = color(BORDER);
+        theme.sidebar_foreground = color(TEXT);
 
         theme.accent = color(ACCENT);
         theme.accent_foreground = color(ACCENT_FOREGROUND);

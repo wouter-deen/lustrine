@@ -1,11 +1,11 @@
 # Rendering
 
-## Current release: v0.0.1
+## Current implementation: v0.0.2
 
-Typeset rendering is **unavailable**. The workspace may show an explicitly unavailable preview, but it does not compile LaTeX, render a PDF, or paint typeset content. The plain-text scratch document is in memory only. There is no rendering pipeline or native-rendering boundary implemented yet.
+**Typeset** compiles a snapshot of the editable scratch buffer. It starts with the built-in sample, and there is no file import or persistence. A Tokio worker runs the pinned rtex 0.0.9 JSON-lines protocol against real LuaLaTeX in a temporary directory. Shell escape is disabled and the subprocess environment is limited; LuaLaTeX can still access files as the current user. This is not a sandbox: only typeset trusted source.
 
-## Planned: v0.0.2 and later
+The first page is drawn directly in GPUI. `ttf-parser` loads the referenced standalone OpenType/TrueType files by path and selects their glyph indices, without reshaping Unicode text. Coordinates are normalized from TeX scaled points at 96 logical px/in; the page fits inside the pane and GPUI handles device scaling. Glyph paths use nonzero winding (as in PDF) and fraction rules are painted as quads. Font outlines are reused within a page; no geometry or page cache survives a new typeset.
 
-The planned primary path is rtex/LuaLaTeX output rendered directly through GPUI, not a PDF rasterized on each edit. Keep engine integration behind an adapter using verified upstream protocol definitions. Future work includes asynchronous process management, session and revision tracking, diagnostics and recovery; display-list decoding; exact font resources and glyph IDs; centralized conversion among TeX scaled points, physical points, GPUI logical pixels and device pixels; and a native renderer that preserves supplied glyph positions and typesetting geometry.
+## Boundary and limitations
 
-Later incremental-preview work is planned to cache page/paragraph data, validate revisions, replace affected layout rather than paint over stale content, and redraw through GPUI. Render visible pages and a nearby buffer where practical. PDF fallback may be added for unsupported content as a correctness path, not as the primary renderer. Do not silently omit unsupported operations. These are future design requirements, not current capabilities; verify APIs and upstream protocol before implementation.
+Black glyphs and rules in standard-origin pages are supported. rtex 0.0.9 assumes one-inch LuaTeX PDF origins, so Lustrine checks both at shipout and rejects nonstandard origins. It does not paint degraded pages or approximate unsupported drawing operations, font formats, or transformations. No PDF rendering is used in the app; the [reference PDF fixture](../fixtures/README.md) is only a comparison oracle. Incremental updates, zoom, multipage navigation, and PDF fallback remain out of scope. See [Development](development.md) for reproducible setup and [Performance](performance.md) for timing limits.

@@ -1,0 +1,35 @@
+\documentclass[10pt]{article}
+\usepackage[
+  paperwidth=4.5in,
+  paperheight=5in,
+  margin=0.48in
+]{geometry}
+\usepackage{fontspec}
+\usepackage{unicode-math}
+
+\setmainfont{Latin Modern Roman}
+\setmathfont{Latin Modern Math}
+\pagestyle{empty}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.55em}
+\setlength{\emergencystretch}{1em}
+
+\begin{document}
+\section*{A small typesetting test}
+
+A short page can still show careful typography. Notice the \emph{fi} and
+\emph{fl} ligatures, the tight spacing in ``AVATAR,'' and the shape of the
+letters in \textit{office, affine, efficient}. This paragraph is deliberately
+compact, with enough prose to exercise line breaking and ordinary word spacing.
+
+Inline mathematics: the ratio $\frac{a+b}{c+d}$ stays within the sentence, and
+$\sqrt{x^2+y^2}$ tests a radical with a superscript.
+
+\[
+  \frac{1}{1+x^2} = \sqrt{\frac{1}{(1+x^2)^2}}
+\]
+
+The display fraction has a visible rule; the equation above also combines
+nested fractions, parentheses, a radical, and superscripts. Everything here is
+editable LaTeX source, rather than a screenshot of a typeset page.
+\end{document}

@@ -1,12 +1,20 @@
+use std::{cell::RefCell, rc::Rc, sync::Arc};
+
+use tokio::sync::oneshot;
+
 use gpui_kit::{
     AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, Render, Styled as _, Window,
+    ParentElement as _, Pixels, Render, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         Icon, Sizable as _, TitleBar,
+        alert::Alert,
         button::{Button, ButtonVariants as _},
-        input::{Textarea, TextareaState},
+        empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle},
+        input::{InputEvent, Textarea, TextareaState},
         resizable::{h_resizable, resizable_panel},
+        scroll::ScrollableElement as _,
+        sidebar::{Sidebar, SidebarMenu, SidebarToggleButton},
         toolbar::Toolbar,
     },
     div,
@@ -14,34 +22,130 @@ use gpui_kit::{
     px, rgb,
 };
 
-use crate::theme::{
-    ACCENT, BACKGROUND, BORDER, ELEVATED, MUTED_TEXT, SECONDARY_TEXT, SURFACE, TEXT,
+use crate::{
+    engine,
+    render::Page,
+    theme::{ACCENT, BACKGROUND, BORDER, ELEVATED, MUTED_TEXT, SECONDARY_TEXT, SURFACE, TEXT},
 };
 
 const SIDEBAR_WIDTH: Pixels = px(184.);
 const MIN_EDITOR_WIDTH: Pixels = px(340.);
 const MIN_PREVIEW_WIDTH: Pixels = px(260.);
-const DRAFT_TITLE: &str = "Untitled draft";
+const DRAFT_TITLE: &str = "Sample draft";
+const SAMPLE: &str = include_str!("../fixtures/first-typesetting.tex");
 
 pub(crate) struct Workspace {
     draft: Entity<TextareaState>,
     sidebar_open: bool,
+    preview: Preview,
+    source_changed: bool,
+    flight: Rc<RefCell<Option<Compilation>>>,
+    _draft_events: Subscription,
+}
+
+struct Compilation {
+    cancel: oneshot::Sender<()>,
+    done: oneshot::Receiver<()>,
+}
+
+enum Preview {
+    Empty,
+    Running,
+    Ready {
+        page: Arc<Page>,
+        total: usize,
+        wall_ms: u64,
+    },
+    Failed(String),
 }
 
 impl Workspace {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let draft = cx.new(|cx| TextareaState::new(window, cx).placeholder("Start writing…"));
+        let draft = cx.new(|cx| TextareaState::new(window, cx).default_value(SAMPLE));
+        let draft_events = cx.subscribe(&draft, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                match this.preview {
+                    Preview::Empty => return,
+                    Preview::Failed(_) => this.preview = Preview::Empty,
+                    _ => this.source_changed = true,
+                }
+                cx.notify();
+            }
+        });
+        let flight = Rc::new(RefCell::new(None::<Compilation>));
+        let shutdown_flight = flight.clone();
+        // The last window can be released before AppKit delivers the quit event.
+        gpui_kit::App::on_app_quit(cx, move |_| {
+            let flight = shutdown_flight.borrow_mut().take();
+            async move {
+                if let Some(flight) = flight {
+                    let _ = flight.cancel.send(());
+                    let _ = flight.done.await;
+                }
+            }
+        })
+        .detach();
         Self {
             draft,
             sidebar_open: true,
+            preview: Preview::Empty,
+            source_changed: false,
+            flight,
+            _draft_events: draft_events,
         }
     }
 
+    fn typeset(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.preview, Preview::Running) {
+            return;
+        }
+        let source = self.draft.read(cx).value().to_string();
+        self.preview = Preview::Running;
+        self.source_changed = false;
+        cx.notify();
+
+        let (cancel, canceled) = oneshot::channel();
+        let (complete, done) = oneshot::channel();
+        self.flight.replace(Some(Compilation { cancel, done }));
+        let job = cx.background_executor().spawn(async move {
+            let _complete = complete;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("Cannot start the typesetting worker: {e}"))?;
+            let layout = runtime.block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = canceled => Err("Typesetting canceled.".into()),
+                    result = engine::typeset(source) => result,
+                }
+            })?;
+            Ok(Preview::Ready {
+                page: Arc::new(Page::decode(layout.first_page)?),
+                total: layout.pages_total,
+                wall_ms: layout.wall_ms,
+            })
+        });
+        cx.spawn(async move |view, cx| {
+            let result = job.await.unwrap_or_else(Preview::Failed);
+            let _ = view.update(cx, |this, cx| {
+                this.flight.take();
+                this.preview = if this.source_changed && matches!(result, Preview::Failed(_)) {
+                    Preview::Empty
+                } else {
+                    result
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (icon, label) = if self.sidebar_open {
-            (IconName::PanelLeftClose, "Hide sidebar")
+        let label = if self.sidebar_open {
+            "Hide sidebar"
         } else {
-            (IconName::PanelLeftOpen, "Show sidebar")
+            "Show sidebar"
         };
 
         TitleBar::new()
@@ -53,63 +157,60 @@ impl Workspace {
                     .flex_1()
                     .min_w_0()
                     .items_center()
-                    .justify_between()
+                    .gap_2()
                     .pr_2()
                     .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Lustrine"),
-                    )
-                    .child(
                         div().debug_selector(|| "sidebar-toggle".into()).child(
-                            Button::new("toggle-sidebar")
-                                .ghost()
-                                .xsmall()
-                                .icon(icon)
-                                .label(label)
+                            SidebarToggleButton::new()
+                                .collapsed(!self.sidebar_open)
+                                .accessibility_label(label)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.sidebar_open = !this.sidebar_open;
                                     cx.notify();
                                 })),
                         ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Lustrine"),
                     ),
             )
     }
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .flex_shrink_0()
+        Sidebar::<SidebarMenu>::new("documents-sidebar")
+            .collapsible(false)
             .w(SIDEBAR_WIDTH)
-            .border_r_1()
-            .border_color(rgb(BORDER))
-            .bg(rgb(SURFACE))
-            .p_3()
-            .gap_2()
-            .child(
+            .header(
                 div()
-                    .px_2()
-                    .py_1()
-                    .text_size(px(12.))
-                    .text_color(rgb(MUTED_TEXT))
-                    .child("Documents"),
-            )
-            .child(
-                div().debug_selector(|| "scratch-document".into()).child(
-                    Button::new("scratch-document")
-                        .ghost()
-                        .small()
-                        .w_full()
-                        .justify_start()
-                        .bg(rgb(ELEVATED))
-                        .icon(symbol(IconName::FileText, 15., ACCENT))
-                        .label(DRAFT_TITLE)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.draft.update(cx, |draft, cx| draft.focus(window, cx));
-                        })),
-                ),
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .text_size(px(12.))
+                            .text_color(rgb(MUTED_TEXT))
+                            .child("Documents"),
+                    )
+                    .child(
+                        div().debug_selector(|| "scratch-document".into()).child(
+                            Button::new("scratch-document")
+                                .ghost()
+                                .small()
+                                .w_full()
+                                .bg(rgb(ELEVATED))
+                                .icon(symbol(IconName::FileText, 15., ACCENT))
+                                .label(DRAFT_TITLE)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.draft.update(cx, |draft, cx| draft.focus(window, cx));
+                                })),
+                        ),
+                    ),
             )
     }
 
@@ -123,7 +224,7 @@ impl Workspace {
             .min_h_0()
             .bg(rgb(BACKGROUND))
             .child(
-                pane_bar("Editor").child(
+                pane_bar("LaTeX source").child(
                     Toolbar::new("formatting").disabled(true).px_0().content(
                         div()
                             .ml_1()
@@ -153,7 +254,7 @@ impl Workspace {
                     )
                     .child(
                         Textarea::new(&self.draft)
-                            .aria_label("Draft text")
+                            .aria_label("LaTeX scratch source")
                             .w_full()
                             .flex_1()
                             .min_h_0()
@@ -163,7 +264,27 @@ impl Workspace {
             )
     }
 
-    fn preview() -> impl IntoElement {
+    fn preview(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let running = matches!(self.preview, Preview::Running);
+        let body = match &self.preview {
+            Preview::Empty => preview_notice(
+                "Ready to typeset",
+                "Run the sample or edit the source. Only typeset LaTeX you trust.",
+            )
+            .into_any_element(),
+            Preview::Running => preview_notice(
+                "Typesetting…",
+                "rtex is compiling this snapshot with LuaLaTeX.",
+            )
+            .into_any_element(),
+            Preview::Failed(error) => div()
+                .size_full()
+                .overflow_y_scrollbar()
+                .p_3()
+                .child(Alert::error("typeset-error", error.clone()).title("Could not preview"))
+                .into_any_element(),
+            Preview::Ready { page, .. } => page.canvas().into_any_element(),
+        };
         div()
             .debug_selector(|| "preview-pane".into())
             .overflow_hidden()
@@ -172,34 +293,39 @@ impl Workspace {
             .size_full()
             .min_h_0()
             .bg(rgb(SURFACE))
-            .child(pane_bar("Preview"))
+            .child(
+                pane_bar("Preview").child(
+                    div().debug_selector(|| "typeset-control".into()).child(
+                        Button::new("typeset")
+                            .primary()
+                            .small()
+                            .label("Typeset")
+                            .loading(running)
+                            .on_click(cx.listener(|this, _, _, cx| this.typeset(cx))),
+                    ),
+                ),
+            )
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
+                    .min_w_0()
                     .flex()
                     .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .px_6()
-                    .text_center()
-                    .child(symbol(IconName::BookOpen, 24., MUTED_TEXT))
-                    .child(
-                        div()
-                            .mt_3()
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child("No typeset preview yet"),
-                    )
-                    .child(
-                        div()
-                            .mt_1()
-                            .max_w(px(248.))
-                            .text_size(px(13.))
-                            .text_color(rgb(SECONDARY_TEXT))
-                            .child("Typesetting is not available in this build."),
-                    ),
+                    .child(body),
             )
+    }
+
+    fn preview_status(&self) -> String {
+        match &self.preview {
+            Preview::Ready { .. } if self.source_changed => "Source changed · Typeset again".into(),
+            Preview::Ready { total, wall_ms, .. } => {
+                format!("Page 1 of {total} · rtex {wall_ms} ms")
+            }
+            Preview::Failed(_) => "Preview unavailable".into(),
+            Preview::Running => "Typesetting…".into(),
+            Preview::Empty => "First-page preview".into(),
+        }
     }
 }
 
@@ -232,7 +358,7 @@ impl Render for Workspace {
                                 .child(
                                     resizable_panel()
                                         .size_range(MIN_PREVIEW_WIDTH..Pixels::MAX)
-                                        .child(Self::preview()),
+                                        .child(self.preview(cx)),
                                 ),
                         ),
                     ),
@@ -250,9 +376,18 @@ impl Render for Workspace {
                     .text_size(px(11.))
                     .text_color(rgb(MUTED_TEXT))
                     .child("Scratch draft · Closing the window discards changes")
-                    .child("Plain text"),
+                    .child(self.preview_status()),
             )
     }
+}
+
+fn preview_notice(title: &'static str, description: &'static str) -> Empty {
+    Empty::new().header(
+        EmptyHeader::new()
+            .media(EmptyMedia::new().child(symbol(IconName::BookOpen, 24., MUTED_TEXT)))
+            .title(EmptyTitle::new().child(title))
+            .description(EmptyDescription::new().child(description)),
+    )
 }
 
 fn pane_bar(label: &'static str) -> gpui_kit::Div {

@@ -1,3 +1,5 @@
+mod engine;
+mod render;
 mod theme;
 mod workspace;
 
