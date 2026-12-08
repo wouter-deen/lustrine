@@ -22,11 +22,18 @@ use crate::{
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(300);
 const PROJECT_EXTENSION: &str = "lus";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileAction {
+    Idle,
+    Blocking,
+    Save { revision: Option<u64> },
+}
+
 pub(super) struct Projects {
     pub(super) recents: Vec<Recent>,
     pub(super) recoveries: Vec<Recovery>,
     pub(super) path: Option<PathBuf>,
-    pub(super) busy: bool,
+    file_action: FileAction,
     pub(super) notice: Option<String>,
     worker: Worker,
     baseline: Option<Document>,
@@ -46,7 +53,7 @@ impl Projects {
             recents: Vec::new(),
             recoveries: Vec::new(),
             path: None,
-            busy: false,
+            file_action: FileAction::Idle,
             notice: None,
             worker: Worker(None),
             baseline: None,
@@ -75,7 +82,18 @@ impl Projects {
             .map_or(self.edited, |baseline| baseline != document)
     }
 
+    pub(super) fn edits_blocked(&self) -> bool {
+        self.file_action == FileAction::Blocking
+    }
+
+    pub(super) fn file_action_pending(&self) -> bool {
+        self.file_action != FileAction::Idle
+    }
+
     pub(super) fn status(&self, document: &Document) -> String {
+        if matches!(self.file_action, FileAction::Save { .. }) {
+            return "Saving…".into();
+        }
         let dirty = self.is_dirty(document);
         let label = match (self.path.is_some(), dirty) {
             (true, false) => "Saved",
@@ -173,12 +191,14 @@ impl Projects {
         }
     }
 
-    fn begin(&mut self, cx: &mut Context<Workspace>) -> bool {
-        if self.busy {
+    fn begin(&mut self, action: FileAction, cx: &mut Context<Workspace>) -> bool {
+        if self.file_action_pending() {
             return false;
         }
-        self.busy = true;
-        self.notice = None;
+        self.file_action = action;
+        if self.edits_blocked() {
+            self.notice = None;
+        }
         cx.notify();
         true
     }
@@ -212,7 +232,7 @@ impl Workspace {
     }
 
     pub(crate) fn close_project_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.projects.busy || self.projects.exporting {
+        if self.projects.file_action_pending() || self.projects.exporting {
             self.projects.notice =
                 Some("Wait for the current file action to finish before closing.".into());
             cx.notify();
@@ -222,7 +242,7 @@ impl Workspace {
     }
 
     fn switch_project(&mut self, target: Switch, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.projects.begin(cx) {
+        if !self.projects.begin(FileAction::Blocking, cx) {
             return;
         }
         let worker = self.projects.worker.clone();
@@ -260,7 +280,7 @@ impl Workspace {
             }
             .await;
             let _ = view.update_in(cx, |this, window, cx| {
-                this.projects.busy = false;
+                this.projects.file_action = FileAction::Idle;
                 match result {
                     Ok(Some(Switched::Close)) => {
                         this.projects.latest_draft.borrow_mut().take();
@@ -302,7 +322,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.projects.begin(cx) {
+        if !self.projects.begin(FileAction::Save { revision: None }, cx) {
             return;
         }
         let worker = self.projects.worker.clone();
@@ -331,6 +351,9 @@ impl Workspace {
                 let (draft, baseline) = view
                     .update_in(cx, |this, _, _| {
                         let draft = this.prepare_file_transition();
+                        this.projects.file_action = FileAction::Save {
+                            revision: Some(draft.revision),
+                        };
                         let baseline = replace.then(|| this.projects.baseline.clone()).flatten();
                         (draft, baseline)
                     })
@@ -343,7 +366,7 @@ impl Workspace {
             }
             .await;
             let _ = view.update_in(cx, |this, _, cx| {
-                this.projects.busy = false;
+                this.projects.file_action = FileAction::Idle;
                 match result {
                     Ok(Some((path, document, notice))) => {
                         this.projects.path = Some(path);
@@ -351,12 +374,16 @@ impl Workspace {
                         this.projects.recovery_current = false;
                         this.projects.notice = notice;
                         this.track_recovery_draft();
+                        if this.projects.is_dirty(this.history.document()) {
+                            this.schedule_autosave(cx);
+                        }
                         this.projects.refresh_lists(cx);
                     }
                     Ok(None) => (),
                     Err(error) => {
                         this.projects.notice = Some(error);
                         if submitted {
+                            this.track_recovery_draft();
                             this.schedule_autosave(cx);
                         }
                     }
@@ -373,7 +400,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.projects.begin(cx) {
+        if !self.projects.begin(FileAction::Blocking, cx) {
             return;
         }
         let worker = self.projects.worker.clone();
@@ -398,7 +425,7 @@ impl Workspace {
                 Ok(None)
             };
             let _ = view.update_in(cx, |this, _, cx| {
-                this.projects.busy = false;
+                this.projects.file_action = FileAction::Idle;
                 match result {
                     Ok(Some(Some(discarded_revision))) => {
                         this.projects.recovery_current = false;
@@ -426,7 +453,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.projects.exporting || !self.projects.begin(cx) {
+        if self.projects.exporting || !self.projects.begin(FileAction::Blocking, cx) {
             return;
         }
         let document = self.history.document().clone();
@@ -463,7 +490,7 @@ impl Workspace {
             }
             .await;
             let Ok(path) = view.update_in(cx, |this, _, cx| {
-                this.projects.busy = false;
+                this.projects.file_action = FileAction::Idle;
                 let path = match selection {
                     Ok(path) => path,
                     Err(error) => {
@@ -513,7 +540,14 @@ impl Workspace {
         self.projects.recovery_current = false;
         self.projects.notice = None;
         self.track_recovery_draft();
-        self.schedule_autosave(cx);
+        // The save already uses the serial worker. Wait for its result before
+        // autosaving newer edits against the resulting path and baseline.
+        if !matches!(
+            self.projects.file_action,
+            FileAction::Save { revision: Some(_) }
+        ) {
+            self.schedule_autosave(cx);
+        }
         cx.notify();
     }
 
@@ -573,11 +607,18 @@ impl Workspace {
 
     fn recovery_draft(&self) -> Draft {
         let document = self.history.document();
+        let revision = self.history.revision();
+        // Quit can flush this draft before the save result reaches the UI. An
+        // edit back to the old baseline may still differ from the pending save.
+        let newer_than_save = matches!(
+            self.projects.file_action,
+            FileAction::Save { revision: Some(saving) } if revision > saving
+        );
         Draft {
             document: document.clone(),
             path: self.projects.path.clone(),
-            revision: self.history.revision(),
-            dirty: self.projects.is_dirty(document),
+            revision,
+            dirty: self.projects.is_dirty(document) || newer_than_save,
             slot: self.projects.recovery_slot.clone(),
         }
     }
@@ -1034,7 +1075,11 @@ mod tests {
         );
         app.simulate_path_prompt_response(|_| None);
         app.run_until_parked();
-        assert!(!window.update(app, |view, _, _| view.projects.busy).unwrap());
+        assert!(
+            !window
+                .update(app, |view, _, _| view.projects.file_action_pending())
+                .unwrap()
+        );
     }
 
     fn dirty_draft(document: Document) -> Draft {

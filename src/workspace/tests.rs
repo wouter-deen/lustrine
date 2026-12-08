@@ -236,7 +236,7 @@ fn file_menu_actions_reach_the_active_workspace(app: &mut TestAppContext) {
         "Open Project must bring up the picker"
     );
     app.simulate_path_prompt_response(|_| None);
-    wait_for(&workspace, &mut cx, |view| !view.projects.busy);
+    wait_for_file_idle(&workspace, &mut cx);
 
     app.update(|cx| cx.dispatch_action(&crate::SaveProjectAs));
     assert!(
@@ -244,17 +244,17 @@ fn file_menu_actions_reach_the_active_workspace(app: &mut TestAppContext) {
         "Save As must bring up the picker"
     );
     app.simulate_new_path_selection(|_| None);
-    wait_for(&workspace, &mut cx, |view| !view.projects.busy);
+    wait_for_file_idle(&workspace, &mut cx);
 
     app.update(|cx| cx.dispatch_action(&crate::ExportLatex));
     wait_for_export_picker(app);
     app.simulate_new_path_selection(|_| None);
-    wait_for(&workspace, &mut cx, |view| !view.projects.busy);
+    wait_for_file_idle(&workspace, &mut cx);
 
     app.update(|cx| cx.dispatch_action(&crate::ExportPdf));
     assert!(app.has_pending_prompt(), "Export PDF must ask for trust");
     app.simulate_prompt_answer("Cancel");
-    wait_for(&workspace, &mut cx, |view| !view.projects.busy);
+    wait_for_file_idle(&workspace, &mut cx);
 
     let document = bounds(&mut cx, "current-document");
     cx.simulate_click(document.center(), Modifiers::default());
@@ -268,7 +268,88 @@ fn file_menu_actions_reach_the_active_workspace(app: &mut TestAppContext) {
         "Open shortcut must work from the editor"
     );
     app.simulate_path_prompt_response(|_| None);
-    wait_for(&workspace, &mut cx, |view| !view.projects.busy);
+    wait_for_file_idle(&workspace, &mut cx);
+}
+
+#[gpui::test]
+#[cfg(unix)]
+fn save_shortcut_keeps_the_editor_live_during_a_pending_write(app: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let projects = data.path().join("projects");
+    std::fs::create_dir(&projects).unwrap();
+    let path = projects.join("Editing.lus");
+    let original = Document::new();
+    storage::save_project(&path, &original, false).unwrap();
+    let (workspace, mut cx) = open_workspace(app, px(1200.), data.path());
+    cx.update(|window, cx| {
+        cx.set_global(crate::WorkspaceWindow(
+            window.window_handle(),
+            workspace.downgrade(),
+        ));
+        crate::configure_menus(cx);
+        workspace.update(cx, |view, cx| view.open_recent(path.clone(), window, cx));
+    });
+    wait_for_file_idle(&workspace, &mut cx);
+    let document = bounds(&mut cx, "current-document");
+    cx.simulate_click(document.center(), Modifiers::default());
+    cx.simulate_input("Saved snapshot");
+    let draft = cx.update(|_, cx| workspace.read(cx).draft.clone());
+
+    let lock = std::fs::File::open(&projects).unwrap();
+    lock.lock().unwrap();
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-s"
+    } else {
+        "ctrl-s"
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        assert_eq!(view.projects.status(view.history.document()), "Saving…");
+    });
+    cx.simulate_input(" plus later edits");
+    cx.update(|window, cx| {
+        let view = workspace.read(cx);
+        assert_eq!(view.draft, draft);
+        assert!(draft.read(cx).focus_handle(cx).is_focused(window));
+        assert_eq!(
+            view.history.document().blocks[0].text,
+            "Saved snapshot plus later edits"
+        );
+    });
+    assert_eq!(storage::load_project(&path).unwrap(), original);
+    cx.update(|window, cx| draft.update(cx, |draft, cx| draft.replace_all("", window, cx)));
+    drop(lock);
+
+    wait_for_file_idle(&workspace, &mut cx);
+    assert_eq!(
+        storage::load_project(&path).unwrap().blocks[0].text,
+        "Saved snapshot"
+    );
+    cx.update(|window, cx| {
+        let view = workspace.read(cx);
+        assert_eq!(*view.history.document(), original);
+        assert_eq!(
+            view.projects.status(view.history.document()),
+            "Unsaved changes"
+        );
+        assert_eq!(view.draft, draft);
+        assert!(draft.read(cx).focus_handle(cx).is_focused(window));
+    });
+    app.background_executor
+        .advance_clock(Duration::from_secs(1));
+    wait_for(&workspace, &mut cx, |view| {
+        view.projects
+            .status(view.history.document())
+            .contains("Recovery draft saved")
+    });
+    let recovery = storage::RecoveryStore::open(data.path()).unwrap();
+    let (entries, warnings) = recovery.list_recoveries().unwrap();
+    assert!(warnings.is_empty());
+    assert_eq!(entries.len(), 1);
+    let (recovered, location) = recovery.load_recovery(entries[0].id).unwrap();
+    assert_eq!(recovered.blocks[0].text, "");
+    assert_eq!(location, Some(path.canonicalize().unwrap()));
 }
 
 #[gpui::test]
@@ -303,7 +384,7 @@ fn structured_changes_undo_redo_and_reopen_from_a_named_project(app: &mut TestAp
     assert!(app.did_prompt_for_new_path());
     let path = data.path().join("Round Trip.lus");
     app.simulate_new_path_selection(|_| Some(data.path().join("Round Trip")));
-    wait_for(&workspace, &mut cx, |view| !view.projects.busy);
+    wait_for_file_idle(&workspace, &mut cx);
     assert_eq!(storage::load_project(&path).unwrap(), after);
     cx.update(|window, cx| workspace.update(cx, |view, cx| view.close_project_window(window, cx)));
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -320,7 +401,7 @@ fn structured_changes_undo_redo_and_reopen_from_a_named_project(app: &mut TestAp
     cx.update(|window, cx| reopened.update(cx, |view, cx| view.open_project(window, cx)));
     assert!(app.did_prompt_for_paths());
     app.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
-    wait_for(&reopened, &mut cx, |view| !view.projects.busy);
+    wait_for_file_idle(&reopened, &mut cx);
     cx.update(|_, cx| {
         let view = reopened.read(cx);
         assert_eq!(*view.history.document(), after);
@@ -342,7 +423,7 @@ fn legacy_extension_opens_and_saves_in_place_but_save_as_writes_lus(app: &mut Te
     cx.update(|window, cx| {
         workspace.update(cx, |view, cx| view.open_recent(legacy.clone(), window, cx))
     });
-    wait_for(&workspace, &mut cx, |view| !view.projects.busy);
+    wait_for_file_idle(&workspace, &mut cx);
     cx.update(|window, cx| {
         workspace.update(cx, |view, cx| {
             assert_eq!(*view.history.document(), original);
@@ -350,7 +431,7 @@ fn legacy_extension_opens_and_saves_in_place_but_save_as_writes_lus(app: &mut Te
             view.save_document(false, window, cx);
         })
     });
-    wait_for(&workspace, &mut cx, |view| !view.projects.busy);
+    wait_for_file_idle(&workspace, &mut cx);
     let saved = storage::load_project(&legacy).unwrap();
     assert_eq!(saved.title, "Saved in place");
     assert!(!data.path().join("Legacy.lus").exists());
@@ -363,7 +444,7 @@ fn legacy_extension_opens_and_saves_in_place_but_save_as_writes_lus(app: &mut Te
     });
     assert!(app.did_prompt_for_new_path());
     app.simulate_new_path_selection(|_| Some(data.path().join("Copy.LUSTRINE")));
-    wait_for(&workspace, &mut cx, |view| !view.projects.busy);
+    wait_for_file_idle(&workspace, &mut cx);
     assert_eq!(storage::load_project(&legacy).unwrap(), saved);
     assert_eq!(
         storage::load_project(&data.path().join("Copy.lus"))
@@ -394,7 +475,7 @@ fn late_preview_frames_cannot_cross_document_switches(app: &mut TestAppContext) 
             session
         })
     });
-    wait_for(&workspace, &mut cx, |view| !view.projects.busy);
+    wait_for_file_idle(&workspace, &mut cx);
     let first_session = cx.update(|window, cx| {
         workspace.update(cx, |view, cx| {
             assert_eq!(view.history.document().id, first.id);
@@ -405,7 +486,7 @@ fn late_preview_frames_cannot_cross_document_switches(app: &mut TestAppContext) 
             session
         })
     });
-    wait_for(&workspace, &mut cx, |view| !view.projects.busy);
+    wait_for_file_idle(&workspace, &mut cx);
     cx.update(|window, cx| {
         workspace.update(cx, |view, cx| {
             assert_eq!(view.history.document().id, second.id);
@@ -435,7 +516,7 @@ fn real_structured_workspace_exports_latex_and_pdf(app: &mut TestAppContext) {
     cx.update(|window, cx| workspace.update(cx, |view, cx| view.export_document(true, window, cx)));
     assert!(app.has_pending_prompt());
     app.simulate_prompt_answer("Cancel");
-    wait_for(&workspace, &mut cx, |view| !view.projects.busy);
+    wait_for_file_idle(&workspace, &mut cx);
     assert!(!app.did_prompt_for_new_path());
 
     cx.update(|window, cx| workspace.update(cx, |view, cx| view.export_document(true, window, cx)));
@@ -480,6 +561,10 @@ fn frame_update() -> Update {
             converged: true,
         },
     })
+}
+
+fn wait_for_file_idle(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
+    wait_for(workspace, cx, |view| !view.projects.file_action_pending());
 }
 
 fn wait_for(

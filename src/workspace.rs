@@ -183,7 +183,7 @@ impl Workspace {
                 if !matches!(event, InputEvent::Change) || *draft != this.draft {
                     return;
                 }
-                if this.projects.busy {
+                if this.projects.edits_blocked() {
                     this.set_target(this.target, true, window, cx);
                     return;
                 }
@@ -224,7 +224,7 @@ impl Workspace {
     }
 
     fn edit(&mut self, change: impl FnOnce(&mut Document), cx: &mut Context<Self>) -> bool {
-        if self.projects.busy {
+        if self.projects.edits_blocked() {
             return false;
         }
         match self.history.edit(change) {
@@ -251,7 +251,7 @@ impl Workspace {
     }
 
     fn history_step(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.projects.busy
+        if self.projects.edits_blocked()
             || !(if redo {
                 self.history.redo()
             } else {
@@ -361,7 +361,7 @@ impl Workspace {
     }
 
     fn toggle_live(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.projects.busy || self.trust_pending {
+        if self.projects.edits_blocked() || self.trust_pending {
             return;
         }
         if !self.trusted {
@@ -381,7 +381,7 @@ impl Workspace {
                         return;
                     }
                     this.trust_pending = false;
-                    if confirmed && !this.projects.busy {
+                    if confirmed && !this.projects.edits_blocked() {
                         this.trusted = true;
                         this.start_or_pause(window, cx);
                     }
@@ -549,7 +549,7 @@ impl Workspace {
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let document = self.history.document();
-        let busy = self.projects.busy;
+        let busy = self.projects.edits_blocked();
         let mut contents = div()
             .flex()
             .flex_col()
@@ -683,7 +683,7 @@ impl Workspace {
 
     fn editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let document = self.history.document();
-        let busy = self.projects.busy;
+        let busy = self.projects.edits_blocked();
         let label = self.target.label(document);
         let hint = match self.target {
             EditTarget::Preamble => "Advanced: trusted LaTeX after the generated packages.",
@@ -829,7 +829,7 @@ impl Workspace {
 
     fn document_properties(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
         let settings = self.history.document().settings;
-        let busy = self.projects.busy;
+        let busy = self.projects.edits_blocked();
         let fields = [
             ("title", "Title", EditTarget::Title),
             ("author", "Author", EditTarget::Author),
@@ -900,7 +900,7 @@ impl Workspace {
 
     fn block_controls(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
         let blocks = &self.history.document().blocks;
-        let busy = self.projects.busy;
+        let busy = self.projects.edits_blocked();
         let selected = blocks
             .iter()
             .position(|block| self.target == EditTarget::Block(block.id));
@@ -998,7 +998,7 @@ impl Workspace {
                             div().debug_selector(|| "typeset-control".into()).child(
                                 Button::new("typeset")
                                     .xsmall()
-                                    .disabled(self.projects.busy || self.trust_pending)
+                                    .disabled(self.projects.edits_blocked() || self.trust_pending)
                                     .when(running, |button| button.ghost().label("Pause"))
                                     .when(!running, |button| button.primary().label("Start live"))
                                     .tooltip(
