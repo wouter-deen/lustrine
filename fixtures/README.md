@@ -1,6 +1,8 @@
-# First-typesetting reference fixture
+# Fixtures
 
-`first-typesetting.tex` is the complete, editable one-page LuaLaTeX source. Lustrine loads it as the editable sample on startup. It intentionally exercises
+## First-typesetting reference fixture
+
+`first-typesetting.tex` is the complete, editable one-page LuaLaTeX reference source, retained to reproduce native-renderer comparisons and the engine benchmark workload. It intentionally exercises
 prose and line breaking, Latin Modern Roman kerning/ligatures, inline and display
 math, ruled fractions, radicals, superscripts, and parentheses. The page is
 4.5 × 5 in with 0.48 in margins and an empty page style.
@@ -39,6 +41,10 @@ rasterize the PDF with Ghostscript at 192 dpi (`-sDEVICE=pnggray -r192
 edges. Both crops should be 864 × 960 device pixels for this fixture. Compare
 luminance masks at 217/255, with one pixel of tolerance for differences in
 antialiasing and font rasterization. The PDF is a comparison oracle only.
+
+## Live scratch fixture
+
+`realtime.tex` is the editable two-page in-memory scratch document used by the v0.0.3 live preview. Changes to it in the application are volatile and are not written back to this file.
 
 ## Fonts
 

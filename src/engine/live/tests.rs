@@ -1,0 +1,551 @@
+use super::*;
+use crate::engine::tests::{layout_event, page, run};
+use serde_json::json;
+
+fn layout(
+    server: u64,
+    version: u64,
+    pages_total: usize,
+    changed: Vec<Value>,
+    state: Value,
+) -> Value {
+    let mut event = layout_event(pages_total, changed, state);
+    event["versions"] = json!({
+        "source_revision": server, "context_revision": version,
+        "engine_generation": 0, "layout_version": version
+    });
+    event
+}
+
+fn converged(server: u64, version: u64, changed: Vec<Value>) -> Value {
+    layout(server, version, 1, changed, json!({"state": "Converged"}))
+}
+
+fn paragraph(server: u64, version: u64) -> Value {
+    json!({
+        "event": "ParagraphUpdate", "par_id": 4, "edit_id": 1,
+        "versions": {"source_revision": server, "context_revision": version, "engine_generation": 0, "layout_version": version},
+        "status": "ok", "reasons": [], "diagnostics": [], "context_stale": false, "pagination_stale": false,
+        "fragments": [{"page": 1, "first_line": 1, "last_line": 1, "x": 410, "xs": [410], "baselines": [560], "approximate": false}],
+        "dl": {"kind": "paragraph", "unit": "sp", "lines": [{}]},
+        "timing": {"total_us": 27, "tex_us": 6, "traverse_us": 17, "pack_us": 4}
+    })
+}
+
+async fn event(dialogue: &mut Dialogue<'_>, value: Value) {
+    dialogue
+        .event(WireEvent {
+            event: serde_json::from_value(value).unwrap(),
+            pdf: None,
+        })
+        .await
+        .unwrap();
+}
+
+async fn send_line(writer: &mut (impl AsyncWrite + Unpin), value: Value) {
+    let mut line = serde_json::to_vec(&value).unwrap();
+    line.push(b'\n');
+    writer.write_all(&line).await.unwrap();
+}
+
+async fn command(reader: &mut (impl AsyncBufRead + Unpin)) -> Value {
+    let mut line = Vec::new();
+    assert!(
+        read_frame(reader, &mut line, MAX_FRAME_BYTES)
+            .await
+            .unwrap()
+    );
+    serde_json::from_slice(&line).unwrap()
+}
+
+#[test]
+fn maps_events_before_reply_and_coalesces_while_waiting() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let (host, child) = tokio::io::duplex(8192);
+        let (host_in, host_out) = tokio::io::split(host);
+        let (child_in, mut child_out) = tokio::io::split(child);
+        let mut commands = BufReader::new(child_in);
+        let (updates, mut incoming) = watch::channel(Source {
+            revision: 10,
+            text: "original".into(),
+        });
+        let (events, mut outgoing) = mpsc::channel(8);
+        let mut wire = Wire::new(BufReader::new(host_in), host_out, root.path(), root.path());
+        let mut dialogue = Dialogue::new(10, &events);
+        let mut fault_revision = 10;
+        let driver = async {
+            send_line(&mut child_out, converged(1, 1, vec![page(1, true)])).await;
+            assert!(matches!(
+                outgoing.recv().await.unwrap(),
+                LiveEvent::Layout { revision: 10, .. }
+            ));
+            updates
+                .send(Source {
+                    revision: 40,
+                    text: "\u{feff}first update".into(),
+                })
+                .unwrap();
+            let first = command(&mut commands).await;
+            assert_eq!(
+                first,
+                json!({"cmd": "set_document", "path": "main.tex", "text": format!("{PAGE_ORIGIN_GUARD}first update")})
+            );
+            updates
+                .send(Source {
+                    revision: 70,
+                    text: "superseded".into(),
+                })
+                .unwrap();
+            updates
+                .send(Source {
+                    revision: 80,
+                    text: "latest".into(),
+                })
+                .unwrap();
+            send_line(&mut child_out, paragraph(4, 1)).await;
+            send_line(&mut child_out, converged(4, 2, vec![page(1, true)])).await;
+            send_line(&mut child_out, json!({"reply": "set_document", "result": {"source_revision": 4, "routed": "background"}})).await;
+            assert!(matches!(
+                outgoing.recv().await.unwrap(),
+                LiveEvent::Paragraph {
+                    revision: 40,
+                    unit: 4,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                outgoing.recv().await.unwrap(),
+                LiveEvent::Layout { revision: 40, .. }
+            ));
+            let latest = command(&mut commands).await;
+            assert_eq!(latest["text"], format!("{PAGE_ORIGIN_GUARD}latest"));
+            send_line(&mut child_out, json!({"reply": "set_document", "result": {"source_revision": 5, "routed": "background"}})).await;
+            send_line(&mut child_out, converged(5, 3, vec![])).await;
+            assert!(
+                matches!(outgoing.recv().await.unwrap(), LiveEvent::Layout { revision: 80, pages, .. } if pages.is_empty())
+            );
+            updates
+                .send(Source {
+                    revision: 100,
+                    text: "latest".into(),
+                })
+                .unwrap();
+            assert_eq!(command(&mut commands).await["cmd"], "set_document");
+            send_line(&mut child_out, json!({"reply": "set_document", "result": {"source_revision": 5, "routed": "background"}})).await;
+            assert_eq!(
+                command(&mut commands).await,
+                json!({"cmd": "request_layout"})
+            );
+            send_line(&mut child_out, converged(5, 4, vec![])).await;
+            send_line(&mut child_out, json!({"reply": "request_layout"})).await;
+            assert!(matches!(
+                outgoing.recv().await.unwrap(),
+                LiveEvent::Layout { revision: 100, .. }
+            ));
+            drop(updates);
+        };
+        let (result, ()) = timeout(Duration::from_secs(8), async {
+            tokio::join!(
+                dialogue.run(&mut wire, &mut incoming, &mut fault_revision),
+                driver
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, Ok(()));
+        assert_eq!(fault_revision, 100);
+    });
+}
+
+#[test]
+fn error_and_stale_passes_repair_the_next_delta_without_replacing_preview() {
+    run(async {
+        let (events, mut output) = mpsc::channel(10);
+        let mut dialogue = Dialogue::new(19, &events);
+        event(
+            &mut dialogue,
+            layout(
+                1,
+                1,
+                2,
+                vec![page(1, true), page(2, true)],
+                json!({"state": "Converged"}),
+            ),
+        )
+        .await;
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            LiveEvent::Layout {
+                revision: 19,
+                page_count: 2,
+                ..
+            }
+        ));
+        dialogue.server_revision = 2;
+        dialogue.revisions.insert(2, 35);
+        let mut first = page(1, true);
+        first["dl"]["glyphs"] = json!(7);
+        let stale = layout(
+            2,
+            2,
+            1,
+            vec![first],
+            json!({"state": "Stale", "pending_since": 2}),
+        );
+        event(&mut dialogue, stale).await;
+        assert!(output.try_recv().is_err());
+        event(
+            &mut dialogue,
+            json!({"event": "Diagnostics", "source": "background", "items": [
+                {"severity": "error", "file": "./main.tex", "line": 4, "message": "bad command"}
+            ]}),
+        )
+        .await;
+        let mut errored = layout(
+            2,
+            3,
+            2,
+            vec![page(2, false)],
+            json!({"state": "Converging", "pass": 1, "reasons": ["1 compile errors"]}),
+        );
+        errored["compile"] = json!({"state": "CompiledWithErrors", "count": 1});
+        event(&mut dialogue, errored).await;
+        assert!(
+            matches!(output.try_recv().unwrap(), LiveEvent::Status { revision: 35, message } if message.contains("./main.tex:4: bad command"))
+        );
+        event(&mut dialogue, paragraph(2, 3)).await;
+        assert!(output.try_recv().is_err());
+        let mut failed = layout(
+            2,
+            0,
+            0,
+            vec![],
+            json!({"state": "PassLimitReached", "passes": 0, "reasons": []}),
+        );
+        failed["compile"] = json!({"state": "Failed"});
+        event(&mut dialogue, failed).await;
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            LiveEvent::Status { revision: 35, .. }
+        ));
+        dialogue
+            .event(WireEvent {
+                event: serde_json::from_value(layout(
+                    2,
+                    4,
+                    2,
+                    vec![],
+                    json!({"state": "Converged"}),
+                ))
+                .unwrap(),
+                pdf: Some(Err("Invalid PDF fallback.".into())),
+            })
+            .await
+            .unwrap();
+        let LiveEvent::Layout {
+            revision: 35,
+            pages,
+            pdf: None,
+            ..
+        } = output.try_recv().unwrap()
+        else {
+            panic!("a PDF read failure must not hide valid layout deltas")
+        };
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0].number, 1);
+        assert_eq!(pages[0].dl["glyphs"], 7);
+        assert_eq!((pages[1].number, pages[1].exact), (2, false));
+        assert!(
+            matches!(output.try_recv().unwrap(), LiveEvent::Status { revision: 35, message } if message.contains("Invalid PDF fallback"))
+        );
+        assert!(output.try_recv().is_err());
+        dialogue
+            .event(WireEvent {
+                event: serde_json::from_value(layout(
+                    2,
+                    5,
+                    2,
+                    vec![],
+                    json!({"state": "Converged"}),
+                ))
+                .unwrap(),
+                pdf: Some(Ok(Arc::from(&b"%PDF-1.5\n"[..]))),
+            })
+            .await
+            .unwrap();
+        assert!(dialogue.layout_deadline.is_none());
+        let LiveEvent::Layout {
+            revision: 35,
+            pages,
+            ..
+        } = output.try_recv().unwrap()
+        else {
+            panic!("expected a repaired layout")
+        };
+        assert!(pages.is_empty());
+    });
+}
+
+#[test]
+fn accepts_only_exact_safe_paragraph_placements() {
+    let make = |value| {
+        let Event::ParagraphUpdate(update) = serde_json::from_value(value).unwrap() else {
+            unreachable!()
+        };
+        update.into_patch(40, 1)
+    };
+    let original = paragraph(2, 1);
+    let LiveEvent::Paragraph {
+        revision: 40,
+        unit: 4,
+        fragments,
+        total_us: 27,
+        dl,
+    } = make(original.clone()).unwrap()
+    else {
+        panic!("expected a paragraph")
+    };
+    assert_eq!(dl["kind"], "paragraph");
+    assert_eq!(fragments.len(), 1);
+    assert_eq!((fragments[0].page, fragments[0].first_line), (1, 1));
+    assert_eq!(fragments[0].xs, [410]);
+    assert_eq!(fragments[0].baselines, [560]);
+    for (pointer, value) in [
+        ("/status", json!("ok_degraded")),
+        ("/status", json!("removed")),
+        ("/context_stale", json!(true)),
+        ("/pagination_stale", json!(true)),
+        ("/fragments/0/approximate", json!(true)),
+        ("/fragments/0/page", json!(2)),
+        ("/fragments/0/last_line", json!(2)),
+        ("/fragments/0/xs/0", json!(i64::MAX)),
+    ] {
+        let mut altered = original.clone();
+        *altered.pointer_mut(pointer).unwrap() = value;
+        assert!(make(altered).is_none(), "accepted {pointer}");
+    }
+}
+
+#[test]
+fn read_keeps_a_partial_frame_when_interrupted_by_an_update() {
+    run(async {
+        let (write, read) = tokio::io::duplex(128);
+        let (_, mut write) = tokio::io::split(write);
+        let (read, sink) = tokio::io::split(read);
+        let root = tempfile::tempdir().unwrap();
+        let mut wire = Wire::new(
+            BufReader::with_capacity(2, read),
+            sink,
+            root.path(),
+            root.path(),
+        );
+        write.write_all(b"{\"reply\":").await.unwrap();
+        tokio::select! {
+            biased;
+            _ = wire.frame() => panic!("a partial frame should not resolve"),
+            () = async {} => {},
+        }
+        assert_eq!(wire.line, b"{\"reply\":");
+        write.write_all(b"\"request_layout\"}\n").await.unwrap();
+        assert!(matches!(
+            wire.frame().await.unwrap().0,
+            Input::Reply(Reply::RequestLayout)
+        ));
+    });
+}
+
+#[test]
+fn pdf_is_an_owned_bounded_snapshot_inside_the_temp_tree() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let project = root.join("project");
+    fs::create_dir(&project).unwrap();
+    let path = project.join("layout.pdf");
+    fs::write(&path, b"%PDF-1.5\n").unwrap();
+    let pdf = snapshot_pdf(&root, &project, Path::new("layout.pdf")).unwrap();
+    fs::File::create(&path)
+        .unwrap()
+        .set_len(MAX_PDF_BYTES as u64 + 1)
+        .unwrap();
+    assert!(
+        snapshot_pdf(&root, &project, &path)
+            .unwrap_err()
+            .contains("at most")
+    );
+    drop(temp);
+    assert_eq!(&*pdf, b"%PDF-1.5\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn pdf_rejects_escape_by_absolute_path_traversal_or_symlink() {
+    let parent = tempfile::tempdir().unwrap();
+    let parent = parent.path().canonicalize().unwrap();
+    let root = parent.join("work");
+    let project = root.join("project");
+    fs::create_dir_all(&project).unwrap();
+    let outside = parent.join("other.pdf");
+    fs::write(&outside, b"%PDF-1.5\n").unwrap();
+    std::os::unix::fs::symlink(&outside, project.join("linked.pdf")).unwrap();
+    for path in [
+        outside.as_path(),
+        Path::new("../../other.pdf"),
+        Path::new("linked.pdf"),
+    ] {
+        assert!(
+            snapshot_pdf(&root, &project, path)
+                .unwrap_err()
+                .contains("outside")
+        );
+    }
+}
+
+#[test]
+fn a_closed_watch_does_not_start_rtex_even_with_an_unseen_update() {
+    run(async {
+        let (updates, incoming) = watch::channel(Source {
+            revision: 1,
+            text: String::new(),
+        });
+        updates
+            .send(Source {
+                revision: 2,
+                text: "x".repeat(MAX_SOURCE_BYTES + 1),
+            })
+            .unwrap();
+        drop(updates);
+        let (events, mut output) = mpsc::channel(1);
+        assert_eq!(run_live(incoming, events).await, Ok(()));
+        assert!(output.recv().await.is_none());
+    });
+}
+
+const DOCUMENT: &str = r"\documentclass{article}
+\pagestyle{empty}
+\begin{document}
+A short paragraph with a quiet ending.
+
+\newpage
+A separate second page.
+\end{document}";
+
+#[test]
+#[ignore = "requires rtex 0.0.9 and provisioned TeX Live"]
+fn real_rtex_edits_repairs_and_snapshots_in_one_session() {
+    run(async {
+        let (updates, incoming) = watch::channel(Source {
+            revision: 10,
+            text: DOCUMENT.into(),
+        });
+        let (events, mut outgoing) = mpsc::channel(16);
+        let session = tokio::spawn(run_live(incoming, events));
+        let mut pages = BTreeMap::new();
+        let initial_pdf = settle(&mut outgoing, &mut pages, 10, false).await;
+        assert!(initial_pdf.is_none());
+        assert_eq!(pages.len(), 2);
+        assert!(pages.values().all(|page| page.exact));
+        let edited = DOCUMENT.replace("quiet ending", "quick ending");
+        updates
+            .send(Source {
+                revision: 25,
+                text: edited.clone(),
+            })
+            .unwrap();
+        assert!(settle(&mut outgoing, &mut pages, 25, true).await.is_none());
+        let wrong_origin = edited.replace("A short", r"\pdfvariable horigin=1.5in\relax A short");
+        updates
+            .send(Source {
+                revision: 45,
+                text: wrong_origin,
+            })
+            .unwrap();
+        timeout(SESSION_TIMEOUT, async {
+            while let Some(event) = outgoing.recv().await {
+                match event {
+                    LiveEvent::Status {
+                        revision: 45,
+                        message,
+                    } if message.contains("Nonstandard PDF page origin is not supported") => return,
+                    LiveEvent::Layout { revision: 45, .. } => {
+                        panic!("published layout despite the origin guard")
+                    }
+                    _ => {}
+                }
+            }
+            panic!("session closed before origin diagnostic");
+        })
+        .await
+        .unwrap();
+        let degraded = edited.replace(
+            "A separate second page.",
+            r"A separate second page. \pdfextension literal{0 0 10 10 re f}",
+        );
+        updates
+            .send(Source {
+                revision: 90,
+                text: degraded,
+            })
+            .unwrap();
+        let pdf = settle(&mut outgoing, &mut pages, 90, false).await.unwrap();
+        assert_eq!(pages.len(), 2);
+        assert!(pages[&1].exact);
+        assert!(!pages[&2].exact);
+        drop(updates);
+        assert_eq!(
+            timeout(Duration::from_secs(4), session)
+                .await
+                .unwrap()
+                .unwrap(),
+            Ok(())
+        );
+        assert!(pdf.starts_with(b"%PDF-"));
+    });
+}
+
+async fn settle(
+    outgoing: &mut mpsc::Receiver<LiveEvent>,
+    pages: &mut BTreeMap<usize, LivePage>,
+    wanted: u64,
+    require_paragraph: bool,
+) -> Option<Arc<[u8]>> {
+    timeout(SESSION_TIMEOUT, async {
+        let mut paragraph_seen = false;
+        let mut statuses = Vec::new();
+        while let Some(event) = outgoing.recv().await {
+            match event {
+                LiveEvent::Layout {
+                    revision,
+                    page_count,
+                    pages: changed,
+                    pdf,
+                    converged,
+                    ..
+                } => {
+                    pages.retain(|number, _| *number <= page_count);
+                    pages.extend(changed.into_iter().map(|page| (page.number, page)));
+                    if revision == wanted && converged {
+                        assert!(
+                            !require_paragraph || paragraph_seen,
+                            "no geometry-preserving paragraph patch for {wanted}; {statuses:?}"
+                        );
+                        return pdf;
+                    }
+                }
+                LiveEvent::Paragraph {
+                    revision,
+                    fragments,
+                    ..
+                } if revision == wanted => {
+                    assert!(!fragments.is_empty());
+                    paragraph_seen = true;
+                }
+                LiveEvent::Status { revision, message } => statuses.push((revision, message)),
+                _ => {}
+            }
+        }
+        panic!("rtex exited before a settled layout for {wanted}: {statuses:?}");
+    })
+    .await
+    .expect("timed out waiting for real rtex layout")
+}

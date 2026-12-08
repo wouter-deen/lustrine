@@ -1,4 +1,6 @@
 mod engine;
+mod pdf;
+mod preview;
 mod render;
 mod theme;
 mod workspace;

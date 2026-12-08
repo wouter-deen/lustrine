@@ -1,19 +1,23 @@
-//! Page-one display-list rendering. GPUI lays out the canvas, not the glyphs.
-use std::{collections::HashMap, fs::File, io::Read, path::PathBuf, sync::Arc};
+//! Native rtex display-list rendering. GPUI lays out the canvas, not the glyphs.
+mod assets;
+mod graphics;
+
+use std::{collections::HashMap, sync::Arc};
 
 use gpui_kit::{
-    Bounds, ContentMask, FillOptions, FillRule, IntoElement, PathBuilder, PathStyle, Pixels, Point,
-    Styled as _, Window, canvas, fill, point, px, rgb, size,
+    Bounds, ContentMask, Corners, IntoElement, Pixels, RenderImage, Rgba, Styled as _, Window,
+    canvas, fill, point, px, rgb, size,
 };
 use serde::Deserialize;
 use serde_json::Value;
-use ttf_parser::{Face, GlyphId, OutlineBuilder};
+
+use assets::{Assets, Font, ImageInfo, MAX_FONTS, MAX_IMAGES, Segment, glyph_path};
+use graphics::{Graphics, Ink};
 
 // 65,536 sp per TeX pt, 72.27 TeX pt per inch, 96 logical pixels per inch.
 const PX_PER_SP: f64 = 96.0 / (72.27 * 65_536.0);
-const MAX_FONT_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_FONTS: usize = 32;
-const MAX_MARKS: usize = 12_000;
+const MAX_RECORDS: usize = 12_000;
+const MAX_PAGE_SEGMENTS: usize = 1_000_000;
 
 fn sp(value: impl Into<f64>) -> f32 {
     (value.into() * PX_PER_SP) as f32
@@ -23,298 +27,428 @@ fn sp(value: impl Into<f64>) -> f32 {
 struct DisplayList {
     kind: String,
     unit: String,
-    page_width: i32,
-    page_height: i32,
+    page_width: Option<i32>,
+    page_height: Option<i32>,
     fonts: HashMap<u32, Font>,
+    #[serde(default)]
+    images_info: HashMap<i32, ImageInfo>,
     flags: HashMap<String, Value>,
+    #[serde(default)]
+    inserts: i32,
     other: Vec<Value>,
     lines: Vec<Row>,
 }
 
-#[derive(Deserialize)]
-struct Row {
-    items: Vec<Value>,
+#[derive(Clone, Copy, Deserialize)]
+struct RowGeometry {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    d: i32,
+}
+
+impl RowGeometry {
+    fn extent(self) -> (i32, i32, i32) {
+        (self.w, self.h, self.d)
+    }
 }
 
 #[derive(Deserialize)]
-struct Font {
-    filename: PathBuf,
-    format: String,
-    size: f64,
-    subfont: u16,
-    slant: f64,
-    extend: f64,
-    squeeze: f64,
+struct Row {
+    #[serde(default)]
+    unit: i64,
+    #[serde(default)]
+    row: i32,
+    #[serde(flatten)]
+    geometry: RowGeometry,
+    items: Vec<Value>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RowPlacement {
+    pub(crate) row: i32,
+    pub(crate) x: i32,
+    pub(crate) baseline: i32,
 }
 
 pub(crate) struct Page {
     width: f32,
     height: f32,
-    marks: Vec<Mark>,
+    other: Marks,
+    rows: Vec<PageRow>,
+    images: Arc<[Arc<RenderImage>]>,
+}
+
+#[derive(Clone)]
+struct PageRow {
+    unit: i64,
+    row: i32,
+    geometry: RowGeometry,
+    ink: Ink,
+    patchable: bool,
+    marks: Marks,
+}
+
+#[derive(Clone)]
+struct Marks {
+    list: Arc<[Mark]>,
+    records: usize,
+    segments: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Rect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+struct GlyphSpace {
+    x: f32,
+    baseline: f32,
+    em_x: f32,
+    em_y: f32,
+    stretch: f32,
+    slant: f32,
+}
+
+impl GlyphSpace {
+    fn at(&self, x: f32, y: f32) -> (f32, f32) {
+        // Font outlines have y up, whereas rtex and GPUI have y down. A positive
+        // slant moves the top of the glyph to the right, but not its baseline.
+        (
+            self.x + (x * self.stretch + y * self.slant) * self.em_x,
+            self.baseline - y * self.em_y,
+        )
+    }
 }
 
 enum Mark {
     Glyph {
-        x: f32,
-        baseline: f32,
-        em: f32,
+        space: GlyphSpace,
         outline: Arc<[Segment]>,
+        ink: Ink,
     },
     Rule {
-        x: f32,
-        y: f32,
-        width: f32,
-        height: f32,
+        rect: Rect,
+        ink: Ink,
+    },
+    Image {
+        rect: Rect,
+        image: Arc<RenderImage>,
     },
 }
 
-#[derive(Clone, Copy)]
-enum Segment {
-    Move(f32, f32),
-    Line(f32, f32),
-    Quad(f32, f32, f32, f32),
-    Cubic(f32, f32, f32, f32, f32, f32),
-    Close,
-}
-
-#[derive(Default)]
-struct Outline(Vec<Segment>);
-
-impl OutlineBuilder for Outline {
-    fn move_to(&mut self, x: f32, y: f32) {
-        self.0.push(Segment::Move(x, y));
-    }
-    fn line_to(&mut self, x: f32, y: f32) {
-        self.0.push(Segment::Line(x, y));
-    }
-    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
-        self.0.push(Segment::Quad(cx, cy, x, y));
-    }
-    fn curve_to(&mut self, ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32) {
-        self.0.push(Segment::Cubic(ax, ay, bx, by, x, y));
-    }
-    fn close(&mut self) {
-        self.0.push(Segment::Close);
+impl DisplayList {
+    fn parse<'de>(
+        value: impl serde::Deserializer<'de, Error = serde_json::Error>,
+        kind: &str,
+    ) -> Result<Self, String> {
+        let dl = Self::deserialize(value).map_err(|e| format!("Invalid rtex display list: {e}"))?;
+        if dl.kind != kind || dl.unit != "sp" || !dl.flags.is_empty() || dl.inserts != 0 {
+            return Err(format!(
+                "The native preview requires an exact rtex {kind} list in TeX scaled points, without inserts."
+            ));
+        }
+        if dl.fonts.len() > MAX_FONTS || dl.images_info.len() > MAX_IMAGES {
+            return Err("The display list has too many font or image resources.".into());
+        }
+        check_complexity(
+            dl.other.len()
+                + dl.lines.len()
+                + dl.lines.iter().map(|row| row.items.len()).sum::<usize>(),
+            0,
+        )?;
+        for font in dl.fonts.values() {
+            font.validate()?;
+        }
+        Ok(dl)
     }
 }
 
-impl Font {
-    fn validate(&self) -> Result<(), String> {
-        if !matches!(self.format.as_str(), "opentype" | "truetype")
-            || self.subfont > 1
-            || self.slant != 0.0
-            || !matches!(self.extend, 0.0 | 1000.0)
-            || !matches!(self.squeeze, 0.0 | 1000.0)
-            || !(0.0 < self.size && self.size <= i32::MAX as f64)
-        {
-            return Err("The page uses a font format, face or transformation this preview does not support.".into());
-        }
-        if !self.filename.is_absolute()
-            || !self.filename.is_file()
-            || !self.filename.extension().is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("otf") || ext.eq_ignore_ascii_case("ttf")
-            })
-        {
-            return Err(
-                "rtex did not provide an absolute path to a readable .otf or .ttf font.".into(),
-            );
-        }
-        Ok(())
+fn check_complexity(records: usize, segments: usize) -> Result<(), String> {
+    if records > MAX_RECORDS || segments > MAX_PAGE_SEGMENTS {
+        return Err("The display list is too complex for the native preview.".into());
     }
-
-    fn read(&self) -> Result<Vec<u8>, String> {
-        let error = |err| format!("Could not read font {}: {err}", self.filename.display());
-        let mut bytes = Vec::new();
-        File::open(&self.filename)
-            .map_err(error)?
-            .take(MAX_FONT_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(error)?;
-        if bytes.len() as u64 > MAX_FONT_BYTES || ttf_parser::fonts_in_collection(&bytes).is_some()
-        {
-            return Err("Font collections and fonts over 16 MiB are not supported yet.".into());
-        }
-        Ok(bytes)
-    }
+    Ok(())
 }
 
 impl Page {
     pub(crate) fn decode(value: Value) -> Result<Self, String> {
-        let dl: DisplayList =
-            serde_json::from_value(value).map_err(|e| format!("Invalid rtex display list: {e}"))?;
-        if dl.kind != "page"
-            || dl.unit != "sp"
-            || !dl.flags.is_empty()
-            || dl.page_width <= 0
-            || dl.page_height <= 0
-        {
-            return Err("The preview requires an exact rtex page with valid dimensions in TeX scaled points.".into());
-        }
-        if dl.fonts.len() > MAX_FONTS {
-            return Err("The page uses too many fonts for this preview.".into());
-        }
-        for font in dl.fonts.values() {
-            font.validate()?;
-        }
-        let mut page = Self {
-            width: sp(dl.page_width),
-            height: sp(dl.page_height),
-            marks: Vec::new(),
+        let dl = DisplayList::parse(value, "page")?;
+        let (Some(w @ 1..), Some(h @ 1..)) = (dl.page_width, dl.page_height) else {
+            return Err("The preview requires valid rtex page dimensions.".into());
         };
-        let mut font_bytes = HashMap::new();
-        let mut glyphs = HashMap::<_, Arc<[Segment]>>::new();
-        for (index, item) in dl
-            .other
-            .iter()
-            .chain(dl.lines.iter().flat_map(|line| &line.items))
-            .enumerate()
-        {
-            if index >= MAX_MARKS {
-                return Err("The page is too complex for this preview.".into());
-            }
-            let tag = item.get(0).and_then(Value::as_str);
-            let invalid = |e| format!("Invalid rtex {tag:?} item: {e}");
-            match tag {
-                Some("g") => {
-                    let (_, font_id, _char_code, index, x, baseline, _advance, expansion) =
-                        GlyphRecord::deserialize(item).map_err(invalid)?;
-                    if expansion != 0 {
-                        return Err("Font expansion is not supported in this preview.".into());
-                    }
-                    let index = index.ok_or("A glyph has no OpenType/TrueType glyph index.")?;
-                    let font = dl
-                        .fonts
-                        .get(&font_id)
-                        .ok_or("A glyph references a font missing from the display list.")?;
-                    let bytes = match font_bytes.entry(&font.filename) {
-                        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(entry) => {
-                            entry.insert(font.read()?)
-                        }
-                    };
-                    let outline = match glyphs.entry((&font.filename, index)) {
-                        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(entry) => {
-                            // rtex reports subfont=1 for the standalone OpenType fonts in
-                            // this fixture. They have one SFNT face, at parser index 0.
-
-                            let face = Face::parse(bytes, 0).map_err(|e| {
-                                format!("Invalid font {}: {e:?}", font.filename.display())
-                            })?;
-                            if index >= face.number_of_glyphs() {
-                                return Err(
-                                    "A glyph index is out of bounds for the exact font resource."
-                                        .into(),
-                                );
-                            }
-                            let glyph = GlyphId(index);
-                            if face.is_variable()
-                                || face.is_color_glyph(glyph)
-                                || face.glyph_svg_image(glyph).is_some()
-                                || face.glyph_raster_image(glyph, u16::MAX).is_some()
-                            {
-                                return Err("Variable fonts and glyphs with color, SVG, or bitmap drawings are not supported yet.".into());
-                            }
-                            let mut outline = Outline::default();
-                            if face.outline_glyph(glyph, &mut outline).is_none()
-                                && !outline.0.is_empty()
-                            {
-                                return Err(
-                                    "The exact font contains an invalid glyph outline.".into()
-                                );
-                            }
-                            let scale = 1.0 / f32::from(face.units_per_em());
-                            for segment in &mut outline.0 {
-                                segment.normalize(scale);
-                            }
-                            entry.insert(outline.0.into())
-                        }
-                    };
-                    if !outline.is_empty() {
-                        page.marks.push(Mark::Glyph {
-                            x: sp(x),
-                            baseline: sp(baseline),
-                            em: sp(font.size),
-                            outline: outline.clone(),
-                        });
-                    }
-                }
-                Some("r") => {
-                    let (_, x, y, width, height) =
-                        RuleRecord::deserialize(item).map_err(invalid)?;
-                    if width > 0 && height > 0 {
-                        page.marks.push(Mark::Rule {
-                            x: sp(x),
-                            y: sp(y),
-                            width: sp(width),
-                            height: sp(height),
-                        });
-                    }
-                }
-                Some("m") => {} // Math boundaries are metadata, not visible marks.
-                _ => {
-                    return Err(format!(
-                        "This page uses an unsupported display-list operation ({tag:?}). Only glyphs and rules are supported."
-                    ));
-                }
-            }
+        let mut decoder = Decoder::new(&dl);
+        let other = decoder.marks(&dl.other, (0., 0.))?;
+        let mut rows = Vec::with_capacity(dl.lines.len());
+        for row in &dl.lines {
+            let ink = decoder.graphics.ink;
+            let starts_in_scope = decoder.graphics.scoped();
+            let marks = decoder.marks(&row.items, (0., 0.))?;
+            rows.push(PageRow {
+                unit: row.unit,
+                row: row.row,
+                geometry: row.geometry,
+                ink,
+                // Replacing a color stack operation or part of an open graphics
+                // scope could change the appearance of later, retained marks.
+                patchable: !starts_in_scope
+                    && !decoder.graphics.scoped()
+                    && !row
+                        .items
+                        .iter()
+                        .any(|item| matches!(item.get(0).and_then(Value::as_str), Some("c" | "i"))),
+                marks,
+            });
         }
-        Ok(page)
+        decoder.graphics.finish()?;
+        let mut ids = std::collections::HashSet::new();
+        let images = std::iter::once(&other)
+            .chain(rows.iter().map(|row| &row.marks))
+            .flat_map(|marks| marks.list.iter())
+            .filter_map(|mark| match mark {
+                Mark::Image { image, .. } if ids.insert(image.id) => Some(image.clone()),
+                _ => None,
+            })
+            .collect();
+        Ok(Self {
+            width: sp(w),
+            height: sp(h),
+            other,
+            rows,
+            images,
+        })
     }
 
-    pub(crate) fn canvas(self: &Arc<Self>) -> impl IntoElement {
+    pub(crate) fn images(&self) -> &[Arc<RenderImage>] {
+        &self.images
+    }
+
+    pub(crate) fn logical_size(&self) -> (f32, f32) {
+        (self.width, self.height)
+    }
+
+    /// `unit` is the capture ID on the page lines, not the session's source `par_id`.
+    pub(crate) fn contains_unit(&self, unit: i64) -> bool {
+        unit > 0 && self.rows.iter().any(|row| row.unit == unit)
+    }
+
+    pub(crate) fn anchored_unit(&self, placements: &[RowPlacement]) -> Option<i64> {
+        let first = placements.first()?;
+        let matches = |row: &PageRow, placement: &RowPlacement| {
+            row.unit > 0
+                && row.row == placement.row
+                && (row.geometry.x, row.geometry.y) == (placement.x, placement.baseline)
+        };
+        let mut candidates = self.rows.iter().filter(|row| matches(row, first));
+        let unit = candidates.next()?.unit;
+        if candidates.next().is_some() {
+            return None;
+        }
+        placements
+            .iter()
+            .all(|placement| {
+                self.rows
+                    .iter()
+                    .any(|row| row.unit == unit && matches(row, placement))
+            })
+            .then_some(unit)
+    }
+
+    /// Stage a replacement on one page. The caller validates all fragments and
+    /// commits the staged pages together. `self` is unchanged even on error.
+    pub(crate) fn replace_unit(
+        &self,
+        unit: i64,
+        dl: &Value,
+        rows: &[RowPlacement],
+    ) -> Result<Self, String> {
+        const GEOMETRY: &str =
+            "Live update changed the unit's anchored row geometry; waiting for a full layout.";
+        if unit <= 0 || rows.is_empty() || rows.len() > self.rows.len() {
+            return Err(GEOMETRY.into());
+        }
+        let mut placements = HashMap::with_capacity(rows.len());
+        for placement in rows {
+            if placement.row <= 0 || placements.insert(placement.row, *placement).is_some() {
+                return Err(GEOMETRY.into());
+            }
+        }
+        let dl = DisplayList::parse(dl, "paragraph")?;
+        // Binary paragraph lists only put the optional initial stack-0 color in
+        // `other` for the supported live path. It must not supply unanchored ink.
+        if dl.other.len() > 1
+            || dl.other.iter().any(|item| {
+                let record = ColorRecord::deserialize(item);
+                !matches!(record, Ok(("c", 0, Some(0), _)))
+            })
+        {
+            return Err(
+                "Live update has unanchored drawing or color state; waiting for a full layout."
+                    .into(),
+            );
+        }
+        let mut decoder = Decoder::new(&dl);
+        decoder.marks(&dl.other, (0., 0.))?;
+        let mut replacements = HashMap::with_capacity(rows.len());
+        for old in self.rows.iter().filter(|row| row.unit == unit) {
+            let placement = placements.remove(&old.row).ok_or(GEOMETRY)?;
+            let line = dl.lines.get(placement.row as usize - 1).ok_or(GEOMETRY)?;
+            if (placement.x, placement.baseline) != (old.geometry.x, old.geometry.y)
+                || line.geometry.extent() != old.geometry.extent()
+            {
+                return Err(GEOMETRY.into());
+            }
+            if !old.patchable || old.ink != decoder.graphics.ink {
+                return Err("Live update does not match the page's graphics state; waiting for a full layout.".into());
+            }
+            replacements.insert(placement.row, placement);
+        }
+        if !placements.is_empty() {
+            return Err(GEOMETRY.into());
+        }
+        let mut selected = HashMap::with_capacity(rows.len());
+        let mut previous = None;
+        let offset = |p: RowPlacement, g: RowGeometry| {
+            (
+                i64::from(p.x) - i64::from(g.x),
+                i64::from(p.baseline) - i64::from(g.y),
+            )
+        };
+        for (index, line) in dl.lines.iter().enumerate() {
+            if line.unit != 0
+                || line.row != 0
+                || line
+                    .items
+                    .iter()
+                    .any(|item| matches!(item.get(0).and_then(Value::as_str), Some("c" | "i")))
+            {
+                return Err("Live update uses color-stack operations, images, or page rows; waiting for a full layout.".into());
+            }
+            // Fragment indices are 1-based positions in dl.lines, not Line.i.
+            let row = index as i32 + 1;
+            let placement = replacements.get(&row);
+            let delta = if let Some(p) = placement {
+                let delta = offset(*p, line.geometry);
+                // As in rtex, consecutive rows on this page with increasing
+                // baselines share an anchor. A page/column break can reset it.
+                if let Some((prev_row, prev_baseline, prev_delta)) = previous
+                    && prev_row + 1 == row
+                    && p.baseline > prev_baseline
+                    && delta != prev_delta
+                {
+                    return Err(GEOMETRY.into());
+                }
+                previous = Some((row, p.baseline, delta));
+                (delta.0 as f64, delta.1 as f64)
+            } else {
+                (0., 0.)
+            };
+            let marks = decoder.marks(&line.items, delta)?;
+            if decoder.graphics.scoped() {
+                return Err(
+                    "Live update uses a graphics scope across rows; waiting for a full layout."
+                        .into(),
+                );
+            }
+            if placement.is_some() {
+                selected.insert(row, marks);
+            }
+        }
+        decoder.graphics.finish()?;
+        let page_rows: Vec<_> = self
+            .rows
+            .iter()
+            .map(|old| {
+                let mut row = old.clone();
+                if old.unit == unit {
+                    row.marks = selected.remove(&old.row).ok_or(GEOMETRY)?;
+                }
+                Ok(row)
+            })
+            .collect::<Result<_, String>>()?;
+        check_complexity(
+            self.other.records
+                + page_rows.len()
+                + page_rows.iter().map(|r| r.marks.records).sum::<usize>(),
+            self.other.segments + page_rows.iter().map(|r| r.marks.segments).sum::<usize>(),
+        )?;
+        Ok(Self {
+            width: self.width,
+            height: self.height,
+            other: self.other.clone(),
+            rows: page_rows,
+            images: self.images.clone(),
+        })
+    }
+
+    pub(crate) fn at_scale(self: &Arc<Self>, scale: f32) -> impl IntoElement {
         let page = self.clone();
+        let (w, h) = self.logical_size();
+        let (w, h) = (w * scale, h * scale);
+        let (w, h) = if w.is_finite() && h.is_finite() && scale > 0. {
+            (w, h)
+        } else {
+            (0., 0.)
+        };
         canvas(
             |_, _, _| (),
-            move |bounds, (), window, _| page.paint(bounds, window),
+            move |bounds, (), window, _| {
+                if w > 0. && h > 0. {
+                    page.paint(
+                        Bounds::new(bounds.origin, size(px(w), px(h))),
+                        scale,
+                        window,
+                    );
+                }
+            },
         )
-        .size_full()
+        .w(px(w))
+        .h(px(h))
+        .flex_shrink_0()
     }
 
-    fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window) {
-        let padding = px(16.);
-        let available = (
-            bounds.size.width - padding * 2.,
-            bounds.size.height - padding * 2.,
-        );
-        let scale = (available.0 / px(self.width))
-            .min(available.1 / px(self.height))
-            .min(1.0);
-        if scale <= 0.0 {
-            return;
-        }
-        let paper_size = size(px(self.width * scale), px(self.height * scale));
-        let origin = bounds.origin
-            + point(
-                (bounds.size.width - paper_size.width) / 2.,
-                (bounds.size.height - paper_size.height) / 2.,
-            );
-        let paper = Bounds::new(origin, paper_size);
+    fn paint(&self, paper: Bounds<Pixels>, scale: f32, window: &mut Window) {
         window.with_content_mask(Some(ContentMask { bounds: paper }), |window| {
             window.paint_quad(fill(paper, rgb(0xffffff)));
-            let ink = rgb(0x000000);
-            let at = |x: f32, y: f32| origin + point(px(x * scale), px(y * scale));
-            for mark in &self.marks {
-                match mark {
-                    Mark::Rule {
-                        x,
-                        y,
-                        width,
-                        height,
-                    } => {
-                        window.paint_quad(fill(
-                            Bounds::new(at(*x, *y), size(px(width * scale), px(height * scale))),
+            let at = |x: f32, y: f32| paper.origin + point(px(x * scale), px(y * scale));
+            let rectangle =
+                |r: &Rect| Bounds::new(at(r.x, r.y), size(px(r.w * scale), px(r.h * scale)));
+            let color = |&Ink(r, g, b)| Rgba { r, g, b, a: 1. };
+            for marks in std::iter::once(&self.other).chain(self.rows.iter().map(|r| &r.marks)) {
+                for mark in marks.list.iter() {
+                    match mark {
+                        Mark::Rule { rect, ink } => {
+                            window.paint_quad(fill(rectangle(rect), color(ink)))
+                        }
+                        Mark::Glyph {
+                            space,
+                            outline,
                             ink,
-                        ));
-                    }
-                    Mark::Glyph {
-                        x,
-                        baseline,
-                        em,
-                        outline,
-                    } => {
-                        let place = |dx, dy| at(x + dx * em, baseline - dy * em);
-                        window.paint_path(glyph_path(outline, place), ink);
+                        } => {
+                            if let Some(path) = glyph_path(outline, |x, y| {
+                                let (x, y) = space.at(x, y);
+                                at(x, y)
+                            }) {
+                                window.paint_path(path, color(ink));
+                            }
+                        }
+                        Mark::Image { rect, image } => {
+                            let bounds = rectangle(rect);
+                            if let Err(error) = window.paint_image(
+                                paper,
+                                bounds,
+                                Corners::default(),
+                                image.clone(),
+                                0,
+                                false,
+                            ) {
+                                eprintln!("Could not paint rtex image: {error}");
+                            }
+                        }
                     }
                 }
             }
@@ -322,77 +456,130 @@ impl Page {
     }
 }
 
+struct Decoder<'a> {
+    dl: &'a DisplayList,
+    assets: Assets<'a>,
+    graphics: Graphics,
+    segments: usize,
+}
+
+impl<'a> Decoder<'a> {
+    fn new(dl: &'a DisplayList) -> Self {
+        Self {
+            dl,
+            assets: Assets::default(),
+            graphics: Graphics::default(),
+            segments: 0,
+        }
+    }
+
+    fn marks(&mut self, items: &[Value], (dx, dy): (f64, f64)) -> Result<Marks, String> {
+        let mut marks = Vec::new();
+        let initial_segments = self.segments;
+        for item in items {
+            let tag = item.get(0).and_then(Value::as_str);
+            let invalid = |e| format!("Invalid rtex {tag:?} item: {e}");
+            let transform = self.graphics.transform;
+            let at = |x, y| {
+                let (x, y) = transform.at(x, y);
+                (sp(x + dx), sp(y + dy))
+            };
+            let rectangle = |x, y, w, h| {
+                let (x, y) = at(x, y);
+                Rect {
+                    x,
+                    y,
+                    w: sp(f64::from(w) * transform.sx),
+                    h: sp(f64::from(h) * transform.sy),
+                }
+            };
+            let ink = self.graphics.ink;
+            match tag {
+                Some("g") => {
+                    let (_, font, _, index, x, y, _, expansion) =
+                        GlyphRecord::deserialize(item).map_err(invalid)?;
+                    let font = self
+                        .dl
+                        .fonts
+                        .get(&font)
+                        .ok_or("A glyph references a missing font.")?;
+                    let index = index.ok_or("A glyph has no OpenType/TrueType glyph index.")?;
+                    let (stretch, slant) = font.horizontal(expansion)?;
+                    let outline = self.assets.glyph(font, index)?;
+                    if !outline.is_empty() {
+                        self.segments += outline.len();
+                        check_complexity(0, self.segments)?;
+                        let (x, baseline) = at(x, y);
+                        marks.push(Mark::Glyph {
+                            space: GlyphSpace {
+                                x,
+                                baseline,
+                                em_x: sp(font.size * transform.sx),
+                                em_y: sp(font.size * transform.sy),
+                                stretch: stretch as f32,
+                                slant: slant as f32,
+                            },
+                            outline,
+                            ink,
+                        });
+                    }
+                }
+                Some("r") => {
+                    let (_, x, y, w, h) = RuleRecord::deserialize(item).map_err(invalid)?;
+                    if w > 0 && h > 0 {
+                        marks.push(Mark::Rule {
+                            rect: rectangle(x, y, w, h),
+                            ink,
+                        });
+                    }
+                }
+                Some("i") => {
+                    let (_, id, x, y, w, h) = ImageRecord::deserialize(item).map_err(invalid)?;
+                    if w <= 0 || h <= 0 {
+                        return Err(
+                            "Invalid rtex image rectangle; the page needs PDF rendering.".into(),
+                        );
+                    }
+                    let info = self
+                        .dl
+                        .images_info
+                        .get(&id)
+                        .ok_or("Image resource is missing from the rtex display list.")?;
+                    let image = self.assets.image(info)?;
+                    marks.push(Mark::Image {
+                        rect: rectangle(x, y, w, h),
+                        image,
+                    });
+                }
+                Some("c") => {
+                    let (_, id, cmd, data) = ColorRecord::deserialize(item).map_err(invalid)?;
+                    self.graphics.color(id, cmd, data)?;
+                }
+                Some("M") => {
+                    let (_, op, x, y, data) = MatrixRecord::deserialize(item).map_err(invalid)?;
+                    self.graphics.matrix(op, x, y, data)?;
+                }
+                Some("m") => {} // Math boundaries are metadata, not visible marks.
+                _ => {
+                    return Err(format!(
+                        "Unsupported rtex operation ({tag:?}); the page needs PDF rendering."
+                    ));
+                }
+            }
+        }
+        Ok(Marks {
+            list: marks.into(),
+            records: items.len(),
+            segments: self.segments - initial_segments,
+        })
+    }
+}
+
 type GlyphRecord<'a> = (&'a str, u32, u32, Option<u16>, i32, i32, i32, i32);
 type RuleRecord<'a> = (&'a str, i32, i32, i32, i32);
-
-impl Segment {
-    fn normalize(&mut self, scale: f32) {
-        let point = |x: &mut f32, y: &mut f32| {
-            *x *= scale;
-            *y *= scale;
-        };
-        match self {
-            Self::Move(x, y) | Self::Line(x, y) => point(x, y),
-            Self::Quad(cx, cy, x, y) => {
-                point(cx, cy);
-                point(x, y);
-            }
-            Self::Cubic(ax, ay, bx, by, x, y) => {
-                point(ax, ay);
-                point(bx, by);
-                point(x, y);
-            }
-            Self::Close => {}
-        }
-    }
-}
-
-fn glyph_path(outline: &[Segment], at: impl Fn(f32, f32) -> Point<Pixels>) -> gpui_kit::Path {
-    // Match the PDF outline fill rule, including where two strokes overlap.
-    let mut path = PathBuilder::fill().with_style(PathStyle::Fill(FillOptions {
-        fill_rule: FillRule::NonZero,
-    }));
-    for &segment in outline {
-        match segment {
-            Segment::Move(x, y) => path.move_to(at(x, y)),
-            Segment::Line(x, y) => path.line_to(at(x, y)),
-            Segment::Quad(cx, cy, x, y) => path.curve_to(at(x, y), at(cx, cy)),
-            Segment::Cubic(ax, ay, bx, by, x, y) => {
-                path.cubic_bezier_to(at(x, y), at(ax, ay), at(bx, by))
-            }
-            Segment::Close => path.close(),
-        }
-    }
-    path.build().expect("validated glyph outline")
-}
+type ImageRecord<'a> = (&'a str, i32, i32, i32, i32, i32);
+type ColorRecord<'a> = (&'a str, u16, Option<u8>, &'a str);
+type MatrixRecord<'a> = (&'a str, &'a str, i32, i32, &'a str);
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn test_page(items: Value) -> Value {
-        json!({"kind":"page", "unit":"sp", "page_width": 21313290, "page_height": 23681433,
-            "fonts": {}, "flags": {}, "other": [["m", "on", 0]], "lines": [{"items": items}]})
-    }
-
-    #[test]
-    fn scaled_points_map_to_logical_pixels() {
-        assert!((sp(65_536 * 7227) - 9600.0).abs() < 0.001);
-        let page = Page::decode(test_page(json!([["r", 1, 2, 10, 4]]))).unwrap();
-        assert!((page.width - 432.0).abs() < 0.001);
-        assert!((page.height - 480.0).abs() < 0.001);
-        assert_eq!(page.marks.len(), 1);
-    }
-
-    #[test]
-    fn rejects_unknown_marks_missing_glyph_ids_and_invalid_rules() {
-        for item in [
-            json!(["i", 0, 0, 0, 5, 5]),
-            json!(["g", 1, 65, null, 0, 0, 0, 0]),
-            json!(["r", 1, 2, "bad", 4]),
-        ] {
-            assert!(Page::decode(test_page(json!([item]))).is_err());
-        }
-    }
-}
+mod tests;

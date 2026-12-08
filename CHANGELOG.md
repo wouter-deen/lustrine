@@ -1,13 +1,13 @@
 # Changelog
 
-## 0.0.2 — First typesetting preview
+## 0.0.3 — Live multipage preview
 
-- Moved the sidebar toggle to the left and adopted Kit's sidebar controls and preview states.
-- Added an editable in-memory sample and explicit **Typeset** action. The scratch buffer is compiled in a temporary directory for a first-page preview. Only use trusted LaTeX; the compiler is not sandboxed.
-- Integrated exact rtex 0.0.9 JSON-line output through a Tokio worker and real LuaLaTeX compilation. The development build discovers checkout-local rtex and falls back to MacTeX's standard location without requiring shell exports.
-- Added direct GPUI rendering of a paper background, positioned glyph paths parsed with `ttf-parser`, and rule quads. Standalone OpenType and TrueType faces are supported; the Latin Modern fixture has been verified.
-- Unsupported operations, unsupported fonts, and degraded output are diagnosed instead of being presented as rendered content.
-- No PDF runtime, persistence, incremental typesetting, zoom, render caching, or performance benchmarks are included. The displayed rtex wall time is not end-to-end preview latency.
+- Added explicit **Start live** and pause/resume controls for trusted source (LuaLaTeX is not sandboxed), using the editable two-page `fixtures/realtime.tex` scratch document. Pages remain volatile and are not saved.
+- Integrated persistent rtex 0.0.9 JSON-line sessions through Tokio, with source-revision mapping, atomic anchored paragraph replacement, and page deltas. Added a Kit virtual page list with scrolling and zoom.
+- Expanded native rendering for exact fonts, supported color-stack operations, PNG/JPEG images from absolute local paths, scoped scales, and glyph extend/slant/expansion.
+- Added PDF fallback for advertised snapshots or bounded, converged rtex export when the exact current revision uses unsupported content. Verified real xcolor ambiguity is handled; optional Ghostscript can be selected with absolute `LUSTRINE_GS`. PDF is not the primary rasterization path.
+- Checkout-local rtex discovery remains supported. Engine benchmark evidence is scoped to the engine route and is not end-to-end preview latency.
+- No persistence, document export feature, or phase 2 is included.
 
 ## 0.0.1 — Foundation
 

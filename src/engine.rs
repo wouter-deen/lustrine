@@ -1,5 +1,8 @@
-//! One-shot typesetting for trusted scratch source only. The temporary project and disabled shell
+//! Typesetting for trusted scratch source only. The temporary project and disabled shell
 //! escape are not a sandbox: LuaLaTeX can still access files as the current user.
+
+mod live;
+pub(crate) use live::{LiveEvent, LiveFragment, LivePage, Source, run_live};
 
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::Value;
@@ -27,7 +30,8 @@ const VERSION_TIMEOUT: Duration = Duration::from_secs(3);
 const PASS_TIMEOUT_MS: &str = "20000";
 const COMPILE_TIMEOUT_MS: &str = "5000";
 const SESSION_TIMEOUT: Duration = Duration::from_secs(35);
-const STOP_TIMEOUT: Duration = Duration::from_secs(1);
+// Leave time for the process-group kill within GPUI's 200 ms application quit budget.
+const STOP_TIMEOUT: Duration = Duration::from_millis(70);
 const CONFIG_HINT: &str = "See docs/development.md for rtex 0.0.9 and LuaLaTeX setup.";
 // rtex 0.0.9 assumes one-inch LuaTeX PDF origins even when its exact flag is true.
 // Prefix a shipout check on the first source line to preserve diagnostic line numbers.
@@ -37,6 +41,7 @@ const PAGE_ORIGIN_GUARD: &str = concat!(
     r"\ifdim\pdfvariable vorigin=1in\else\PackageError{lustrine}{Nonstandard PDF page origin is not supported}{}\fi}",
 );
 
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct Layout {
     pub(crate) first_page: Value,
@@ -46,50 +51,10 @@ pub(crate) struct Layout {
 
 /// Must be polled on a Tokio runtime with I/O and time enabled, off the UI thread.
 /// Each call creates a new rtex session. Call only with source the user trusts.
+#[cfg(test)]
 pub(crate) async fn typeset(source: String) -> Result<Layout, String> {
-    if source.len() > MAX_SOURCE_BYTES {
-        return Err(format!(
-            "TeX source exceeds the {MAX_SOURCE_BYTES}-byte limit."
-        ));
-    }
-    let config = Config::load()?;
-    let temp = tempfile::Builder::new()
-        .prefix("lustrine-")
-        .tempdir()
-        .map_err(|e| format!("Cannot create a temporary TeX project: {e}"))?;
-    let root = temp
-        .path()
-        .canonicalize()
-        .map_err(|e| format!("Cannot resolve the temporary TeX project: {e}"))?;
-    let project = root.join("project");
-    for dir in [&project, &root.join("tmp"), &root.join("texmf-var")] {
-        fs::create_dir(dir)
-            .map_err(|e| format!("Cannot prepare the temporary TeX project: {e}"))?;
-    }
-    let tex_source = [
-        PAGE_ORIGIN_GUARD,
-        source.strip_prefix('\u{feff}').unwrap_or(&source),
-    ]
-    .concat();
-    fs::write(project.join("main.tex"), tex_source)
-        .map_err(|e| format!("Cannot write temporary main.tex: {e}"))?;
-
-    check_version(config.command(&root, &project)).await?;
-    let mut command = config.command(&root, &project);
-    // Opening the session already schedules a background pass; requesting another is redundant.
-    command
-        .arg("serve")
-        .arg("--project")
-        .arg(&project)
-        .args([
-            "--pass-timeout-ms",
-            PASS_TIMEOUT_MS,
-            "--compile-timeout-ms",
-            COMPILE_TIMEOUT_MS,
-            "--no-picture-cache",
-        ])
-        .stdin(Stdio::piped());
-    let (mut child, group) = spawn(&mut command)?;
+    let project = TempProject::prepare(&source)?;
+    let (mut child, group) = project.start().await?;
     let mut pending = PendingLayout::default();
     let mut reader = BufReader::new(child.stdout.take().expect("rtex stdout is piped"));
     let result = timeout(SESSION_TIMEOUT, pending.read(&mut reader)).await;
@@ -107,6 +72,115 @@ pub(crate) async fn typeset(source: String) -> Result<Layout, String> {
         (Err(error), Err(shutdown)) => {
             Err(format!("{}\n{shutdown}", pending.with_diagnostics(error)))
         }
+    }
+}
+
+/// Some exact lists still contain operations our renderer cannot interpret. Ask the pinned
+/// engine for a converged PDF of the same snapshot only when it didn't attach one to the layout.
+pub(crate) async fn fallback_pdf(source: &str) -> Result<std::sync::Arc<[u8]>, String> {
+    let project = TempProject::prepare_guarded(guarded_source(source)?)?;
+    check_version(project.config.command(&project.root, &project.project)).await?;
+    let output = project.root.join("preview.pdf");
+    let mut command = project.config.command(&project.root, &project.project);
+    command
+        .arg("export")
+        .arg("--project")
+        .arg(&project.project)
+        .arg("--out")
+        .arg(&output);
+    let (mut child, group) = spawn(&mut command)?;
+    let mut reader = BufReader::new(child.stdout.take().expect("rtex stdout is piped"));
+    let result: Result<(), String> = timeout(SESSION_TIMEOUT, async {
+        let mut line = Vec::new();
+        let got_line = read_frame(&mut reader, &mut line, 4096).await?;
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| format!("Waiting for rtex PDF fallback: {e}"))?;
+        if !got_line || !line.starts_with(b"export: status Ok converged true ") || !status.success()
+        {
+            return Err(
+                "rtex could not produce a converged PDF fallback for this revision.".into(),
+            );
+        }
+        Ok(())
+    })
+    .await
+    .unwrap_or_else(|_| Err("Timed out waiting for rtex PDF fallback.".into()));
+    drop(reader);
+    stop(&mut child, group).await?;
+    result?;
+    live::snapshot_pdf(&project.root, &project.project, &output)
+}
+
+fn guarded_source(source: &str) -> Result<String, String> {
+    if source.len() > MAX_SOURCE_BYTES {
+        return Err(format!(
+            "TeX source exceeds the {MAX_SOURCE_BYTES}-byte limit."
+        ));
+    }
+    Ok([
+        PAGE_ORIGIN_GUARD,
+        source.strip_prefix('\u{feff}').unwrap_or(source),
+    ]
+    .concat())
+}
+
+struct TempProject {
+    config: Config,
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    project: PathBuf,
+}
+
+impl TempProject {
+    #[cfg(test)]
+    fn prepare(source: &str) -> Result<Self, String> {
+        Self::prepare_guarded(guarded_source(source)?)
+    }
+
+    fn prepare_guarded(source: String) -> Result<Self, String> {
+        let config = Config::load()?;
+        let temp = tempfile::Builder::new()
+            .prefix("lustrine-")
+            .tempdir()
+            .map_err(|e| format!("Cannot create a temporary TeX project: {e}"))?;
+        let root = temp
+            .path()
+            .canonicalize()
+            .map_err(|e| format!("Cannot resolve the temporary TeX project: {e}"))?;
+        let project = root.join("project");
+        for dir in [&project, &root.join("tmp"), &root.join("texmf-var")] {
+            fs::create_dir(dir)
+                .map_err(|e| format!("Cannot prepare the temporary TeX project: {e}"))?;
+        }
+        fs::write(project.join("main.tex"), source)
+            .map_err(|e| format!("Cannot write temporary main.tex: {e}"))?;
+        Ok(Self {
+            config,
+            _temp: temp,
+            root,
+            project,
+        })
+    }
+
+    async fn start(&self) -> Result<(Child, ProcessGroup), String> {
+        check_version(self.config.command(&self.root, &self.project)).await?;
+        let mut command = self.config.command(&self.root, &self.project);
+        // Opening the session already schedules the initial background pass.
+        command
+            .arg("serve")
+            .arg("--project")
+            .arg(&self.project)
+            .args([
+                "--pass-timeout-ms",
+                PASS_TIMEOUT_MS,
+                "--compile-timeout-ms",
+                COMPILE_TIMEOUT_MS,
+                "--no-picture-cache",
+            ])
+            .stdin(Stdio::piped());
+        spawn(&mut command)
     }
 }
 
@@ -128,6 +202,7 @@ impl Config {
         let executable = find_rtex(
             env::var_os("LUSTRINE_RTEX").map(PathBuf::from),
             app_exe.as_deref(),
+            Path::new(env!("CARGO_MANIFEST_DIR")),
             &path,
         )?;
         let mut vars = Vec::new();
@@ -182,6 +257,7 @@ impl Config {
 fn find_rtex(
     explicit: Option<PathBuf>,
     app_exe: Option<&Path>,
+    checkout: &Path,
     search_path: &[PathBuf],
 ) -> Result<PathBuf, String> {
     if let Some(path) = explicit {
@@ -198,23 +274,29 @@ fn find_rtex(
     }
 
     let name = format!("rtex{}", env::consts::EXE_SUFFIX);
-    // Resolve the development build relative to Lustrine, never to the launch directory.
-    let local = app_exe
+    // Anchor development engines to the build checkout, not the current working directory.
+    // A copy in .lustrine-tools survives `cargo clean` and custom Cargo target directories.
+    let adjacent = app_exe
         .and_then(local_target_dir)
         .map(|target| target.join("realtime-tex/target/release").join(&name));
-    local.into_iter()
+    [
+        checkout.join(".lustrine-tools/rtex/bin").join(&name),
+        checkout.join(".lustrine-tools/realtime-tex/target/release").join(&name),
+        checkout.join("target/realtime-tex/target/release").join(&name),
+    ].into_iter()
+        .chain(adjacent)
         .chain(search_path.iter().map(|dir| dir.join(&name)))
         .find(|candidate| is_executable(candidate))
-        .ok_or_else(|| "Cannot find rtex 0.0.9. Build the checkout-local engine using docs/development.md, add rtex to PATH, or set LUSTRINE_RTEX to its absolute path.".into())
+        .ok_or_else(|| "rtex 0.0.9 could not be found. Build it under .lustrine-tools as shown in docs/development.md, or set LUSTRINE_RTEX to an existing absolute executable path.".into())
 }
 
 fn local_target_dir(app_exe: &Path) -> Option<&Path> {
-    let mut profile = app_exe.parent()?;
-    if profile.ends_with("deps") {
-        profile = profile.parent()?;
-    }
-    let target = profile.parent()?;
-    target.ends_with("target").then_some(target)
+    app_exe
+        .parent()?
+        .ancestors()
+        .skip(1)
+        .take(4)
+        .find(|path| path.ends_with("target"))
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -327,6 +409,15 @@ async fn read_frame(
     limit: usize,
 ) -> Result<bool, String> {
     line.clear();
+    read_frame_into(reader, line, limit).await
+}
+
+// Retain consumed chunks in `line` if a select cancels the read before the newline.
+async fn read_frame_into(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    line: &mut Vec<u8>,
+    limit: usize,
+) -> Result<bool, String> {
     loop {
         let bytes = reader
             .fill_buf()
@@ -356,15 +447,22 @@ async fn read_frame(
 #[serde(tag = "event", deny_unknown_fields)]
 enum Event {
     EngineState {
-        #[serde(rename = "engine_generation")]
-        _engine_generation: u64,
-        #[serde(rename = "state")]
-        _state: String,
+        engine_generation: u64,
+        state: String,
         reason: Option<String>,
     },
     Diagnostics {
         source: String,
         items: Vec<Diagnostic>,
+    },
+    ParagraphUpdate(live::ParagraphUpdate),
+    BackgroundScheduled {
+        #[serde(rename = "par_id")]
+        _par_id: IgnoredAny,
+        #[serde(rename = "reasons")]
+        _reasons: IgnoredAny,
+        #[serde(rename = "edit_id")]
+        _edit_id: IgnoredAny,
     },
     LayoutUpdate {
         versions: Versions,
@@ -386,12 +484,10 @@ enum Event {
 #[derive(Deserialize)]
 struct Versions {
     source_revision: u64,
-    #[serde(rename = "context_revision")]
-    _context_revision: u64,
+    context_revision: u64,
     #[serde(rename = "engine_generation")]
     _engine_generation: u64,
-    #[serde(rename = "layout_version")]
-    _layout_version: u64,
+    layout_version: u64,
 }
 
 #[derive(Deserialize)]
@@ -438,6 +534,7 @@ struct Diagnostic {
     message: String,
 }
 
+#[cfg(test)]
 #[derive(Default)]
 struct PendingLayout {
     // Pages can be omitted from the final delta if they were unchanged since a provisional pass.
@@ -447,6 +544,7 @@ struct PendingLayout {
     engine_reason: Option<String>,
 }
 
+#[cfg(test)]
 impl PendingLayout {
     async fn read(&mut self, reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Layout, String> {
         let mut line = Vec::new();
@@ -590,8 +688,8 @@ impl PendingLayout {
 
 impl PageUpdate {
     fn valid_display_list(&self) -> bool {
-        // Validate the page envelope, not individual glyphs and drawing operations. The renderer
-        // decodes those from the unchanged `dl` value.
+        // rtex v0.0.9 sets `exact` from the DL's degradation flags, not convergence. An
+        // empty Lua flags table can be an array. The renderer validates the contents of `dl`.
         let exact = match &self.dl["flags"] {
             Value::Object(flags) => flags.is_empty(),
             Value::Array(flags) if flags.is_empty() => true,
@@ -665,21 +763,51 @@ mod tests {
         }
         let search = [installed.parent().unwrap().to_path_buf()];
 
-        assert_eq!(find_rtex(None, Some(&app), &[]).unwrap(), local);
-        assert_eq!(find_rtex(None, Some(&test_bin), &search).unwrap(), local);
-        assert_eq!(find_rtex(None, None, &search).unwrap(), installed);
+        let separate_checkout = root.path().join("different-source-tree");
         assert_eq!(
-            find_rtex(Some(installed.clone()), Some(&app), &search).unwrap(),
+            find_rtex(None, Some(&app), root.path(), &[]).unwrap(),
+            local
+        );
+        assert_eq!(
+            find_rtex(None, Some(&test_bin), &separate_checkout, &search).unwrap(),
+            local
+        );
+        assert_eq!(
+            find_rtex(None, None, &separate_checkout, &search).unwrap(),
             installed
         );
-        assert!(find_rtex(Some(PathBuf::from("relative/rtex")), Some(&app), &search).is_err());
+        assert_eq!(
+            find_rtex(Some(installed.clone()), Some(&app), root.path(), &search).unwrap(),
+            installed
+        );
+        assert!(
+            find_rtex(
+                Some(PathBuf::from("relative/rtex")),
+                Some(&app),
+                root.path(),
+                &search
+            )
+            .is_err()
+        );
 
         fs::set_permissions(&local, fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(find_rtex(None, Some(&app), &search).unwrap(), installed);
-        assert!(find_rtex(None, Some(&app), &[]).is_err());
+        assert_eq!(
+            find_rtex(None, Some(&app), root.path(), &search).unwrap(),
+            installed
+        );
+        assert!(find_rtex(None, Some(&app), root.path(), &[]).is_err());
+
+        let durable = root.path().join(".lustrine-tools/rtex/bin/rtex");
+        fs::create_dir_all(durable.parent().unwrap()).unwrap();
+        fs::copy(&installed, &durable).unwrap();
+        let relocated = root.path().join("external-cache/debug/lustrine");
+        assert_eq!(
+            find_rtex(None, Some(&relocated), root.path(), &[]).unwrap(),
+            durable
+        );
     }
 
-    fn run<F: Future>(future: F) -> F::Output {
+    pub(super) fn run<F: Future>(future: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -687,7 +815,7 @@ mod tests {
             .block_on(future)
     }
 
-    fn page(page: usize, exact: bool) -> Value {
+    pub(super) fn page(page: usize, exact: bool) -> Value {
         json!({
             "page": page, "exact": exact, "hash": 8306040537759740958_u64,
             "dl": {
@@ -700,7 +828,11 @@ mod tests {
         })
     }
 
-    fn layout_event(pages_total: usize, pages_changed: Vec<Value>, convergence: Value) -> Value {
+    pub(super) fn layout_event(
+        pages_total: usize,
+        pages_changed: Vec<Value>,
+        convergence: Value,
+    ) -> Value {
         json!({
             "event": "LayoutUpdate",
             "versions": {"source_revision": 1, "context_revision": 1, "engine_generation": 0, "layout_version": 1},

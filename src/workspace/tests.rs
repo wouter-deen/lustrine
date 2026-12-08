@@ -29,23 +29,70 @@ fn open_workspace(cx: &TestAppContext, width: Pixels) -> (Entity<Workspace>, Vis
 
 #[gpui::test]
 #[ignore = "requires rtex 0.0.9 and provisioned TeX Live"]
-fn typeset_button_renders_sample_and_marks_it_stale_after_editing(cx: &mut TestAppContext) {
+fn live_button_renders_two_pages_and_follows_an_edit(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
     let (workspace, mut cx) = open_workspace(cx, px(1200.));
     let button = bounds(&mut cx, "typeset-control");
     cx.simulate_click(button.center(), Modifiers::default());
-    cx.run_until_parked();
+    wait_for_frame(&workspace, &mut cx, 0);
     cx.update(|_, cx| {
         let workspace = workspace.read(cx);
+        let pages = &workspace.frame.as_ref().unwrap().pages;
+        assert_eq!(pages.len(), 2);
         assert!(
-            matches!(workspace.preview, super::Preview::Ready { total: 1, .. }),
-            "{}",
-            workspace.preview_status()
+            pages
+                .iter()
+                .all(|page| matches!(page.drawing, crate::preview::Drawing::Native(_)))
         );
     });
     let document = bounds(&mut cx, "scratch-document");
     cx.simulate_click(document.center(), Modifiers::default());
     cx.simulate_input("% Review edit\n");
-    cx.update(|_, cx| assert!(workspace.read(cx).source_changed));
+    wait_for_frame(&workspace, &mut cx, 1);
+    let button = bounds(&mut cx, "typeset-control");
+    cx.simulate_click(button.center(), Modifiers::default());
+    let mut done = cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        assert!(view.flight.borrow().is_none());
+        view.stopping.borrow_mut().pop().unwrap()
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while matches!(
+        done.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ) {
+        cx.run_until_parked();
+        assert!(std::time::Instant::now() < deadline, "engine did not pause");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+fn wait_for_frame(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, revision: u64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+    loop {
+        cx.run_until_parked();
+        let (ready, status) = cx.update(|_, cx| {
+            let workspace = workspace.read(cx);
+            (
+                workspace
+                    .frame
+                    .as_ref()
+                    .is_some_and(|frame| frame.revision >= revision),
+                workspace
+                    .message
+                    .clone()
+                    .unwrap_or_else(|| workspace.preview_status()),
+            )
+        });
+        if ready {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "preview did not reach revision {revision}: {status}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 fn bounds(cx: &mut VisualTestContext, selector: &'static str) -> Bounds<Pixels> {

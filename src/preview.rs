@@ -1,0 +1,541 @@
+//! Reconciles rtex output away from the UI thread. The UI receives immutable snapshots.
+use std::{collections::BTreeMap, sync::Arc};
+
+use gpui_kit::RenderImage;
+use serde_json::Value;
+use tokio::sync::{mpsc, watch};
+
+use crate::{
+    engine::{self, LiveEvent, LiveFragment, LivePage, Source},
+    pdf,
+    render::{Page, RowPlacement},
+};
+
+const MAX_PAGES: usize = 512;
+const MAX_OVERLAYS: usize = 64;
+
+#[derive(Clone)]
+pub(crate) struct PreparedPage {
+    pub(crate) size: (f32, f32),
+    pub(crate) drawing: Drawing,
+}
+
+#[derive(Clone)]
+pub(crate) enum Drawing {
+    Native(Arc<Page>),
+    Pdf {
+        image: Arc<RenderImage>,
+        revision: u64,
+    },
+    Unavailable(String),
+}
+
+pub(crate) struct Frame {
+    pub(crate) revision: u64,
+    pub(crate) pages: Arc<[PreparedPage]>,
+    pub(crate) timing: Timing,
+}
+
+pub(crate) enum Timing {
+    Layout { wall_ms: u64, converged: bool },
+    Paragraph { total_us: u64 },
+}
+
+pub(crate) enum Update {
+    Frame(Frame),
+    Status { revision: u64, message: String },
+    Stopped(Result<(), String>),
+}
+
+pub(crate) async fn run(
+    updates: watch::Receiver<Source>,
+    output: mpsc::Sender<Update>,
+) -> Result<(), String> {
+    let (events, rx) = mpsc::channel(8);
+    let mut stop = updates.clone();
+    let compose = async {
+        tokio::select! {
+            biased;
+            _ = async { while stop.changed().await.is_ok() {} } => Ok(()),
+            _ = output.closed() => Ok(()),
+            result = compose(rx, updates.clone(), output.clone()) => result,
+        }
+    };
+    let (engine, preview) = tokio::join!(engine::run_live(updates.clone(), events), compose);
+    preview.and(engine)
+}
+
+#[derive(Default)]
+struct Cache {
+    base_revision: u64,
+    base: Vec<PreparedPage>,
+    overlays: BTreeMap<i64, Patch>,
+    needs_layout_since: Option<u64>,
+}
+
+struct Patch {
+    revision: u64,
+    dl: Value,
+    fragments: Vec<LiveFragment>,
+}
+
+async fn compose(
+    mut events: mpsc::Receiver<LiveEvent>,
+    latest: watch::Receiver<Source>,
+    output: mpsc::Sender<Update>,
+) -> Result<(), String> {
+    let mut cache = Cache::default();
+    let mut pdf_attempt = None;
+    while let Some(event) = events.recv().await {
+        let requested_revision = latest.borrow().revision;
+        let update = match event {
+            LiveEvent::Edit {
+                revision,
+                touched,
+                structural,
+            } => {
+                cache.invalidate(revision, &touched, structural);
+                continue;
+            }
+            LiveEvent::Layout {
+                revision,
+                page_count,
+                pages,
+                pdf,
+                wall_ms,
+                converged,
+            } => {
+                cache
+                    .layout(revision, page_count, pages, pdf.as_deref())
+                    .await?;
+                if converged
+                    && pdf.is_none()
+                    && pdf_attempt != Some(revision)
+                    && cache.base.iter().any(|page| page.needs_pdf(revision))
+                {
+                    let mut changed = latest.clone();
+                    let text = {
+                        let source = changed.borrow_and_update();
+                        (source.revision == revision).then(|| source.text.clone())
+                    };
+                    if let Some(text) = text {
+                        pdf_attempt = Some(revision);
+                        let (pages, patched) = cache.snapshot();
+                        if output
+                            .send(Update::Frame(Frame {
+                                revision: patched.unwrap_or(revision),
+                                pages: pages.into(),
+                                timing: Timing::Layout {
+                                    wall_ms,
+                                    converged: false,
+                                },
+                            }))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        let rasterizer = pdf::find_ghostscript();
+                        let fallback = async {
+                            rasterizer?;
+                            engine::fallback_pdf(&text).await
+                        };
+                        tokio::select! {
+                            biased;
+                            _ = changed.changed() => continue,
+                            result = fallback => cache.recover_unavailable_pages(result).await,
+                        }
+                    }
+                }
+                let (pages, patched) = cache.snapshot();
+                // An older full layout is allowed to supply unmodified pages, but must not
+                // erase a still-applicable younger live overlay or claim to be up to date.
+                Update::Frame(Frame {
+                    revision: patched.unwrap_or(revision),
+                    pages: pages.into(),
+                    timing: Timing::Layout {
+                        wall_ms,
+                        converged: converged && patched.is_none(),
+                    },
+                })
+            }
+            LiveEvent::Paragraph {
+                revision,
+                unit,
+                dl,
+                fragments,
+                total_us,
+            } if revision == requested_revision
+                && revision > cache.base_revision
+                && cache.needs_layout_since.is_none() =>
+            {
+                let patch = Patch {
+                    revision,
+                    dl,
+                    fragments,
+                };
+                if !cache.overlays.contains_key(&unit) && cache.overlays.len() >= MAX_OVERLAYS {
+                    continue;
+                }
+                if patch.stage(&cache.base).is_none() {
+                    // A change in extents, pagination, or graphics state requires the full pass.
+                    continue;
+                }
+                cache.overlays.insert(unit, patch);
+                let (pages, _) = cache.snapshot();
+                Update::Frame(Frame {
+                    revision,
+                    pages: pages.into(),
+                    timing: Timing::Paragraph { total_us },
+                })
+            }
+            LiveEvent::Status { revision, message } if revision == requested_revision => {
+                Update::Status { revision, message }
+            }
+            _ => continue,
+        };
+        if output.send(update).await.is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+impl PreparedPage {
+    fn needs_pdf(&self, revision: u64) -> bool {
+        match self.drawing {
+            Drawing::Native(_) => false,
+            Drawing::Pdf {
+                revision: raster_revision,
+                ..
+            } => raster_revision != revision,
+            Drawing::Unavailable(_) => true,
+        }
+    }
+}
+
+impl Cache {
+    fn invalidate(&mut self, revision: u64, touched: &[i64], structural: bool) {
+        if structural {
+            self.needs_layout_since = Some(revision);
+            self.overlays.clear();
+        } else {
+            for id in touched {
+                self.overlays.remove(id);
+            }
+        }
+    }
+
+    async fn layout(
+        &mut self,
+        revision: u64,
+        page_count: usize,
+        pages: Vec<LivePage>,
+        pdf_data: Option<&[u8]>,
+    ) -> Result<(), String> {
+        if !(1..=MAX_PAGES).contains(&page_count) {
+            return Err(format!(
+                "This build supports 1–{MAX_PAGES} preview pages, not {page_count}."
+            ));
+        }
+        if revision < self.base_revision {
+            return Err("rtex delivered a page delta older than the current base layout.".into());
+        }
+        self.base.truncate(page_count);
+        let mut changed = pages.into_iter().peekable();
+        for number in 1..=page_count {
+            if changed.peek().is_some_and(|page| page.number == number) {
+                let page = prepare_page(
+                    changed.next().expect("peeked changed page"),
+                    pdf_data,
+                    revision,
+                )
+                .await;
+                if let Some(slot) = self.base.get_mut(number - 1) {
+                    *slot = page;
+                } else {
+                    self.base.push(page);
+                }
+            } else if let Some(page) = self.base.get_mut(number - 1) {
+                // Raw literals can change the PDF without changing an unsupported display list.
+                if let Some(pdf_data) = pdf_data
+                    && !matches!(page.drawing, Drawing::Native(_))
+                {
+                    page.drawing = fallback(pdf_data, number, page.size, revision).await;
+                }
+            } else {
+                return Err(format!("The layout omitted preview page {number}."));
+            }
+        }
+        if changed.next().is_some() {
+            return Err("rtex returned duplicate or out-of-range pages.".into());
+        }
+        self.base_revision = revision;
+        if self
+            .needs_layout_since
+            .is_some_and(|mutation| mutation <= revision)
+        {
+            self.needs_layout_since = None;
+        }
+        self.overlays
+            .retain(|_, patch| patch.revision > revision && patch.stage(&self.base).is_some());
+        Ok(())
+    }
+
+    async fn recover_unavailable_pages(&mut self, pdf_data: Result<Arc<[u8]>, String>) {
+        for (index, page) in self.base.iter_mut().enumerate() {
+            if page.needs_pdf(self.base_revision) {
+                match &pdf_data {
+                    Ok(data) => {
+                        page.drawing =
+                            fallback(data, index + 1, page.size, self.base_revision).await
+                    }
+                    Err(error) => match &mut page.drawing {
+                        Drawing::Unavailable(reason) => {
+                            reason.push(' ');
+                            reason.push_str(error);
+                        }
+                        _ => page.drawing = Drawing::Unavailable(error.clone()),
+                    },
+                }
+            }
+        }
+    }
+
+    fn snapshot(&self) -> (Vec<PreparedPage>, Option<u64>) {
+        let mut pages = self.base.clone();
+        let mut revision = None;
+        for patch in self.overlays.values() {
+            if let Some(staged) = patch.stage(&pages) {
+                revision = Some(
+                    revision.map_or(patch.revision, |current: u64| current.max(patch.revision)),
+                );
+                for (index, replacement) in staged {
+                    pages[index].drawing = Drawing::Native(Arc::new(replacement));
+                }
+            }
+        }
+        (pages, revision)
+    }
+}
+
+impl Patch {
+    fn stage(&self, pages: &[PreparedPage]) -> Option<Vec<(usize, Page)>> {
+        let mut from_page = BTreeMap::<usize, Vec<RowPlacement>>::new();
+        for fragment in &self.fragments {
+            let index = fragment.page.checked_sub(1)?;
+            if fragment.xs.is_empty() || fragment.xs.len() != fragment.baselines.len() {
+                return None;
+            }
+            let rows = from_page.entry(index).or_default();
+            for (row, (&x, &baseline)) in fragment.xs.iter().zip(&fragment.baselines).enumerate() {
+                rows.push(RowPlacement {
+                    row: fragment.first_line.checked_add(i32::try_from(row).ok()?)?,
+                    x,
+                    baseline,
+                });
+            }
+        }
+        let mut unit = None;
+        for (&index, rows) in &from_page {
+            let Drawing::Native(page) = &pages.get(index)?.drawing else {
+                return None;
+            };
+            // Paragraph IDs belong to the session; page-line unit IDs belong to the capture.
+            // Bind the two using unique (row, x, baseline) anchors on the authoritative pages.
+            let anchored = page.anchored_unit(rows)?;
+            if unit
+                .replace(anchored)
+                .is_some_and(|previous| previous != anchored)
+            {
+                return None;
+            }
+        }
+        let unit = unit?;
+        let mut staged = Vec::new();
+        for (index, page) in pages.iter().enumerate() {
+            if let Drawing::Native(page) = &page.drawing
+                && page.contains_unit(unit)
+            {
+                let rows = from_page.remove(&index)?;
+                staged.push((index, page.replace_unit(unit, &self.dl, &rows).ok()?));
+            }
+        }
+        (from_page.is_empty() && !staged.is_empty()).then_some(staged)
+    }
+}
+
+async fn prepare_page(page: LivePage, pdf_data: Option<&[u8]>, revision: u64) -> PreparedPage {
+    let size = dimensions(&page.dl);
+    let native = if page.exact {
+        Page::decode(page.dl)
+    } else {
+        Err("rtex marked this page as degraded.".into())
+    };
+    let drawing = match native {
+        Ok(page) => Drawing::Native(Arc::new(page)),
+        Err(error) => match pdf_data {
+            Some(pdf_data) => fallback(pdf_data, page.number, size, revision).await,
+            None => Drawing::Unavailable(error),
+        },
+    };
+    PreparedPage { size, drawing }
+}
+
+fn dimensions(dl: &Value) -> (f32, f32) {
+    let px = |key| {
+        dl[key]
+            .as_i64()
+            .filter(|size| *size > 0)
+            .map(|size| (size as f64 * 96.0 / (72.27 * 65_536.0)) as f32)
+    };
+    (
+        px("page_width").unwrap_or(432.),
+        px("page_height").unwrap_or(480.),
+    )
+}
+
+async fn fallback(pdf_data: &[u8], page: usize, size: (f32, f32), revision: u64) -> Drawing {
+    match pdf::rasterize(pdf_data, page, size).await {
+        Ok(image) => Drawing::Pdf { image, revision },
+        Err(error) => Drawing::Unavailable(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    async fn frame(rx: &mut mpsc::Receiver<Update>, matches: impl Fn(&Frame) -> bool) -> Frame {
+        tokio::time::timeout(Duration::from_secs(50), async {
+            while let Some(update) = rx.recv().await {
+                match update {
+                    Update::Frame(frame) if matches(&frame) => return frame,
+                    Update::Status { message, .. } => eprintln!("{message}"),
+                    _ => {}
+                }
+            }
+            panic!("the preview session closed before the target frame");
+        })
+        .await
+        .expect("timed out waiting for the target frame")
+    }
+
+    #[tokio::test]
+    #[ignore = "requires rtex 0.0.9 and provisioned TeX Live"]
+    async fn real_pipeline_replaces_a_live_row_and_reuses_the_other_page() {
+        let sample = include_str!("../fixtures/realtime.tex");
+        let (source, input) = watch::channel(Source {
+            revision: 1,
+            text: sample.into(),
+        });
+        let (output, mut rx) = mpsc::channel(8);
+        let worker = tokio::spawn(run(input, output));
+        let initial = frame(&mut rx, |frame| {
+            matches!(
+                frame.timing,
+                Timing::Layout {
+                    converged: true,
+                    ..
+                }
+            )
+        })
+        .await;
+        assert_eq!(initial.pages.len(), 2);
+        source.send_replace(Source {
+            revision: 2,
+            text: sample.replacen("careful", "precise", 1),
+        });
+        let live = frame(&mut rx, |frame| {
+            frame.revision == 2 && matches!(frame.timing, Timing::Paragraph { .. })
+        })
+        .await;
+        let Drawing::Native(first) = &initial.pages[0].drawing else {
+            panic!("expected a native first page")
+        };
+        let Drawing::Native(edited) = &live.pages[0].drawing else {
+            panic!("expected a native edit")
+        };
+        assert!(!Arc::ptr_eq(first, edited));
+        let Drawing::Native(second) = &initial.pages[1].drawing else {
+            panic!("expected a native second page")
+        };
+        let Drawing::Native(unchanged) = &live.pages[1].drawing else {
+            panic!("expected a native second page")
+        };
+        assert!(Arc::ptr_eq(second, unchanged));
+        let _ = frame(&mut rx, |frame| {
+            frame.revision == 2
+                && matches!(
+                    frame.timing,
+                    Timing::Layout {
+                        converged: true,
+                        ..
+                    }
+                )
+        })
+        .await;
+        drop(source);
+        worker.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires rtex 0.0.9, provisioned TeX Live, and Ghostscript"]
+    async fn real_pipeline_falls_back_when_colour_conventions_are_ambiguous() {
+        let sample = include_str!("../fixtures/first-typesetting.tex");
+        let text = sample
+            .replacen(
+                r"\usepackage{fontspec}",
+                r"\usepackage{xcolor}\usepackage{fontspec}",
+                1,
+            )
+            .replacen(
+                r"\begin{document}",
+                r#"\begin{document}\directlua{pdf.setpageattributes("/Rotate 000")}"#,
+                1,
+            )
+            .replacen("A short page", r"\textcolor{red}{A short page}", 1);
+        let (source, input) = watch::channel(Source {
+            revision: 1,
+            text: text.clone(),
+        });
+        let (output, mut rx) = mpsc::channel(8);
+        let worker = tokio::spawn(run(input, output));
+        let rendered = frame(&mut rx, |frame| {
+            frame
+                .pages
+                .iter()
+                .any(|page| matches!(page.drawing, Drawing::Pdf { .. }))
+        })
+        .await;
+        let Drawing::Pdf { image: page, .. } = &rendered.pages[0].drawing else {
+            unreachable!()
+        };
+        assert!(
+            page.as_bytes(0)
+                .unwrap()
+                .as_chunks::<4>()
+                .0
+                .contains(&[0, 0, 255, 255])
+        );
+        source.send_replace(Source {
+            revision: 2,
+            text: text.replacen("Rotate 000", "Rotate 180", 1),
+        });
+        let updated = frame(&mut rx, |frame| {
+            frame.revision == 2
+                && frame
+                    .pages
+                    .iter()
+                    .any(|page| matches!(page.drawing, Drawing::Pdf { revision: 2, .. }))
+        })
+        .await;
+        let Drawing::Pdf { image: rotated, .. } = &updated.pages[0].drawing else {
+            unreachable!()
+        };
+        assert_ne!(page.as_bytes(0), rotated.as_bytes(0));
+        drop(source);
+        worker.await.unwrap().unwrap();
+    }
+}

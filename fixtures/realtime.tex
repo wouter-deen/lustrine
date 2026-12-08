@@ -1,0 +1,36 @@
+% !TEX program = lualatex
+\documentclass[10pt]{article}
+\usepackage[paperwidth=4.5in,paperheight=5in,margin=0.48in]{geometry}
+\usepackage{fontspec}
+\usepackage{unicode-math}
+\setmainfont{Latin Modern Roman}
+\setmathfont{Latin Modern Math}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.55em}
+
+\begin{document}
+\section*{Editing in place}
+
+A small page can still show careful typography. Notice the \emph{fi} and
+\emph{fl} ligatures, the tight spacing in ``AVATAR,'' and the shape of the
+letters in \textit{office, affine, efficient}. This paragraph is deliberately
+compact, with enough prose to exercise line breaking and ordinary word spacing.
+
+The ratio $\frac{a+b}{c+d}$ and the radical $\sqrt{x^2+y^2}$ both fit on a line.
+\[
+  \frac{1}{1+x^2} = \sqrt{\frac{1}{(1+x^2)^2}}
+\]
+
+Try changing one word in the first paragraph. Short edits that keep the
+same row geometry can appear before the full document is laid out again.
+
+\newpage
+\section*{A second page}
+
+Scroll here and edit this paragraph or the previous page. The preview keeps
+its scroll position while updating the pages that changed. Resizing the
+split and changing the zoom leave the source text untouched.
+
+A larger change can move a paragraph to another page. In that case the
+preview waits for a new layout instead of painting over the old one.
+\end{document}

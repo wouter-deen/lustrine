@@ -1,6 +1,7 @@
 master-prompt.md
 incremental-release.md
 /target/
+/.lustrine-tools/
 .DS_Store
 /fixtures/*.aux
 /fixtures/*.log

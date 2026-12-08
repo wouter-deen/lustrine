@@ -3700,10 +3700,11 @@ dependencies = [
 
 [[package]]
 name = "lustrine"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "gpui-kit",
  "gpui-pre",
+ "image",
  "serde",
  "serde_json",
  "tempfile",

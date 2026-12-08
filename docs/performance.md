@@ -1,9 +1,13 @@
 # Performance
 
-## Current implementation: v0.0.2
+## v0.0.3 benchmark scope
 
-The interface displays rtex wall time for a typesetting request. This is engine timing, not end-to-end latency from action to visible preview. No performance benchmarks or benchmark results are claimed. There is no incremental typesetting, zoom, render caching, or PDF runtime in this release.
+The persistent rtex live path supports paragraph updates and page deltas. The reproducible engine-only benchmark is run from the repository root with:
 
-## Future measurement
+```sh
+python3 fixtures/bench-live.py --samples 25
+```
 
-When performance benchmarking is introduced, use reproducible workloads and release builds, with multiple trials and cold/warm runs. Report median and p95 alongside hardware, operating system, document characteristics, build configuration, and limitations. Separate engine-only timing from end-to-end visible-preview latency; do not infer performance from the current UI timing or present unmeasured design targets as results. Identify bottlenecks when targets are missed.
+The recorded run requested 25 edits and received 25 qualifying fast-route `ParagraphUpdate` events, with no missed/non-qualifying routes. On the recorded Apple M3 Pro/macOS 27.2.1 setup using LuaHBTeX 1.15.0 / TeX Live 2022 and the one-page `fixtures/first-typesetting.tex`, input write/flush to matching event was median 2.283 ms and p95 3.040 ms; upstream `timing.total_us` was separately median 1.011 ms and p95 1.061 ms. This is one machine/install, not a cross-host comparison.
+
+These are engine-path measurements only. They exclude startup/layout, subsequent authoritative-layout waits, and GPUI rendering/presentation; they are not user-visible preview latency. Full recorded command context and cleanup details are in [Status](status.md).

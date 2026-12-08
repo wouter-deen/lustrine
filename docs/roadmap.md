@@ -1,8 +1,12 @@
 # Roadmap
 
-The operator approved **v0.0.2 — First Typesetting**. Stop at its review boundary and wait for explicit approval before starting v0.0.3.
+The operator approved **v0.0.3 — Real-time Preview**. Stop at its review boundary and wait for explicit approval before starting v0.1.0.
 
-## v0.0.2 — First Typesetting (current release)
+## v0.0.3 — Real-time Preview (current release)
+
+Persistent LuaLaTeX sessions, revision-aware paragraph replacement, page deltas, scroll and zoom, supported color and images, and optional PDF fallback. Review typing, page motion, error recovery, and performance before approving the next milestone.
+
+## v0.0.2 — First Typesetting
 
 Verify genuine rtex/LuaLaTeX output, decoded into exact OpenType/TrueType glyph outlines and rules drawn directly by GPUI. Include an editable LaTeX fixture, diagnostics and a reference PDF comparison. The preview is explicit, first-page-only, and limited to trusted source. Keep the sidebar toggle on the left with the sidebar.
 
@@ -12,7 +16,6 @@ Verify genuine rtex/LuaLaTeX output, decoded into exact OpenType/TrueType glyph 
 
 ## Planned releases
 
-- **v0.0.3 — Real-time preview:** incremental updates, revision handling, caches, multipage preview, zoom, recovery and initial performance benchmarks.
 - **v0.1.0 — Document foundation:** structured document model, deterministic LaTeX generation, project persistence, database, save/open workflows and basic export.
 - **v0.2.0 — Writing experience:** structured editing, selection, clipboard, formatting, outline, commands and undo/redo.
 - **v0.3.0 — Mathematics and styling:** equation workflows, templates, settings, light theme, view modes and diagnostics.
