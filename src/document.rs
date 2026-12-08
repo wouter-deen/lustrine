@@ -318,11 +318,12 @@ impl Document {
     fn section_body_range(&self, section: Option<Uuid>) -> Option<Range<usize>> {
         let start = match section {
             None => 0,
-            Some(id) => self
-                .blocks
-                .iter()
-                .position(|block| block.id == id && is_section_heading(block.kind))?
-                + 1,
+            Some(id) => {
+                self.blocks
+                    .iter()
+                    .position(|block| block.id == id && is_section_heading(block.kind))?
+                    + 1
+            }
         };
         let end = self.blocks[start..]
             .iter()
@@ -350,7 +351,7 @@ impl Document {
     fn write_source(
         &self,
         out: &mut Output<'_>,
-        mut map: impl FnMut(Uuid, Range<usize>),
+        map: impl FnMut(Uuid, Range<usize>),
     ) -> fmt::Result {
         let size = match self.settings.font_size {
             FontSize::Pt10 => "10pt",
@@ -400,82 +401,115 @@ impl Document {
 
         if !write_blocks(&self.blocks, out, map)? && !has_title {
             // An empty document still exports a blank page, not an empty PDF job.
-            out.write_str("\\null\n")?;has_body = has_title;
-        let mut index = 0;
-        while index < self.blocks.len() {
-            let block = &self.blocks[index];
-            if matches!(block.kind, BlockKind::BulletItem | BlockKind::NumberedItem) {
-                let kind = block.kind;
-                let end = (index + 1..self.blocks.len())
-                    .find(|&next| self.blocks[next].kind != kind)
-                    .unwrap_or(self.blocks.len());
-                let environment = match kind {
-                    BlockKind::BulletItem => "itemize",
-                    BlockKind::NumberedItem => "enumerate",
-                    _ => unreachable!(),
-                };
-                let group_start = out.len;
-                writeln!(out, "\\begin{{{environment}}}")?;
-                for item_index in index..end {
-                    let item = &self.blocks[item_index];
-                    let start = if item_index == index {
-                        group_start
-                    } else {
-                        out.len
-                    };
-                    out.write_str("\\item ")?;
-                    write_marked_plain(out, &item.text, &item.marks)?;
-                    let is_last = item_index + 1 == end;
-                    if is_last {
-                        write!(out, "\n\\end{{{environment}}}")?;
-                    }
-                    map(item.id, start..out.len);
-                    if !is_last {
-                        out.write_char('\n')?;
-                    }
-                }
-                has_body = true;
-                out.write_str("\n\n")?;
-                index = end;
-                continue;
-            }
-
-            let start = out.len;
-            match block.kind {
-                BlockKind::Paragraph => write_marked_plain(out, &block.text, &block.marks)?,
-                BlockKind::Heading | BlockKind::Subheading | BlockKind::Subsubheading
-                    if !plain_empty(&block.text) =>
-                {
-                    let command = match block.kind {
-                        BlockKind::Heading => "section",
-                        BlockKind::Subheading => "subsection",
-                        BlockKind::Subsubheading => "subsubsection",
-                        _ => unreachable!(),
-                    };
-                    write!(out, "\\{command}*{{")?;
-                    write_marked_plain(out, &block.text, &block.marks)?;
-                    out.write_char('}')?;
-                }
-                BlockKind::Equation if !plain_empty(&block.text) => {
-                    write!(out, "\\[\n{}\n\\]", block.text)?;
-                }
-                BlockKind::RawLatex => out.write_str(&block.text)?,
-                _ => {}
-            }
-            map(block.id, start..out.len);
-            if out.len != start {
-                has_body = true;
-                // The live engine sees ordinary TeX paragraph boundaries.
-                out.write_str("\n\n")?;
-            }
-            index += 1;
-        }
-        if !has_body {
-            // An empty document still exports a blank page, not an empty PDF job.
             out.write_str("\\null\n")?;
         }
         out.write_str("\\end{document}\n")
     }
+}
+
+fn is_section_heading(kind: BlockKind) -> bool {
+    matches!(
+        kind,
+        BlockKind::Heading | BlockKind::Subheading | BlockKind::Subsubheading
+    )
+}
+
+fn project_section_body(blocks: &[Block]) -> String {
+    if let [block] = blocks
+        && block.kind == BlockKind::RawLatex
+    {
+        return block.text.clone();
+    }
+    let mut source = String::new();
+    let mut out = Output {
+        source: Some(&mut source),
+        len: 0,
+    };
+    if write_blocks(blocks, &mut out, |_, _| {}).expect("writing to a String cannot fail") {
+        // Drop only the emitter's final separator, not any user-authored whitespace.
+        source.truncate(source.len() - BLOCK_SEPARATOR.len());
+    }
+    source
+}
+
+const BLOCK_SEPARATOR: &str = "\n\n";
+
+fn write_blocks(
+    blocks: &[Block],
+    out: &mut Output<'_>,
+    mut map: impl FnMut(Uuid, Range<usize>),
+) -> Result<bool, fmt::Error> {
+    let mut has_body = false;
+    let mut index = 0;
+    while index < blocks.len() {
+        let block = &blocks[index];
+        if matches!(block.kind, BlockKind::BulletItem | BlockKind::NumberedItem) {
+            let kind = block.kind;
+            let end = (index + 1..blocks.len())
+                .find(|&next| blocks[next].kind != kind)
+                .unwrap_or(blocks.len());
+            let environment = match kind {
+                BlockKind::BulletItem => "itemize",
+                BlockKind::NumberedItem => "enumerate",
+                _ => unreachable!(),
+            };
+            let group_start = out.len;
+            writeln!(out, "\\begin{{{environment}}}")?;
+            for item_index in index..end {
+                let item = &blocks[item_index];
+                let start = if item_index == index {
+                    group_start
+                } else {
+                    out.len
+                };
+                out.write_str("\\item ")?;
+                write_marked_plain(out, &item.text, &item.marks)?;
+                let is_last = item_index + 1 == end;
+                if is_last {
+                    write!(out, "\n\\end{{{environment}}}")?;
+                }
+                map(item.id, start..out.len);
+                if !is_last {
+                    out.write_char('\n')?;
+                }
+            }
+            has_body = true;
+            out.write_str(BLOCK_SEPARATOR)?;
+            index = end;
+            continue;
+        }
+
+        let start = out.len;
+        match block.kind {
+            BlockKind::Paragraph => write_marked_plain(out, &block.text, &block.marks)?,
+            BlockKind::Heading | BlockKind::Subheading | BlockKind::Subsubheading
+                if !plain_empty(&block.text) =>
+            {
+                let command = match block.kind {
+                    BlockKind::Heading => "section",
+                    BlockKind::Subheading => "subsection",
+                    BlockKind::Subsubheading => "subsubsection",
+                    _ => unreachable!(),
+                };
+                write!(out, "\\{command}*{{")?;
+                write_marked_plain(out, &block.text, &block.marks)?;
+                out.write_char('}')?;
+            }
+            BlockKind::Equation if !plain_empty(&block.text) => {
+                write!(out, "\\[\n{}\n\\]", block.text)?;
+            }
+            BlockKind::RawLatex => out.write_str(&block.text)?,
+            _ => {}
+        }
+        map(block.id, start..out.len);
+        if out.len != start {
+            has_body = true;
+            // The live engine sees ordinary TeX paragraph boundaries.
+            out.write_str(BLOCK_SEPARATOR)?;
+        }
+        index += 1;
+    }
+    Ok(has_body)
 }
 
 /// The same emitter drives generation and bounded size validation.
