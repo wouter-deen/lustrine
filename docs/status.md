@@ -23,6 +23,12 @@ Only typeset trusted LaTeX. Shell escape is disabled and the engine's working di
 - **Launcher regression:** Copied the test executable to a separate non-Cargo directory, ran it from another working directory with the engine overrides unset and neither executable on `PATH`, and verified Start live, two pages, editing and Pause. It resolved rtex from `.lustrine-tools` and LuaLaTeX from MacTeX (TeX Live 2022 on this host). The staged rtex tool stays outside `target/` and is not committed.
 - **Limits:** Page and paragraph display data are cached in memory. Fast replacement requires current, stable row placements; it waits for full layout when pagination or graphics state changes. The UI virtualizes page drawing; long-document scrolling FPS, memory usage, and visible latency have not been independently measured. Ghostscript is needed only for raster fallback; unsupported pages show diagnostics if fallback cannot produce a current raster.
 
+## App icon assets
+
+The [packaging assets](../logos/README.md) are ready to use. On Apple Silicon macOS, `iconutil` unpacked all 10 macOS representations; ImageMagick decoded those, all 11 Windows ICO frames, and all eight Linux PNGs at the expected sizes with transparent corners. Windows and Linux launcher behavior was not tested.
+
+The unbundled macOS binary sets its Dock icon from the embedded `.icns` after AppKit starts. Bundles that declare an icon keep using their bundle icon. The AppKit decode test passed, and `cargo run --locked` stayed up through a startup smoke check without an icon error. Screen capture was unavailable and the LLDB check timed out, so the Dock appearance was not visually verified. Formatting, strict Clippy, all 33 standard tests, the build, editor diagnostics, and eight opt-in integration tests passed.
+
 ## Initial engine-only benchmark
 
 Reproduce with `python3 fixtures/bench-live.py --samples 25`. The script starts a private, persistent rtex session, waits for an exact converged layout, alternates equal-length text in the [one-page fixture](../fixtures/first-typesetting.tex), and matches edit IDs and source revisions. It waits for authoritative layouts between samples. These measurements exclude startup, later full-layout work, and GPUI rendering/presentation.

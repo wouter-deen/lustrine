@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+mod dock_icon;
 mod engine;
 mod pdf;
 mod preview;
@@ -14,6 +16,9 @@ actions!(lustrine, [CloseWindow, Quit]);
 
 fn main() {
     gpui_kit::application().with_assets(Assets).run(|cx| {
+        #[cfg(target_os = "macos")]
+        dock_icon::set_unbundled_icon();
+
         gpui_kit::init(cx);
         theme::apply(cx);
         cx.set_quit_mode(QuitMode::LastWindowClosed);

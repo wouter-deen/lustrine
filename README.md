@@ -14,4 +14,4 @@ The editable two-page scratch document (`fixtures/realtime.tex`) is loaded in me
 
 See [development setup](docs/development.md) for building rtex and configuring TeX Live, [architecture](docs/architecture.md), [rendering](docs/rendering.md), [performance](docs/performance.md), and [release status](docs/status.md) for verification details and the manual review walkthrough.
 
-[Roadmap](docs/roadmap.md) · [Changelog](CHANGELOG.md)
+[Roadmap](docs/roadmap.md) · [Changelog](CHANGELOG.md) · [App icon assets](logos/README.md)
