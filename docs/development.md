@@ -16,14 +16,14 @@ git clone --depth 1 --branch v0.0.9 https://github.com/HenryXiaoYang/realtime-te
 cargo build --manifest-path target/realtime-tex/Cargo.toml --release --locked -p rtex-cli
 ```
 
-The executable is `target/realtime-tex/target/release/rtex`. Put it on `PATH` or set `LUSTRINE_RTEX` to its absolute path. Install TeX Live with LuaLaTeX, `geometry`, `fontspec`, `unicode-math`, and Latin Modern fonts. `RTEX_TEXLIVE_BIN` selects the TeX Live binary directory; use `RTEX_TEXDIR` only to locate **rtex's** `tex/` support files if needed. On the verified host, `lualatex` on `PATH` points to TeX Live 2022; these commands select TeX Live 2026 explicitly:
+Lustrine finds `target/realtime-tex/target/release/rtex` automatically when launched as a development build from the default Cargo `target/` directory, even if your launcher does not inherit your shell environment. Install MacTeX/TeX Live with LuaLaTeX, `geometry`, `fontspec`, `unicode-math`, and Latin Modern fonts, then run:
 
 ```sh
-export LUSTRINE_RTEX="$PWD/target/realtime-tex/target/release/rtex"
-export RTEX_TEXLIVE_BIN=/usr/local/texlive/2026/bin/universal-darwin
-"$LUSTRINE_RTEX" doctor
+target/realtime-tex/target/release/rtex doctor
 cargo run --locked
 ```
+
+If you relocate the Lustrine binary or use a custom Cargo target directory, put rtex on `PATH` or set `LUSTRINE_RTEX` to its absolute path. Resolution order is `LUSTRINE_RTEX`, checkout-local engine, then `PATH`. For LuaLaTeX, set `RTEX_TEXLIVE_BIN` to select a specific TeX Live binary directory. If this is unset, Lustrine uses `PATH` and falls back to MacTeX's `/Library/TeX/texbin` on macOS. Set `RTEX_TEXDIR` only to locate **rtex's** `tex/` support files if needed.
 
 ## Checks
 

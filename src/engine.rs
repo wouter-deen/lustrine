@@ -28,7 +28,7 @@ const PASS_TIMEOUT_MS: &str = "20000";
 const COMPILE_TIMEOUT_MS: &str = "5000";
 const SESSION_TIMEOUT: Duration = Duration::from_secs(35);
 const STOP_TIMEOUT: Duration = Duration::from_secs(1);
-const CONFIG_HINT: &str = "Use rtex 0.0.9 on PATH or set LUSTRINE_RTEX to its absolute path; set RTEX_TEXLIVE_BIN and RTEX_TEXDIR if LuaLaTeX or rtex's tex/ files are not found.";
+const CONFIG_HINT: &str = "See docs/development.md for rtex 0.0.9 and LuaLaTeX setup.";
 // rtex 0.0.9 assumes one-inch LuaTeX PDF origins even when its exact flag is true.
 // Prefix a shipout check on the first source line to preserve diagnostic line numbers.
 const PAGE_ORIGIN_GUARD: &str = concat!(
@@ -124,22 +124,16 @@ impl Config {
             .flat_map(env::split_paths)
             .map(|dir| cwd.join(dir))
             .collect();
-        let executable = if let Some(value) = env::var_os("LUSTRINE_RTEX") {
-            let path = PathBuf::from(value);
-            if !path.is_absolute() {
-                return Err("LUSTRINE_RTEX must be an absolute path to rtex 0.0.9.".into());
-            }
-            path
-        } else {
-            let name = format!("rtex{}", env::consts::EXE_SUFFIX);
-            path.iter()
-                .map(|dir| dir.join(&name))
-                .find(|candidate| is_executable(candidate))
-                .ok_or_else(|| format!("Cannot find rtex on PATH. {CONFIG_HINT}"))?
-        };
+        let app_exe = env::current_exe().ok();
+        let executable = find_rtex(
+            env::var_os("LUSTRINE_RTEX").map(PathBuf::from),
+            app_exe.as_deref(),
+            &path,
+        )?;
         let mut vars = Vec::new();
         if !path.is_empty() {
-            let value = env::join_paths(path).map_err(|e| format!("Invalid PATH for rtex: {e}"))?;
+            let value =
+                env::join_paths(&path).map_err(|e| format!("Invalid PATH for rtex: {e}"))?;
             vars.push(("PATH", value));
         }
         for name in ["HOME", "TEXMFHOME", "TEXMFCNF", "TEXINPUTS", "LUAINPUTS"] {
@@ -147,9 +141,21 @@ impl Config {
                 vars.push((name, value));
             }
         }
-        for name in ["RTEX_TEXLIVE_BIN", "RTEX_TEXDIR"] {
-            if let Some(value) = env::var_os(name) {
-                vars.push((name, cwd.join(value).into_os_string()));
+        if let Some(value) = env::var_os("RTEX_TEXDIR") {
+            vars.push(("RTEX_TEXDIR", cwd.join(value).into_os_string()));
+        }
+        if let Some(value) = env::var_os("RTEX_TEXLIVE_BIN") {
+            vars.push(("RTEX_TEXLIVE_BIN", cwd.join(value).into_os_string()));
+        } else {
+            #[cfg(target_os = "macos")]
+            {
+                // GUI launches may not inherit the shell's MacTeX PATH entry.
+                let mactex = Path::new("/Library/TeX/texbin");
+                if !path.iter().any(|dir| is_executable(&dir.join("lualatex")))
+                    && is_executable(&mactex.join("lualatex"))
+                {
+                    vars.push(("RTEX_TEXLIVE_BIN", mactex.as_os_str().to_owned()));
+                }
             }
         }
         Ok(Self { executable, vars })
@@ -171,6 +177,44 @@ impl Config {
             .kill_on_drop(true);
         command
     }
+}
+
+fn find_rtex(
+    explicit: Option<PathBuf>,
+    app_exe: Option<&Path>,
+    search_path: &[PathBuf],
+) -> Result<PathBuf, String> {
+    if let Some(path) = explicit {
+        if !path.is_absolute() {
+            return Err("LUSTRINE_RTEX must be an absolute path to rtex 0.0.9.".into());
+        }
+        if !is_executable(&path) {
+            return Err(format!(
+                "LUSTRINE_RTEX does not point to an executable: {}",
+                path.display()
+            ));
+        }
+        return Ok(path);
+    }
+
+    let name = format!("rtex{}", env::consts::EXE_SUFFIX);
+    // Resolve the development build relative to Lustrine, never to the launch directory.
+    let local = app_exe
+        .and_then(local_target_dir)
+        .map(|target| target.join("realtime-tex/target/release").join(&name));
+    local.into_iter()
+        .chain(search_path.iter().map(|dir| dir.join(&name)))
+        .find(|candidate| is_executable(candidate))
+        .ok_or_else(|| "Cannot find rtex 0.0.9. Build the checkout-local engine using docs/development.md, add rtex to PATH, or set LUSTRINE_RTEX to its absolute path.".into())
+}
+
+fn local_target_dir(app_exe: &Path) -> Option<&Path> {
+    let mut profile = app_exe.parent()?;
+    if profile.ends_with("deps") {
+        profile = profile.parent()?;
+    }
+    let target = profile.parent()?;
+    target.ends_with("target").then_some(target)
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -603,6 +647,37 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::future::Future;
+
+    #[cfg(unix)]
+    #[test]
+    fn discovers_the_checkout_engine_with_a_sparse_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let local = root.path().join("target/realtime-tex/target/release/rtex");
+        let installed = root.path().join("bin/rtex");
+        let app = root.path().join("target/debug/lustrine");
+        let test_bin = root.path().join("target/debug/deps/lustrine-tests");
+        for file in [&local, &installed] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "").unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let search = [installed.parent().unwrap().to_path_buf()];
+
+        assert_eq!(find_rtex(None, Some(&app), &[]).unwrap(), local);
+        assert_eq!(find_rtex(None, Some(&test_bin), &search).unwrap(), local);
+        assert_eq!(find_rtex(None, None, &search).unwrap(), installed);
+        assert_eq!(
+            find_rtex(Some(installed.clone()), Some(&app), &search).unwrap(),
+            installed
+        );
+        assert!(find_rtex(Some(PathBuf::from("relative/rtex")), Some(&app), &search).is_err());
+
+        fs::set_permissions(&local, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(find_rtex(None, Some(&app), &search).unwrap(), installed);
+        assert!(find_rtex(None, Some(&app), &[]).is_err());
+    }
 
     fn run<F: Future>(future: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()
