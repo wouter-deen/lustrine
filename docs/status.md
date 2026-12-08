@@ -1,12 +1,29 @@
-# Status — v0.0.3 Real-time Preview
+# Status — v0.1.0 Document Foundation
 
-Phase 1. Ready for operator review. **v0.1.0 Document Foundation has not started.**
+The operator approved v0.0.3 and authorized Phase 2. **v0.1.0 is ready for operator review; v0.2.0 has not started.** The review build is in the working tree based on `1662799`.
+
+## Phase 2 review walkthrough
+
+Run `cargo run --locked` and follow the [Phase 2 walkthrough](development.md#phase-2-review-walkthrough). Review editing, named save/close/reopen, recovery as an unsaved copy, switching between projects, and LaTeX/PDF export.
+
+## Phase 2 verification
+
+- **Host and checks:** Apple M3 Pro, macOS 27.2.1 (26B131), Rust and Cargo 1.99.0, rtex 0.0.9, TeX Live 2022 and Ghostscript 9.55. Formatting, workspace check, strict Clippy, editor diagnostics, the development build, **77 standard tests** and **10 opt-in real-engine/export tests** passed. The separate historical typing benchmark was not part of this run.
+- **Document and preview:** The GPUI integration edited content, undid and redid changes, saved, closed and reopened the same structured document. Another test rejected queued old-session frames after switching projects. The real rtex workspace test rendered the structured two-page sample as native pages and followed an edit.
+- **Persistence:** Tests covered project and SQLite migration, failed and conflicting saves, recovery before a named save can publish, recovery while the file picker is open and on quit, and recovery independent of damaged SQLite. The workspace tests verified new `.lus` saves and reopening, saving `.lustrine` files in place, and Save As from `.lustrine` to `.lus`. An independent review found save and recovery gaps; the fixes were reviewed and the interrupted-save regression passed.
+- **File menu:** Reproduced the missing Open dialog through GPUI’s active-window menu dispatch. After deferring workspace commands until dispatch returns the window, the regression passed for Open, Save As, LaTeX export, PDF export, and the Open shortcut with editor focus.
+- **Export:** A workspace test exported the generated sample to `.tex` and a real LuaLaTeX PDF with preview off, including cancellation of the PDF warning. The separate LuaLaTeX test verified reference resolution and that compilation failure preserved an existing PDF.
+- **Limits:** The app launched and initialized a temporary local data directory in an eight-second startup smoke check. The environment did not expose a visible window for visual inspection; the operator walkthrough, other platforms, and optimized builds were not verified in this pass. LuaLaTeX remains unsandboxed; use only trusted source. Force-quitting before the latest recovery write completes can lose that edit. The save lock does not coordinate with non-Lustrine writers.
+
+## v0.0.3 Real-time Preview (historical)
+
+The following walkthrough and measurements apply to the Phase 1 build, not the current structured editor.
 
 ![Lustrine live preview showing both pages of the sample](realtime-preview.png)
 
 Captured from the native GPUI frame. AppKit's traffic lights are outside that frame.
 
-## Review walkthrough
+### Phase 1 review walkthrough
 
 1. Close any old Lustrine window. From this checkout run `cargo run --locked`, then click **Start live**. The first compile may take several seconds. The [development setup](development.md) explains how to build rtex on a fresh checkout; the review checkout already contains a local copy.
 2. In the first paragraph, change `careful` to `precise`. A geometry-preserving edit can show **Live paragraph** before the full layout arrives. Add or remove a few lines to exercise full reflow.
@@ -16,7 +33,7 @@ Captured from the native GPUI frame. AppKit's traffic lights are outside that fr
 
 Only typeset trusted LaTeX. Shell escape is disabled and the engine's working directory is temporary, but this is not an OS sandbox. Drafts are not saved. There is no project import, export UI, or persistent document model.
 
-## Verification
+### Phase 1 verification
 
 - **Host:** Apple M3 Pro, macOS 27.2.1 (26B131), Rust and Cargo 1.99.0, single GPUI 0.3.14 backend through GPUI Kit 0.11.0. The v0.0.3 binary opened a 1200 × 760 native window, and the Metal capture showed both native pages. Other platforms were not tested.
 - **Checks:** `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked` (30 passed), `cargo build --locked`, and editor diagnostics passed. All eight opt-in integration tests passed with rtex 0.0.9 (`d88a3fd`), TeX Live 2026, and Ghostscript 9.55. They include actual incremental replacement and reuse of the untouched page, a scaled image, error/repair, fallback color and revision refresh, and starting, editing and pausing through the Kit UI.
@@ -47,3 +64,11 @@ The native two-page capture reported roughly 12 s of cold rtex layout time on th
 On the two-page sample, the warm prepared-frame median improved from 16.94 ms to 10.23 ms with the same full-shaping fonts, or 7.66 ms with the sample's new Basic shaping. Repeated startup with a populated LuaTeX cache took about 1.15 s versus 9.50 s with a fresh cache per session. See [the pipeline benchmark](performance.md) for reproduction and timing boundaries. Formatting, strict Clippy, 32 standard tests, the build, and eight real integrations passed for the follow-up.
 
 GPT-6 Luna handled scoped fallback, benchmark, and documentation work. GPT-6.2 Sol handled the live transport, renderer, integration and independent review. No execution budget or model spend was exposed.
+
+## Phase 1 exit review
+
+Before the operator authorized Phase 2, the review found that checkout `1662799` supported the Phase 1 proof of concept in [master-prompt.md §10](../master-prompt.md#10-phase-1--native-application-and-rendering-proof-of-concept).
+
+- **Checks rerun:** On Apple M3 Pro/macOS 27.2.1 with rtex 0.0.9, TeX Live 2022 and Ghostscript 9.55, formatting, strict Clippy, 33 standard tests, the build, editor diagnostics, and all eight opt-in integration tests passed. `cargo run --locked` stayed up for an eight-second startup smoke check; no fresh visual walkthrough was performed. Deliberate one-shot dependency failures named the invalid `LUSTRINE_RTEX` override or pointed to the LuaLaTeX setup instructions; the latter did not explicitly identify the bad `RTEX_TEXLIVE_BIN` path.
+- **Native rendering:** The live integration verified an edited native paragraph before full-layout reconciliation and reuse of the untouched second page. Independent review reproduced the one-pixel-tolerance match between the v0.0.2 native capture and the standalone LuaLaTeX PDF for the [first-typesetting fixture](../fixtures/README.md). This is historical one-fixture evidence, not an automated parity test or a fresh comparison of the live renderer.
+- **Timing:** The separate two-page typing benchmark passed with 156/156 fast frames and a 6.15 ms median / 9.76 ms p95 from edit submission to a prepared frame. The first layout took 1.05 s in that run. This development-build benchmark does not measure screen presentation, scroll FPS, or long-document performance. Those and the broader renderer checks in §15 are not established by this review.

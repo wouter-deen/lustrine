@@ -21,7 +21,7 @@ use tokio::{
     time::timeout,
 };
 
-const MAX_SOURCE_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_SOURCE_BYTES: usize = 256 * 1024;
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STDOUT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_FRAMES: usize = 128;
@@ -374,7 +374,7 @@ fn local_target_dir(app_exe: &Path) -> Option<&Path> {
         .find(|path| path.ends_with("target"))
 }
 
-fn is_executable(path: &Path) -> bool {
+pub(crate) fn is_executable(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|metadata| {
         #[cfg(unix)]
         {
@@ -422,11 +422,13 @@ async fn check_version(mut command: Command) -> Result<(), String> {
 }
 
 fn spawn(command: &mut Command) -> Result<(Child, ProcessGroup), String> {
+    spawn_grouped(command).map_err(|e| format!("Cannot start rtex: {e}. {CONFIG_HINT}"))
+}
+
+pub(crate) fn spawn_grouped(command: &mut Command) -> io::Result<(Child, ProcessGroup)> {
     #[cfg(unix)]
     command.process_group(0);
-    let child = command
-        .spawn()
-        .map_err(|e| format!("Cannot start rtex: {e}. {CONFIG_HINT}"))?;
+    let child = command.spawn()?;
     let group = ProcessGroup {
         #[cfg(unix)]
         id: child
@@ -439,7 +441,7 @@ fn spawn(command: &mut Command) -> Result<(Child, ProcessGroup), String> {
 
 // v0.0.9's quit ends the CLI but its event-pump thread holds a Session reference, so normal
 // exit is not proof that the live and standby TeX children stopped. Clean up the group on Unix.
-struct ProcessGroup {
+pub(crate) struct ProcessGroup {
     #[cfg(unix)]
     id: Option<i32>,
 }

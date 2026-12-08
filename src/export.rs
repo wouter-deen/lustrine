@@ -1,0 +1,574 @@
+//! Explicit export, independent of the live preview. Call from a serial blocking worker, not
+//! from a Tokio async task.
+
+use crate::{
+    document::MAX_SOURCE_BYTES,
+    engine::{is_executable, spawn_grouped},
+};
+use std::{
+    env,
+    ffi::{OsStr, OsString},
+    fs::{self, File},
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    process::Command,
+    time::{Instant, timeout, timeout_at},
+};
+
+const PASSES: usize = 2;
+const COMPILE_TIMEOUT: Duration = Duration::from_secs(45);
+const REAP_TIMEOUT: Duration = Duration::from_millis(250);
+const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_CONSOLE_BYTES: usize = 1024 * 1024;
+const DIAGNOSTIC_BYTES: usize = 4 * 1024;
+
+/// Save the UTF-8 source verbatim. Set `replace` only with explicit confirmation for this exact
+/// path. A path alone from GPUI's Save dialog is not a replacement authorization.
+pub(crate) fn latex(source: &str, path: &Path, replace: bool) -> Result<(), String> {
+    check_source(source)?;
+    publish(path, replace, |output| output.write_all(source.as_bytes()))
+}
+
+/// Compile only source the caller has marked as trusted. Shell escape is disabled, but LuaLaTeX
+/// is not sandboxed and can still access files as the current user. As with [`latex`], leave
+/// `replace` false unless replacement of this exact path was confirmed.
+pub(crate) fn pdf(source: &str, path: &Path, replace: bool) -> Result<(), String> {
+    check_source(source)?;
+    if !cfg!(unix) {
+        return Err("LuaLaTeX PDF export currently requires a Unix host.".into());
+    }
+    let tex = Tex::load()?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("lustrine-export-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let temp = builder
+        .tempdir()
+        .map_err(|e| format!("Cannot create a private TeX export directory: {e}"))?;
+    let root = temp
+        .path()
+        .canonicalize()
+        .map_err(|e| format!("Cannot resolve the TeX export directory: {e}"))?;
+    for name in ["tmp", "texmf-var", "texmf-cache", "texmf-config"] {
+        fs::create_dir(root.join(name))
+            .map_err(|e| format!("Cannot prepare the TeX export directory: {e}"))?;
+    }
+    fs::write(root.join("main.tex"), source)
+        .map_err(|e| format!("Cannot write temporary main.tex: {e}"))?;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+        .map_err(|e| format!("Cannot initialize the PDF export worker: {e}"))?;
+    let compiled = root.join("main.pdf");
+    runtime.block_on(async {
+        let deadline = Instant::now() + COMPILE_TIMEOUT;
+        for pass in 1..=PASSES {
+            if pass > 1 {
+                // Keep reference data, but do not mistake a PDF from an earlier pass for new output.
+                match fs::remove_file(&compiled) {
+                    Ok(()) => (),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                    Err(e) => {
+                        return Err(format!(
+                            "Cannot clear the temporary PDF between passes: {e}"
+                        ));
+                    }
+                }
+            }
+            compile_pass(&mut tex.command(&root), pass, deadline).await?;
+        }
+        Ok(())
+    })?;
+
+    let mut pdf = open_pdf(&compiled)?;
+    publish(path, replace, |output| {
+        let count = io::copy(&mut (&mut pdf).take(MAX_FILE_BYTES + 1), output)?;
+        if count > MAX_FILE_BYTES {
+            return Err(io::Error::other("generated PDF exceeds 32 MiB"));
+        }
+        Ok(())
+    })
+}
+
+fn check_source(source: &str) -> Result<(), String> {
+    if source.len() > MAX_SOURCE_BYTES {
+        return Err(format!(
+            "TeX source exceeds the {MAX_SOURCE_BYTES}-byte limit."
+        ));
+    }
+    Ok(())
+}
+
+fn publish(
+    path: &Path,
+    replace: bool,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|_| path.file_name().is_some())
+        .ok_or_else(|| format!("Choose a destination filename, not {}.", path.display()))?;
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let error = |e| format!("Cannot export to {}: {e}", path.display());
+    // Stage on the destination filesystem. No existing destination is opened for writing.
+    let mut staged = tempfile::Builder::new()
+        .prefix(".lustrine-export-")
+        .tempfile_in(parent)
+        .map_err(error)?;
+    write(staged.as_file_mut()).map_err(error)?;
+    staged.as_file().sync_all().map_err(error)?;
+    let result = if replace {
+        staged.persist(path)
+    } else {
+        staged.persist_noclobber(path)
+    };
+    result.map(|_| ()).map_err(|e| {
+        if !replace && e.error.kind() == io::ErrorKind::AlreadyExists {
+            format!(
+                "{} already exists. Choose another filename or confirm replacement.",
+                path.display()
+            )
+        } else {
+            error(e.error)
+        }
+    })
+}
+
+struct Tex {
+    binary: PathBuf,
+    path: OsString,
+}
+
+impl Tex {
+    fn load() -> Result<Self, String> {
+        let cwd =
+            env::current_dir().map_err(|e| format!("Cannot resolve working directory: {e}"))?;
+        let paths: Vec<_> = env::var_os("PATH")
+            .iter()
+            .flat_map(env::split_paths)
+            .map(|dir| cwd.join(dir))
+            .collect();
+        let fallback = cfg!(target_os = "macos").then(|| Path::new("/Library/TeX/texbin"));
+        let binary = Self::find(
+            &cwd,
+            env::var_os("RTEX_TEXLIVE_BIN").as_deref(),
+            &paths,
+            fallback,
+        )?;
+        // Put the selected install first for any TeX helpers. Keep the lualatex symlink name:
+        // LuaHBTeX uses argv[0] to choose its format.
+        let path = env::join_paths(
+            binary
+                .parent()
+                .into_iter()
+                .chain(paths.iter().map(PathBuf::as_path)),
+        )
+        .map_err(|e| format!("Invalid PATH for LuaLaTeX: {e}"))?;
+        Ok(Self { binary, path })
+    }
+
+    fn find(
+        cwd: &Path,
+        configured: Option<&OsStr>,
+        paths: &[PathBuf],
+        fallback: Option<&Path>,
+    ) -> Result<PathBuf, String> {
+        if let Some(dir) = configured {
+            if dir.is_empty() {
+                return Err("RTEX_TEXLIVE_BIN is empty; unset it or set it to the directory containing lualatex.".into());
+            }
+            let binary = cwd.join(dir).join("lualatex");
+            return if is_executable(&binary) {
+                Ok(binary)
+            } else {
+                Err(format!(
+                    "RTEX_TEXLIVE_BIN does not provide an executable LuaLaTeX: {}",
+                    binary.display()
+                ))
+            };
+        }
+        paths.iter()
+            .map(PathBuf::as_path)
+            .chain(fallback)
+            .map(|dir| dir.join("lualatex"))
+            .find(|binary| is_executable(binary))
+            .ok_or_else(|| "LuaLaTeX was not found. Install TeX Live (MacTeX on macOS) or set RTEX_TEXLIVE_BIN to its binary directory.".into())
+    }
+
+    fn command(&self, root: &Path) -> Command {
+        let mut command = Command::new("/bin/sh");
+        // Install a hard per-file limit before exec. The shell sees only fixed code; the binary
+        // path and arguments are separate words. sh implementations use 512- or 1024-byte blocks.
+        command
+            .args([
+                "-c",
+                "ulimit -f 32768 || exit 125; exec \"$@\"",
+                "lustrine-export",
+            ])
+            .arg(&self.binary)
+            .args([
+                "-no-shell-escape",
+                "-interaction=nonstopmode",
+                "-halt-on-error",
+                "-file-line-error",
+                "-output-format=pdf",
+                "main.tex",
+            ])
+            .current_dir(root)
+            .env_clear()
+            .env("PATH", &self.path)
+            .env("shell_escape", "f")
+            .env("openout_any", "p")
+            .env("TMPDIR", root.join("tmp"))
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env("TEXMFVAR", root.join("texmf-var"))
+            .env("TEXMFCACHE", root.join("texmf-cache"))
+            .env("TEXMFCONFIG", root.join("texmf-config"))
+            .env("TEXMFOUTPUT", root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        for name in ["HOME", "TEXMFHOME", "TEXMFCNF", "TEXINPUTS", "LUAINPUTS"] {
+            if let Some(value) = env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        command
+    }
+}
+
+async fn compile_pass(command: &mut Command, pass: usize, deadline: Instant) -> Result<(), String> {
+    let (mut child, group) = spawn_grouped(command)
+        .map_err(|e| format!("Cannot launch LuaLaTeX for PDF export: {e}"))?;
+    let stdout = child.stdout.take().expect("LuaLaTeX stdout is piped");
+    let stderr = child.stderr.take().expect("LuaLaTeX stderr is piped");
+    let mut out_tail = Vec::new();
+    let mut err_tail = Vec::new();
+    let result = timeout_at(deadline, async {
+        let (status, (), ()) = tokio::try_join!(
+            async {
+                child
+                    .wait()
+                    .await
+                    .map_err(|e| format!("Cannot wait for LuaLaTeX: {e}"))
+            },
+            read_console(stdout, "stdout", &mut out_tail),
+            read_console(stderr, "stderr", &mut err_tail),
+        )?;
+        if status.success() {
+            Ok(())
+        } else if status.code() == Some(125) {
+            Err("Cannot set the temporary TeX file size limit.".into())
+        } else {
+            Err(format!("LuaLaTeX exited with {status}."))
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(format!(
+            "PDF compilation exceeded {} seconds across both passes.",
+            COMPILE_TIMEOUT.as_secs()
+        ))
+    });
+    // Kill the entire Unix process group, including on early stream errors and timeout.
+    drop(group);
+    if let Err(error) = result {
+        let _ = child.start_kill();
+        let mut error = format!("PDF export failed on LuaLaTeX pass {pass}/{PASSES}: {error}");
+        for tail in [&out_tail, &err_tail] {
+            let message = String::from_utf8_lossy(tail);
+            if !message.trim().is_empty() {
+                error.push('\n');
+                error.push_str(message.trim());
+            }
+        }
+        if !matches!(timeout(REAP_TIMEOUT, child.wait()).await, Ok(Ok(_))) {
+            error.push_str("\nLuaLaTeX did not shut down cleanly.");
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+async fn read_console(
+    mut input: impl AsyncRead + Unpin,
+    name: &str,
+    tail: &mut Vec<u8>,
+) -> Result<(), String> {
+    let mut buffer = [0; DIAGNOSTIC_BYTES];
+    let mut total = 0;
+    loop {
+        let n = input
+            .read(&mut buffer)
+            .await
+            .map_err(|e| format!("Cannot read LuaLaTeX {name}: {e}"))?;
+        if n == 0 {
+            return Ok(());
+        }
+        let discard = (tail.len() + n).saturating_sub(DIAGNOSTIC_BYTES);
+        tail.drain(..discard);
+        tail.extend_from_slice(&buffer[..n]);
+        total += n;
+        if total > MAX_CONSOLE_BYTES {
+            return Err(format!(
+                "LuaLaTeX {name} exceeded the {MAX_CONSOLE_BYTES}-byte limit."
+            ));
+        }
+    }
+}
+
+fn open_pdf(path: &Path) -> Result<File, String> {
+    let metadata = path.symlink_metadata()
+        .map_err(|e| format!("LuaLaTeX did not produce main.pdf: {e}. Check that the document emits at least one page."))?;
+    if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
+        return Err("LuaLaTeX output must be a regular PDF file no larger than 32 MiB.".into());
+    }
+    let read_error = |e| format!("Cannot read the generated main.pdf: {e}");
+    let mut file = File::open(path).map_err(read_error)?;
+    let mut header = [0; 5];
+    let mut trailer = [0; 64];
+    let tail_len = metadata.len().min(trailer.len() as u64) as usize;
+    let trailer = &mut trailer[..tail_len];
+    file.read_exact(&mut header).map_err(read_error)?;
+    file.seek(SeekFrom::End(-(tail_len as i64)))
+        .map_err(read_error)?;
+    file.read_exact(trailer).map_err(read_error)?;
+    let end = trailer
+        .iter()
+        .rposition(|byte| !byte.is_ascii_whitespace())
+        .map_or(0, |i| i + 1);
+    if &header != b"%PDF-" || !trailer[..end].ends_with(b"%%EOF") {
+        return Err("LuaLaTeX did not produce a complete main.pdf.".into());
+    }
+    file.rewind().map_err(read_error)?;
+    Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latex_is_verbatim_and_replacement_is_explicit() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("Doc é.tex");
+        let source = "\u{feff}% café\r\n\\documentclass{article}\r\n";
+        latex(source, &path, false).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), source.as_bytes());
+        let error = latex("different", &path, false).unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), source.as_bytes());
+        latex("different", &path, true).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"different");
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn no_clobber_is_checked_at_commit_and_partial_write_is_not_published() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("result.tex");
+        let error = publish(&path, false, |staged| {
+            staged.write_all(b"export")?;
+            fs::write(&path, b"created while exporting")
+        })
+        .unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
+        assert!(
+            publish(&path, true, |staged| {
+                staged.write_all(b"partial export")?;
+                Err(io::Error::other("simulated write failure"))
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"created while exporting");
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_texlive_directory_is_authoritative_then_path_then_fallback() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path();
+        for dir in ["explicit bin", "path bin", "fallback bin"] {
+            fs::create_dir(cwd.join(dir)).unwrap();
+            let executable = cwd.join(dir).join("lualatex");
+            fs::write(&executable, "#!/bin/sh\n").unwrap();
+            fs::set_permissions(executable, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let paths = [cwd.join("path bin")];
+        let fallback = cwd.join("fallback bin");
+        let find = |dir| Tex::find(cwd, dir, &paths, Some(&fallback));
+        assert_eq!(
+            find(Some(OsStr::new("explicit bin"))).unwrap(),
+            cwd.join("explicit bin/lualatex")
+        );
+        let error = find(Some(OsStr::new("missing"))).unwrap_err();
+        assert!(
+            error.contains("RTEX_TEXLIVE_BIN") && error.contains("missing/lualatex"),
+            "{error}"
+        );
+        assert!(find(Some(OsStr::new(""))).is_err());
+        assert_eq!(find(None).unwrap(), paths[0].join("lualatex"));
+        assert_eq!(
+            Tex::find(cwd, None, &[], Some(&fallback)).unwrap(),
+            fallback.join("lualatex")
+        );
+    }
+
+    #[test]
+    fn oversized_source_and_pdf_and_incomplete_pdf_are_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("main.pdf");
+        let source = "é".repeat(MAX_SOURCE_BYTES / 2 + 1);
+        assert!(
+            pdf(&source, &path, false)
+                .unwrap_err()
+                .contains("source exceeds")
+        );
+        assert!(
+            latex(&source, &path, false)
+                .unwrap_err()
+                .contains("source exceeds")
+        );
+        assert!(!path.exists());
+        fs::write(&path, b"%PDF-1.5\ntruncated").unwrap();
+        assert!(open_pdf(&path).unwrap_err().contains("complete main.pdf"));
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(MAX_FILE_BYTES + 1)
+            .unwrap();
+        assert!(open_pdf(&path).unwrap_err().contains("32 MiB"));
+    }
+
+    #[test]
+    fn console_caps_output_and_keeps_recent_diagnostics() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut bytes = vec![b'x'; MAX_CONSOLE_BYTES];
+        bytes.extend_from_slice(b"end");
+        let mut tail = Vec::new();
+        let error = runtime
+            .block_on(read_console(&bytes[..], "stderr", &mut tail))
+            .unwrap_err();
+        assert!(error.contains("stderr exceeded"), "{error}");
+        assert_eq!(tail.len(), DIAGNOSTIC_BYTES);
+        assert!(tail.ends_with(b"end"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compiler_cannot_write_an_unbounded_log() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = tempfile::tempdir().unwrap();
+        let binary = temp.path().join("fake tex");
+        fs::write(
+            &binary,
+            "#!/bin/sh\nexec /bin/dd if=/dev/zero of=main.log bs=1048576 count=33\n",
+        )
+        .unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        let tex = Tex {
+            binary,
+            path: OsString::new(),
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            compile_pass(
+                &mut tex.command(temp.path()),
+                1,
+                Instant::now() + COMPILE_TIMEOUT,
+            )
+            .await
+            .unwrap_err();
+        });
+        let size = fs::metadata(temp.path().join("main.log")).unwrap().len();
+        assert!(size > 0 && size <= MAX_FILE_BYTES, "log size: {size}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deadline_cancels_a_compiler_with_open_pipes() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 30 & wait"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let error = runtime.block_on(async {
+            compile_pass(&mut cmd, 1, Instant::now() + Duration::from_millis(100))
+                .await
+                .unwrap_err()
+        });
+        assert!(error.contains("compilation exceeded"), "{error}");
+        assert!(!error.contains("did not shut down"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires LuaLaTeX with TeX Live (no rtex needed)"]
+    fn real_lualatex_export() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("export.pdf");
+        let source = r#"\documentclass{article}
+\begin{document}
+\directlua{assert(status.shell_escape == 0)}
+\pdfvariable compresslevel=0\relax
+\pdfvariable horigin=.75in\relax
+\ifcsname r@sec:target\endcsname
+  \pdfextension literal direct {/LustrineRefResolved BMC EMC}
+\fi
+See section \ref{sec:target}.
+\section{Target}\label{sec:target}
+\end{document}"#;
+        pdf(source, &path, false).unwrap();
+        let good = fs::read(&path).unwrap();
+        assert!(good.starts_with(b"%PDF-"));
+        assert!(good.ends_with(b"%%EOF\n"));
+        let marker = b"/LustrineRefResolved BMC EMC";
+        assert!(
+            good.windows(marker.len()).any(|bytes| bytes == marker),
+            "reference was not defined by the second pass"
+        );
+
+        let invalid = source.replace(
+            "\\pdfextension literal direct {/LustrineRefResolved BMC EMC}",
+            "\\LustrineTestUndefined",
+        );
+        let error = pdf(&invalid, &path, true).unwrap_err();
+        assert!(
+            error.contains("pass 2/2")
+                && error.contains("main.tex:")
+                && error.contains("Undefined control sequence"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), good);
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+}

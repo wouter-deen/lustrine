@@ -1,18 +1,127 @@
 #[cfg(target_os = "macos")]
 mod dock_icon;
+mod document;
 mod engine;
+mod export;
 mod pdf;
 mod preview;
 mod render;
+mod storage;
 mod theme;
 mod workspace;
 
 use gpui_kit::{
-    AppContext as _, Bounds, KeyBinding, Menu, MenuItem, QuitMode, WindowBounds, WindowOptions,
-    actions, assets::Assets, component::TitleBar, px, size,
+    Action, AnyWindowHandle, App, AppContext as _, Bounds, Context, Global, KeyBinding, Menu,
+    MenuItem, QuitMode, WeakEntity, Window, WindowBounds, WindowOptions, actions, assets::Assets,
+    component::TitleBar, px, size,
 };
 
-actions!(lustrine, [CloseWindow, Quit]);
+use workspace::Workspace;
+
+actions!(
+    lustrine,
+    [
+        NewProject,
+        OpenProject,
+        SaveProject,
+        SaveProjectAs,
+        ExportLatex,
+        ExportPdf,
+        CloseWindow,
+        Quit
+    ]
+);
+
+struct WorkspaceWindow(AnyWindowHandle, WeakEntity<Workspace>);
+
+impl Global for WorkspaceWindow {}
+
+fn with_workspace(
+    cx: &mut App,
+    f: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>),
+) -> bool {
+    let Some(WorkspaceWindow(window, view)) = cx.try_global::<WorkspaceWindow>() else {
+        return false;
+    };
+    let (window, view) = (*window, view.clone());
+    window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| f(view, window, cx))
+        })
+        .is_ok_and(|result| result.is_ok())
+}
+
+fn on_workspace_action<A: Action>(
+    cx: &mut App,
+    command: fn(&mut Workspace, &mut Window, &mut Context<Workspace>),
+) {
+    cx.on_action(move |_: &A, cx| {
+        // GPUI takes the active window out of its registry during dispatch.
+        // Wait until it is back before looking it up to open a dialog or close it.
+        cx.defer(move |cx| {
+            with_workspace(cx, command);
+        });
+    });
+}
+
+fn configure_menus(cx: &mut App) {
+    cx.on_action(|_: &Quit, cx| {
+        cx.defer(|cx| {
+            if !with_workspace(cx, Workspace::close_project_window) {
+                cx.quit();
+            }
+        });
+    });
+    on_workspace_action::<CloseWindow>(cx, Workspace::close_project_window);
+    on_workspace_action::<NewProject>(cx, Workspace::new_project);
+    on_workspace_action::<OpenProject>(cx, Workspace::open_project);
+    on_workspace_action::<SaveProject>(cx, |view, window, cx| {
+        view.save_document(false, window, cx)
+    });
+    on_workspace_action::<SaveProjectAs>(cx, |view, window, cx| {
+        view.save_document(true, window, cx)
+    });
+    on_workspace_action::<ExportLatex>(cx, |view, window, cx| {
+        view.export_document(false, window, cx)
+    });
+    on_workspace_action::<ExportPdf>(cx, |view, window, cx| {
+        view.export_document(true, window, cx)
+    });
+    let [quit, close, new, open, save, save_as] = if cfg!(target_os = "macos") {
+        ["cmd-q", "cmd-w", "cmd-n", "cmd-o", "cmd-s", "cmd-shift-s"]
+    } else {
+        [
+            "ctrl-q",
+            "ctrl-w",
+            "ctrl-n",
+            "ctrl-o",
+            "ctrl-s",
+            "ctrl-shift-s",
+        ]
+    };
+    cx.bind_keys([
+        KeyBinding::new(quit, Quit, None),
+        KeyBinding::new(close, CloseWindow, None),
+        KeyBinding::new(new, NewProject, None),
+        KeyBinding::new(open, OpenProject, None),
+        KeyBinding::new(save, SaveProject, None),
+        KeyBinding::new(save_as, SaveProjectAs, None),
+    ]);
+    cx.set_menus([
+        Menu::new("Lustrine").items([MenuItem::action("Quit Lustrine", Quit)]),
+        Menu::new("File").items([
+            MenuItem::action("New Project", NewProject),
+            MenuItem::action("Open Project…", OpenProject),
+            MenuItem::action("Save", SaveProject),
+            MenuItem::action("Save As…", SaveProjectAs),
+            MenuItem::separator(),
+            MenuItem::action("Export LaTeX…", ExportLatex),
+            MenuItem::action("Export PDF…", ExportPdf),
+            MenuItem::separator(),
+            MenuItem::action("Close Window", CloseWindow),
+        ]),
+    ]);
+}
 
 fn main() {
     gpui_kit::application().with_assets(Assets).run(|cx| {
@@ -22,25 +131,7 @@ fn main() {
         gpui_kit::init(cx);
         theme::apply(cx);
         cx.set_quit_mode(QuitMode::LastWindowClosed);
-        cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.on_action(|_: &CloseWindow, cx| {
-            if let Some(window) = cx.active_window() {
-                let _ = window.update(cx, |_, window, _| window.remove_window());
-            }
-        });
-        let (quit, close) = if cfg!(target_os = "macos") {
-            ("cmd-q", "cmd-w")
-        } else {
-            ("ctrl-q", "ctrl-w")
-        };
-        cx.bind_keys([
-            KeyBinding::new(quit, Quit, None),
-            KeyBinding::new(close, CloseWindow, None),
-        ]);
-        cx.set_menus([
-            Menu::new("Lustrine").items([MenuItem::action("Quit Lustrine", Quit)]),
-            Menu::new("File").items([MenuItem::action("Close Window", CloseWindow)]),
-        ]);
+        configure_menus(cx);
 
         let mut options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -56,9 +147,18 @@ fn main() {
         }
 
         match gpui_kit::open_window(options, cx, |window, cx| {
-            cx.new(|cx| workspace::Workspace::new(window, cx))
+            let workspace = cx.new(|cx| Workspace::new(window, cx));
+            let view = workspace.downgrade();
+            window.on_window_should_close(cx, move |window, cx| {
+                view.update(cx, |view, cx| view.close_project_window(window, cx))
+                    .is_err()
+            });
+            workspace
         }) {
-            Ok(_) => cx.activate(true),
+            Ok((window, view)) => {
+                cx.set_global(WorkspaceWindow(window, view.downgrade()));
+                cx.activate(true);
+            }
             Err(error) => {
                 eprintln!("Lustrine could not open its main window: {error:#}");
                 cx.quit();

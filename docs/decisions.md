@@ -2,11 +2,17 @@
 
 ## Keep one native desktop binary
 
-Use GPUI Kit's components for standard UI, including sidebar and toggle, window chrome, split panels, textarea, toolbar and notices. A document model or persistent file format is not needed for a scratch buffer. Only positioned document painting requires a custom canvas.
+Use GPUI Kit's components for standard UI, including sidebar and toggle, window chrome, split panels, textarea and notices. Use a custom canvas for positioned document painting, not for the basic block editor. Keep the document model independent of GPUI so generation, validation and editing history can be tested without a window.
 
-## Start with an explicit typeset snapshot
+## Keep the portable document separate from local state
 
-Use the rtex 0.0.9 subprocess protocol rather than linking its unstable Rust API. Validate first-page coordinates and exact font glyph indices before investing in incremental updates. Explicit typesetting avoids running LuaLaTeX while the user is still editing; an existing preview is marked stale after a source edit. Use exact outlines because normal GPUI text shaping could change glyph placement. Use a PDF only as an independent comparison oracle for this release.
+Store semantic content and UUIDs in a single versioned JSON `.lus` file. Generated TeX and rendered pages are derived output, not project data. Use SQLite for machine-local project history and separate atomic snapshots for recovery. Recovery is not a named save: opening a snapshot produces an unnamed copy so it cannot silently replace the original. Require a new path for first save, Save As, and export rather than interpreting a picker selection as permission to overwrite.
+
+## Keep typesetting explicit and export independent
+
+Use the pinned rtex 0.0.9 subprocess protocol rather than linking its unstable Rust API. The Phase 1 first-page snapshot established native glyph placement against a reference PDF; v0.0.3 added persistent live updates and a bounded PDF fallback for unsupported content. Exact outlines avoid reshaping already-positioned TeX glyphs. In Phase 2, generated source feeds that preview, while explicit PDF export invokes standalone LuaLaTeX rather than publishing a preview snapshot.
+
+Opening or recovering a project never runs its TeX. Starting preview for a new, opened, or recovered project requires in-memory confirmation; PDF export asks independently every time. The built-in sample still needs **Start live**, but is initially trusted. Shell-escape restrictions and temporary directories do not constitute a sandbox.
 
 ## Pin GPUI Kit 0.11.0 for stable Rust
 

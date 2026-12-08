@@ -1,10 +1,15 @@
 use std::{cell::RefCell, rc::Rc, thread};
 
 use tokio::sync::{mpsc, oneshot, watch};
+use uuid::Uuid;
+
+mod projects;
+use projects::Projects;
 
 use gpui_kit::{
     AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, Render, ScrollStrategy, Styled as _, Subscription, Window,
+    ParentElement as _, Pixels, PromptLevel, Render, ScrollStrategy, Styled as _, Subscription,
+    Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, Sizable as _, TitleBar, VirtualListScrollHandle,
@@ -15,7 +20,6 @@ use gpui_kit::{
         resizable::{h_resizable, resizable_panel},
         scroll::{ScrollableElement as _, ScrollbarAxis},
         sidebar::{Sidebar, SidebarMenu, SidebarToggleButton},
-        toolbar::Toolbar,
         v_virtual_list,
     },
     div, img,
@@ -24,6 +28,7 @@ use gpui_kit::{
 };
 
 use crate::{
+    document::{Block, BlockKind, Document, FontSize, History, Template},
     engine::Source,
     preview::{self, Drawing, Frame, PreparedPage, Timing, Update},
     theme::{ACCENT, BACKGROUND, BORDER, ELEVATED, MUTED_TEXT, SECONDARY_TEXT, SURFACE, TEXT},
@@ -32,14 +37,18 @@ use crate::{
 const SIDEBAR_WIDTH: Pixels = px(184.);
 const MIN_EDITOR_WIDTH: Pixels = px(340.);
 const MIN_PREVIEW_WIDTH: Pixels = px(260.);
-const DRAFT_TITLE: &str = "Sample draft";
-const SAMPLE: &str = include_str!("../fixtures/realtime.tex");
+
 const ZOOM: [f32; 7] = [0.50, 0.65, 0.75, 1.0, 1.25, 1.50, 2.0];
 const DEFAULT_ZOOM: usize = 2;
 const PAGE_GAP: Pixels = px(20.);
 
 pub(crate) struct Workspace {
+    history: History,
+    projects: Projects,
+    target: EditTarget,
     draft: Entity<TextareaState>,
+    trusted: bool,
+    trust_pending: bool,
     sidebar_open: bool,
     frame: Option<Frame>,
     message: Option<String>,
@@ -52,6 +61,62 @@ pub(crate) struct Workspace {
     _draft_events: Subscription,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditTarget {
+    Block(Uuid),
+    Title,
+    Author,
+    Preamble,
+}
+
+impl EditTarget {
+    fn initial(document: &Document) -> Self {
+        document
+            .blocks
+            .first()
+            .map_or(Self::Title, |block| Self::Block(block.id))
+    }
+
+    fn label(self, document: &Document) -> &'static str {
+        match self {
+            Self::Title => "Title",
+            Self::Author => "Author",
+            Self::Preamble => "Custom preamble (LaTeX)",
+            Self::Block(id) => document
+                .blocks
+                .iter()
+                .find(|block| block.id == id)
+                .map_or("Block", |block| block_label(block.kind)),
+        }
+    }
+
+    fn text_mut(self, document: &mut Document) -> Option<&mut String> {
+        match self {
+            Self::Title => Some(&mut document.title),
+            Self::Author => Some(&mut document.author),
+            Self::Preamble => Some(&mut document.preamble),
+            Self::Block(id) => document
+                .blocks
+                .iter_mut()
+                .find(|block| block.id == id)
+                .map(|block| &mut block.text),
+        }
+    }
+
+    fn text(self, document: &Document) -> &str {
+        match self {
+            Self::Title => &document.title,
+            Self::Author => &document.author,
+            Self::Preamble => &document.preamble,
+            Self::Block(id) => document
+                .blocks
+                .iter()
+                .find(|block| block.id == id)
+                .map_or("", |block| block.text.as_str()),
+        }
+    }
+}
+
 struct Compilation {
     source: watch::Sender<Source>,
     done: oneshot::Receiver<()>,
@@ -59,17 +124,14 @@ struct Compilation {
 
 impl Workspace {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let draft = cx.new(|cx| TextareaState::new(window, cx).default_value(SAMPLE));
-        let draft_events = cx.subscribe(&draft, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.source_revision += 1;
-                this.message = None;
-                if let Some(flight) = this.flight.borrow().as_ref() {
-                    flight.source.send_replace(this.source(cx));
-                }
-                cx.notify();
-            }
-        });
+        Self::with_projects(Projects::new(), window, cx)
+    }
+
+    fn with_projects(projects: Projects, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let document = Document::example();
+        let target = EditTarget::initial(&document);
+        let (draft, draft_events) = Self::field(target.text(&document), window, cx);
+        projects.refresh(window, cx);
         let flight = Rc::new(RefCell::new(None::<Compilation>));
         let stopping = Rc::new(RefCell::new(Vec::new()));
         let shutdown_flight = flight.clone();
@@ -89,7 +151,12 @@ impl Workspace {
         })
         .detach();
         Self {
+            history: History::new(document),
+            projects,
+            target,
             draft,
+            trusted: true,
+            trust_pending: false,
             sidebar_open: true,
             frame: None,
             message: None,
@@ -103,27 +170,239 @@ impl Workspace {
         }
     }
 
-    fn source(&self, cx: &gpui_kit::App) -> Source {
-        Source {
-            revision: self.source_revision,
-            text: self.draft.read(cx).value().to_string(),
+    fn field(
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<TextareaState>, Subscription) {
+        let draft = cx.new(|cx| TextareaState::new(window, cx).default_value(value));
+        let events = cx.subscribe_in(
+            &draft,
+            window,
+            |this, draft, event: &InputEvent, window, cx| {
+                if !matches!(event, InputEvent::Change) || *draft != this.draft {
+                    return;
+                }
+                if this.projects.busy {
+                    this.set_target(this.target, true, window, cx);
+                    return;
+                }
+                let value = draft.read(cx).value().to_string();
+                let target = this.target;
+                if value == target.text(this.history.document()) {
+                    return;
+                }
+                if !this.edit(
+                    |document| {
+                        if let Some(text) = target.text_mut(document) {
+                            *text = value;
+                        }
+                    },
+                    cx,
+                ) {
+                    this.set_target(target, true, window, cx);
+                }
+            },
+        );
+        (draft, events)
+    }
+
+    fn set_target(
+        &mut self,
+        target: EditTarget,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.target = target;
+        (self.draft, self._draft_events) =
+            Self::field(target.text(self.history.document()), window, cx);
+        if focus {
+            self.draft.update(cx, |draft, cx| draft.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn edit(&mut self, change: impl FnOnce(&mut Document), cx: &mut Context<Self>) -> bool {
+        if self.projects.busy {
+            return false;
+        }
+        match self.history.edit(change) {
+            Ok(true) => {
+                self.document_changed(cx);
+                true
+            }
+            Ok(false) => false,
+            Err(error) => {
+                self.projects.notice = Some(error);
+                cx.notify();
+                false
+            }
         }
     }
 
-    fn toggle_live(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.session += 1;
+    fn document_changed(&mut self, cx: &mut Context<Self>) {
+        self.source_revision += 1;
         self.message = None;
+        if let Some(flight) = self.flight.borrow().as_ref() {
+            flight.source.send_replace(self.source());
+        }
+        self.autosave_document(cx);
+    }
+
+    fn history_step(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.projects.busy
+            || !(if redo {
+                self.history.redo()
+            } else {
+                self.history.undo()
+            })
+        {
+            return;
+        }
+        let document = self.history.document();
+        let target = match self.target {
+            EditTarget::Block(id) if !document.blocks.iter().any(|block| block.id == id) => {
+                EditTarget::initial(document)
+            }
+            target => target,
+        };
+        self.set_target(target, false, window, cx);
+        self.document_changed(cx);
+    }
+
+    fn add_block(&mut self, kind: BlockKind, window: &mut Window, cx: &mut Context<Self>) {
+        let block = Block::new(kind);
+        let target = EditTarget::Block(block.id);
+        let selected = self.target;
+        if self.edit(
+            move |document| {
+                let at = document
+                    .blocks
+                    .iter()
+                    .position(|block| EditTarget::Block(block.id) == selected)
+                    .map_or(document.blocks.len(), |index| index + 1);
+                document.blocks.insert(at, block);
+            },
+            cx,
+        ) {
+            self.set_target(target, true, window, cx);
+        }
+    }
+
+    fn remove_block(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self
+            .history
+            .document()
+            .blocks
+            .iter()
+            .position(|block| block.id == id)
+        else {
+            return;
+        };
+        if self.edit(
+            |document| {
+                document.blocks.remove(index);
+            },
+            cx,
+        ) {
+            let blocks = &self.history.document().blocks;
+            let target = blocks
+                .get(index)
+                .or_else(|| blocks.last())
+                .map_or(EditTarget::Title, |block| EditTarget::Block(block.id));
+            self.set_target(target, false, window, cx);
+        }
+    }
+
+    fn replace_document(
+        &mut self,
+        document: Document,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Invalidate queued replies before resetting the source revision. A late
+        // frame from the old session must never become the new document's preview.
+        self.session += 1;
+        self.stop_worker();
+        if let Some(frame) = self.frame.take() {
+            for image in frame_images(&frame) {
+                let _ = window.drop_image(image.clone());
+            }
+        }
+        self.scroll = VirtualListScrollHandle::new();
+        self.source_revision = 0;
+        self.message = None;
+        self.trusted = false;
+        self.trust_pending = false;
+        let target = EditTarget::initial(&document);
+        self.history = History::new(document);
+        self.set_target(target, false, window, cx);
+    }
+
+    fn source(&self) -> Source {
+        Source {
+            revision: self.source_revision,
+            text: self.history.document().generate().source,
+        }
+    }
+
+    fn stop_worker(&mut self) -> bool {
         self.stopping
             .borrow_mut()
             .retain_mut(|done| matches!(done.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
         if let Some(flight) = self.flight.take() {
             drop(flight.source);
             self.stopping.borrow_mut().push(flight.done);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn toggle_live(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.projects.busy || self.trust_pending {
+            return;
+        }
+        if !self.trusted {
+            let session = self.session;
+            self.trust_pending = true;
+            let answer = window.prompt(
+                PromptLevel::Warning,
+                "Trust this document for live preview?",
+                Some("Preview runs LuaLaTeX. Even with shell escape disabled, LaTeX can access files as your user."),
+                &["Start Live Preview", "Cancel"],
+                cx,
+            );
+            cx.spawn_in(window, async move |view, cx| {
+                let confirmed = answer.await == Ok(0);
+                let _ = view.update_in(cx, |this, window, cx| {
+                    if this.session != session {
+                        return;
+                    }
+                    this.trust_pending = false;
+                    if confirmed && !this.projects.busy {
+                        this.trusted = true;
+                        this.start_or_pause(window, cx);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+        self.start_or_pause(window, cx);
+    }
+
+    fn start_or_pause(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.session += 1;
+        self.message = None;
+        if self.stop_worker() {
             cx.notify();
             return;
         }
         let session = self.session;
-        let (source, input) = watch::channel(self.source(cx));
+        let (source, input) = watch::channel(self.source());
         let (complete, done) = oneshot::channel();
         let (output, mut rx) = mpsc::channel(8);
         let started = thread::Builder::new()
@@ -151,12 +430,7 @@ impl Workspace {
         cx.spawn_in(window, async move |view, cx| {
             while let Some(update) = rx.recv().await {
                 let keep_listening = view.update_in(cx, |this, window, cx| {
-                    if this.session != session {
-                        return false;
-                    }
-                    this.receive(update, window);
-                    cx.notify();
-                    true
+                    this.receive_for(session, update, window, cx)
                 });
                 if !matches!(keep_listening, Ok(true)) {
                     break;
@@ -164,6 +438,21 @@ impl Workspace {
             }
         })
         .detach();
+    }
+
+    fn receive_for(
+        &mut self,
+        session: u64,
+        update: Update,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.session != session {
+            return false;
+        }
+        self.receive(update, window);
+        cx.notify();
+        true
     }
 
     fn receive(&mut self, update: Update, window: &mut Window) {
@@ -259,41 +548,199 @@ impl Workspace {
     }
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let document = self.history.document();
+        let busy = self.projects.busy;
+        let mut contents = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .gap_1()
+            .child(sidebar_label("Project"))
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .child(
+                        Button::new("new-project")
+                            .ghost()
+                            .xsmall()
+                            .label("New")
+                            .disabled(busy)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.new_project(window, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("open-project")
+                            .ghost()
+                            .xsmall()
+                            .label("Open…")
+                            .disabled(busy)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_project(window, cx)),
+                            ),
+                    ),
+            )
+            .child(
+                div().debug_selector(|| "current-document".into()).child(
+                    Button::new("current-document")
+                        .ghost()
+                        .small()
+                        .w_full()
+                        .bg(rgb(ELEVATED))
+                        .icon(symbol(IconName::FileText, 15., ACCENT))
+                        .label(short_label(document_title(document)))
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.draft.update(cx, |draft, cx| draft.focus(window, cx));
+                        })),
+                ),
+            );
+        if !self.projects.recoveries.is_empty() {
+            contents = contents.child(sidebar_label("Recovery drafts"));
+            for (index, recovery) in self.projects.recoveries.iter().enumerate() {
+                let id = recovery.id;
+                let label = if recovery.title.trim().is_empty() {
+                    "Untitled"
+                } else {
+                    &recovery.title
+                };
+                let location = recovery
+                    .path
+                    .as_ref()
+                    .map_or_else(|| "Unsaved draft".into(), |path| path.display().to_string());
+                contents = contents.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            Button::new(("recover", index))
+                                .ghost()
+                                .xsmall()
+                                .flex_1()
+                                .min_w_0()
+                                .label(short_label(label))
+                                .tooltip(location)
+                                .disabled(busy)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.recover_document(id, window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new(("discard", index))
+                                .ghost()
+                                .xsmall()
+                                .label("×")
+                                .tooltip("Discard recovery draft")
+                                .accessibility_label("Discard recovery draft")
+                                .disabled(busy)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.discard_recovery(id, window, cx)
+                                })),
+                        ),
+                );
+            }
+        }
+        if !self.projects.recents.is_empty() {
+            contents = contents.child(sidebar_label("Recent projects"));
+            for (index, recent) in self.projects.recents.iter().enumerate() {
+                let path = recent.path.clone();
+                let label = if recent.title.trim().is_empty() {
+                    path.file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .unwrap_or("Untitled")
+                } else {
+                    &recent.title
+                };
+                contents = contents.child(
+                    Button::new(("recent", index))
+                        .ghost()
+                        .small()
+                        .w_full()
+                        .label(short_label(label))
+                        .tooltip(path.display().to_string())
+                        .disabled(busy)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_recent(path.clone(), window, cx)
+                        })),
+                );
+            }
+        }
         Sidebar::<SidebarMenu>::new("documents-sidebar")
             .collapsible(false)
             .w(SIDEBAR_WIDTH)
             .header(
                 div()
-                    .flex()
-                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
                     .w_full()
-                    .gap_2()
-                    .child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .text_size(px(12.))
-                            .text_color(rgb(MUTED_TEXT))
-                            .child("Documents"),
-                    )
-                    .child(
-                        div().debug_selector(|| "scratch-document".into()).child(
-                            Button::new("scratch-document")
-                                .ghost()
-                                .small()
-                                .w_full()
-                                .bg(rgb(ELEVATED))
-                                .icon(symbol(IconName::FileText, 15., ACCENT))
-                                .label(DRAFT_TITLE)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.draft.update(cx, |draft, cx| draft.focus(window, cx));
-                                })),
-                        ),
-                    ),
+                    .overflow_y_scrollbar()
+                    .child(contents),
             )
     }
 
-    fn editor(&self) -> impl IntoElement {
+    fn editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let document = self.history.document();
+        let busy = self.projects.busy;
+        let label = self.target.label(document);
+        let hint = match self.target {
+            EditTarget::Preamble => "Advanced: trusted LaTeX after the generated packages.",
+            EditTarget::Block(id) => match document
+                .blocks
+                .iter()
+                .find(|block| block.id == id)
+                .map(|block| block.kind)
+            {
+                Some(BlockKind::Equation) => {
+                    "Enter a LaTeX math expression without display delimiters."
+                }
+                Some(BlockKind::RawLatex) => {
+                    "Advanced: inserted as trusted LaTeX, without escaping."
+                }
+                _ => "Plain text. Add a paragraph to start a new paragraph in the output.",
+            },
+            _ => "Plain text. This appears in the document’s title area.",
+        };
+        let controls = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                Button::new("undo-document")
+                    .ghost()
+                    .xsmall()
+                    .label("Undo")
+                    .disabled(busy || !self.history.can_undo())
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.history_step(false, window, cx)),
+                    ),
+            )
+            .child(
+                Button::new("redo-document")
+                    .ghost()
+                    .xsmall()
+                    .label("Redo")
+                    .disabled(busy || !self.history.can_redo())
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.history_step(true, window, cx)),
+                    ),
+            )
+            .child(
+                Button::new("save-document")
+                    .ghost()
+                    .xsmall()
+                    .label(if self.projects.path.is_some() {
+                        "Save"
+                    } else {
+                        "Save…"
+                    })
+                    .disabled(busy)
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.save_document(false, window, cx)),
+                    ),
+            );
         div()
             .debug_selector(|| "editor-pane".into())
             .overflow_hidden()
@@ -302,17 +749,20 @@ impl Workspace {
             .flex_col()
             .min_h_0()
             .bg(rgb(BACKGROUND))
-            .child(
-                pane_bar("LaTeX source").child(
-                    Toolbar::new("formatting").disabled(true).px_0().content(
-                        div()
-                            .ml_1()
-                            .text_size(px(11.))
-                            .text_color(rgb(MUTED_TEXT))
-                            .child("Formatting unavailable"),
-                    ),
-                ),
-            )
+            .child(pane_bar("Document").child(controls))
+            .when_some(self.projects.notice.as_ref(), |pane, notice| {
+                pane.child(
+                    div()
+                        .max_h(px(100.))
+                        .flex_shrink_0()
+                        .overflow_y_scrollbar()
+                        .p_2()
+                        .child(
+                            Alert::info("project-notice", notice.clone())
+                                .title("Project and export"),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex_1()
@@ -320,27 +770,204 @@ impl Workspace {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap_3()
-                    .px_6()
-                    .pt_8()
-                    .pb_6()
+                    .gap_2()
+                    .px_3()
+                    .py_3()
                     .child(
                         div()
-                            .px_2()
-                            .text_size(px(28.))
+                            .overflow_hidden()
+                            .text_size(px(23.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(DRAFT_TITLE),
+                            .child(short_label(document_title(document))),
+                    )
+                    .child(self.document_properties(cx))
+                    .child(self.block_controls(cx))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
+                            .when_some(
+                                match self.target {
+                                    EditTarget::Block(id) => Some(id),
+                                    _ => None,
+                                },
+                                |bar, id| {
+                                    bar.child(
+                                        Button::new("remove-block")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Remove block")
+                                            .disabled(busy)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.remove_block(id, window, cx)
+                                            })),
+                                    )
+                                },
+                            ),
                     )
                     .child(
                         Textarea::new(&self.draft)
-                            .aria_label("LaTeX scratch source")
+                            .aria_label(label)
+                            .disabled(busy)
                             .w_full()
                             .flex_1()
                             .min_h_0()
                             .bg(rgb(BACKGROUND))
                             .text_size(px(15.)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(MUTED_TEXT))
+                            .child(hint),
                     ),
             )
+    }
+
+    fn document_properties(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let settings = self.history.document().settings;
+        let busy = self.projects.busy;
+        let fields = [
+            ("title", "Title", EditTarget::Title),
+            ("author", "Author", EditTarget::Author),
+            ("preamble", "Preamble", EditTarget::Preamble),
+        ];
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .children(fields.map(|(key, label, target)| {
+                Button::new(key)
+                    .xsmall()
+                    .ghost()
+                    .label(label)
+                    .disabled(busy)
+                    .when(self.target == target, |button| button.bg(rgb(ELEVATED)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_target(target, true, window, cx)
+                    }))
+            }))
+            .child(
+                Button::new("template")
+                    .xsmall()
+                    .ghost()
+                    .disabled(busy)
+                    .label(match settings.template {
+                        Template::Article => "Letter",
+                        Template::Compact => "Compact",
+                    })
+                    .tooltip("Switch page template")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.edit(
+                            |document| {
+                                document.settings.template = match document.settings.template {
+                                    Template::Article => Template::Compact,
+                                    Template::Compact => Template::Article,
+                                }
+                            },
+                            cx,
+                        );
+                    })),
+            )
+            .child(
+                Button::new("font-size")
+                    .xsmall()
+                    .ghost()
+                    .disabled(busy)
+                    .label(match settings.font_size {
+                        FontSize::Pt10 => "10 pt",
+                        FontSize::Pt11 => "11 pt",
+                        FontSize::Pt12 => "12 pt",
+                    })
+                    .tooltip("Switch document font size")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.edit(
+                            |document| {
+                                document.settings.font_size = match document.settings.font_size {
+                                    FontSize::Pt10 => FontSize::Pt11,
+                                    FontSize::Pt11 => FontSize::Pt12,
+                                    FontSize::Pt12 => FontSize::Pt10,
+                                }
+                            },
+                            cx,
+                        );
+                    })),
+            )
+    }
+
+    fn block_controls(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let blocks = &self.history.document().blocks;
+        let busy = self.projects.busy;
+        let selected = blocks
+            .iter()
+            .position(|block| self.target == EditTarget::Block(block.id));
+        let adjacent = [
+            (
+                "previous-block",
+                "‹",
+                "Previous block",
+                selected
+                    .and_then(|index| index.checked_sub(1))
+                    .and_then(|index| blocks.get(index)),
+            ),
+            (
+                "next-block",
+                "›",
+                "Next block",
+                selected.map_or_else(|| blocks.first(), |index| blocks.get(index + 1)),
+            ),
+        ];
+        let add = [
+            ("add-paragraph", "+ Text", BlockKind::Paragraph),
+            ("add-heading", "+ Heading", BlockKind::Heading),
+            ("add-equation", "+ Math", BlockKind::Equation),
+            ("add-raw", "+ LaTeX", BlockKind::RawLatex),
+        ];
+        div()
+            .border_y_1()
+            .border_color(rgb(BORDER))
+            .py_1()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .children(adjacent.map(|(key, label, help, block)| {
+                let block = block.map(|block| block.id);
+                Button::new(key)
+                    .xsmall()
+                    .ghost()
+                    .label(label)
+                    .tooltip(help)
+                    .accessibility_label(help)
+                    .disabled(busy || block.is_none())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(id) = block {
+                            this.set_target(EditTarget::Block(id), true, window, cx);
+                        }
+                    }))
+            }))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(MUTED_TEXT))
+                    .child(match selected {
+                        Some(index) => format!("{}/{}", index + 1, blocks.len()),
+                        None => format!("{} blocks", blocks.len()),
+                    }),
+            )
+            .children(add.map(|(key, title, kind)| {
+                Button::new(key)
+                    .xsmall()
+                    .ghost()
+                    .label(title)
+                    .disabled(busy)
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.add_block(kind, window, cx)),
+                    )
+            }))
     }
 
     fn preview(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -348,7 +975,7 @@ impl Workspace {
         let body = match &self.frame {
             Some(frame) => self.pages(frame, cx).into_any_element(),
             None if running => preview_notice("Building preview…", "rtex is starting LuaLaTeX. You can keep editing.").into_any_element(),
-            None => preview_notice("Live preview is paused", "Start it to typeset the sample and follow your edits. Only typeset LaTeX you trust.").into_any_element(),
+            None => preview_notice("Live preview is paused", "Start it to typeset this document and follow your edits. Only typeset LaTeX you trust.").into_any_element(),
         };
         div()
             .debug_selector(|| "preview-pane".into())
@@ -371,6 +998,7 @@ impl Workspace {
                             div().debug_selector(|| "typeset-control".into()).child(
                                 Button::new("typeset")
                                     .xsmall()
+                                    .disabled(self.projects.busy || self.trust_pending)
                                     .when(running, |button| button.ghost().label("Pause"))
                                     .when(!running, |button| button.primary().label("Start live"))
                                     .tooltip(
@@ -536,7 +1164,7 @@ impl Render for Workspace {
                                     resizable_panel()
                                         .size(px(520.))
                                         .size_range(MIN_EDITOR_WIDTH..Pixels::MAX)
-                                        .child(self.editor()),
+                                        .child(self.editor(cx)),
                                 )
                                 .child(
                                     resizable_panel()
@@ -558,10 +1186,46 @@ impl Render for Workspace {
                     .px_3()
                     .text_size(px(11.))
                     .text_color(rgb(MUTED_TEXT))
-                    .child("Scratch draft · Closing the window discards changes")
+                    .child(self.projects.status(self.history.document()))
                     .child(self.preview_status()),
             )
     }
+}
+
+fn block_label(kind: BlockKind) -> &'static str {
+    match kind {
+        BlockKind::Paragraph => "Paragraph",
+        BlockKind::Heading => "Heading",
+        BlockKind::Equation => "Display equation",
+        BlockKind::RawLatex => "Raw LaTeX",
+    }
+}
+
+fn document_title(document: &Document) -> &str {
+    if document.title.trim().is_empty() {
+        "Untitled"
+    } else {
+        &document.title
+    }
+}
+
+fn short_label(label: &str) -> String {
+    let normalized = label.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = normalized.chars();
+    let mut label: String = chars.by_ref().take(24).collect();
+    if let Some(last) = chars.next() {
+        label.push(if chars.next().is_some() { '…' } else { last });
+    }
+    label
+}
+
+fn sidebar_label(label: &'static str) -> gpui_kit::Div {
+    div()
+        .px_2()
+        .pt_2()
+        .text_size(px(11.))
+        .text_color(rgb(MUTED_TEXT))
+        .child(label)
 }
 
 fn frame_images(frame: &Frame) -> impl Iterator<Item = &std::sync::Arc<gpui_kit::RenderImage>> {

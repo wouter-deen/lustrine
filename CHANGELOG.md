@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.0 — Document Foundation
+
+- Replaced the scratch buffer with a basic block editor for paragraphs, headings, display equations, and raw LaTeX. Added title, author, preamble, two page presets, font size, and document-level undo/redo; this is not a rich-text editor.
+- Added stable document and block IDs, deterministic LuaLaTeX generation, and block-to-source byte ranges. The unsaved two-page **Editing in place** sample now drives the native live preview.
+- Added New, Open, Save, and Save As for portable, versioned, single-file `.lus` projects with atomic saves. Existing `.lustrine` files still open and save in place. Recent projects use a migrated local SQLite database. Autosave writes separate recovery snapshots; recovering opens an unsaved copy instead of replacing the original.
+- Added standard `.tex` export and independent two-pass LuaLaTeX PDF export. Neither export overwrites an existing destination. New, opened, and recovered documents ask before starting preview; every PDF export warns. LuaLaTeX remains unsandboxed.
+
+[Phase 2 review walkthrough](docs/development.md#phase-2-review-walkthrough) · [Release boundary](docs/roadmap.md#v010--document-foundation-current-release)
+
 ## 0.0.3 — Live multipage preview
 
 - Performance follow-up: reuse LuaTeX’s font cache across sessions and exact glyph outlines within a session, decode each accepted patch once, and coalesce fallback layout requests. The Latin Modern sample now uses rtex’s recommended Basic shaping.
