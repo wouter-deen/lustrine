@@ -496,7 +496,7 @@ impl Workspace {
             return "Updating · Last rendered preview".into();
         }
         match frame.timing {
-            Timing::Paragraph { total_us } => format!(
+            Timing::Paragraph { total_us, .. } => format!(
                 "Live paragraph · rtex {:.1} ms · Layout pending",
                 total_us as f64 / 1000.
             ),

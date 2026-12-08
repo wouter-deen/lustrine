@@ -8,7 +8,7 @@ use tokio::sync::{mpsc, watch};
 use crate::{
     engine::{self, LiveEvent, LiveFragment, LivePage, Source},
     pdf,
-    render::{Page, RowPlacement},
+    render::{FontCache, Page, RowPlacement},
 };
 
 const MAX_PAGES: usize = 512;
@@ -37,8 +37,15 @@ pub(crate) struct Frame {
 }
 
 pub(crate) enum Timing {
-    Layout { wall_ms: u64, converged: bool },
-    Paragraph { total_us: u64 },
+    Layout {
+        wall_ms: u64,
+        converged: bool,
+    },
+    Paragraph {
+        total_us: u64,
+        #[cfg(test)]
+        compose_us: u64,
+    },
 }
 
 pub(crate) enum Update {
@@ -70,6 +77,7 @@ struct Cache {
     base_revision: u64,
     base: Vec<PreparedPage>,
     overlays: BTreeMap<i64, Patch>,
+    fonts: FontCache,
     needs_layout_since: Option<u64>,
 }
 
@@ -165,6 +173,8 @@ async fn compose(
                 dl,
                 fragments,
                 total_us,
+                #[cfg(test)]
+                decoded_at,
             } if revision == requested_revision
                 && revision > cache.base_revision
                 && cache.needs_layout_since.is_none() =>
@@ -177,16 +187,22 @@ async fn compose(
                 if !cache.overlays.contains_key(&unit) && cache.overlays.len() >= MAX_OVERLAYS {
                     continue;
                 }
-                if patch.stage(&cache.base).is_none() {
-                    // A change in extents, pagination, or graphics state requires the full pass.
+                let (mut pages, _) = cache.snapshot();
+                // Stage and publish the same row replacements. Replaying a just-accepted
+                // patch here would decode it twice before GPUI gets a frame.
+                let Some(staged) = patch.stage(&pages, &mut cache.fonts) else {
                     continue;
-                }
+                };
+                apply_replacements(&mut pages, staged);
                 cache.overlays.insert(unit, patch);
-                let (pages, _) = cache.snapshot();
                 Update::Frame(Frame {
                     revision,
                     pages: pages.into(),
-                    timing: Timing::Paragraph { total_us },
+                    timing: Timing::Paragraph {
+                        total_us,
+                        #[cfg(test)]
+                        compose_us: decoded_at.elapsed().as_micros() as u64,
+                    },
                 })
             }
             LiveEvent::Status { revision, message } if revision == requested_revision => {
@@ -249,6 +265,7 @@ impl Cache {
                     changed.next().expect("peeked changed page"),
                     pdf_data,
                     revision,
+                    &mut self.fonts,
                 )
                 .await;
                 if let Some(slot) = self.base.get_mut(number - 1) {
@@ -277,8 +294,7 @@ impl Cache {
         {
             self.needs_layout_since = None;
         }
-        self.overlays
-            .retain(|_, patch| patch.revision > revision && patch.stage(&self.base).is_some());
+        self.overlays.retain(|_, patch| patch.revision > revision);
         Ok(())
     }
 
@@ -302,25 +318,30 @@ impl Cache {
         }
     }
 
-    fn snapshot(&self) -> (Vec<PreparedPage>, Option<u64>) {
+    fn snapshot(&mut self) -> (Vec<PreparedPage>, Option<u64>) {
         let mut pages = self.base.clone();
         let mut revision = None;
-        for patch in self.overlays.values() {
-            if let Some(staged) = patch.stage(&pages) {
-                revision = Some(
-                    revision.map_or(patch.revision, |current: u64| current.max(patch.revision)),
-                );
-                for (index, replacement) in staged {
-                    pages[index].drawing = Drawing::Native(Arc::new(replacement));
-                }
-            }
-        }
+        self.overlays.retain(|_, patch| {
+            let Some(staged) = patch.stage(&pages, &mut self.fonts) else {
+                return false;
+            };
+            revision =
+                Some(revision.map_or(patch.revision, |current: u64| current.max(patch.revision)));
+            apply_replacements(&mut pages, staged);
+            true
+        });
         (pages, revision)
     }
 }
 
+fn apply_replacements(pages: &mut [PreparedPage], staged: Vec<(usize, Page)>) {
+    for (index, page) in staged {
+        pages[index].drawing = Drawing::Native(Arc::new(page));
+    }
+}
+
 impl Patch {
-    fn stage(&self, pages: &[PreparedPage]) -> Option<Vec<(usize, Page)>> {
+    fn stage(&self, pages: &[PreparedPage], fonts: &mut FontCache) -> Option<Vec<(usize, Page)>> {
         let mut from_page = BTreeMap::<usize, Vec<RowPlacement>>::new();
         for fragment in &self.fragments {
             let index = fragment.page.checked_sub(1)?;
@@ -358,17 +379,26 @@ impl Patch {
                 && page.contains_unit(unit)
             {
                 let rows = from_page.remove(&index)?;
-                staged.push((index, page.replace_unit(unit, &self.dl, &rows).ok()?));
+                staged.push((
+                    index,
+                    page.replace_unit_cached(unit, &self.dl, &rows, fonts)
+                        .ok()?,
+                ));
             }
         }
         (from_page.is_empty() && !staged.is_empty()).then_some(staged)
     }
 }
 
-async fn prepare_page(page: LivePage, pdf_data: Option<&[u8]>, revision: u64) -> PreparedPage {
+async fn prepare_page(
+    page: LivePage,
+    pdf_data: Option<&[u8]>,
+    revision: u64,
+    fonts: &mut FontCache,
+) -> PreparedPage {
     let size = dimensions(&page.dl);
     let native = if page.exact {
-        Page::decode(page.dl)
+        Page::decode_cached(page.dl, fonts)
     } else {
         Err("rtex marked this page as degraded.".into())
     };
@@ -401,6 +431,9 @@ async fn fallback(pdf_data: &[u8], page: usize, size: (f32, f32), revision: u64)
         Err(error) => Drawing::Unavailable(error),
     }
 }
+
+#[cfg(test)]
+mod perf_tests;
 
 #[cfg(test)]
 mod tests {

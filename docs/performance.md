@@ -1,6 +1,26 @@
 # Performance
 
-## v0.0.3 benchmark scope
+## Lustrine live-preview pipeline (v0.0.3 follow-up)
+
+Reproduce the two-page, 12-second typing burst (one edit about every 75 ms):
+
+```sh
+cargo test --locked --bin lustrine real_rtex_typing_pipeline -- --ignored --nocapture --test-threads=1
+```
+
+This measures submission to a revision-matched prepared frame, including rtex transport and Lustrine's compositor, **not** screen presentation. It reports rtex's own timing separately. On the Apple M3 Pro/macOS 27.2.1 with rtex 0.0.9 and TeX Live 2022:
+
+| Configuration                                                              | First layout | Prepared frame, median / p95 | Fast frames during burst |
+| -------------------------------------------------------------------------- | -----------: | ---------------------------: | -----------------------: |
+| v0.0.3 baseline, full font shaping, fresh TeX cache per session            |       9.50 s |             16.94 / 19.87 ms |                  156/156 |
+| Updated pipeline, full font shaping, reused TeX cache                      |       1.20 s |             10.23 / 13.82 ms |                  157/157 |
+| Updated pipeline, sample's Latin Modern `Renderer=Basic`, reused TeX cache |       1.15 s |              7.66 / 10.01 ms |                  156/156 |
+
+Use `LUSTRINE_BENCH_FULL_FONTS=1` to remove Basic shaping for the benchmark, `LUSTRINE_BENCH_INTERVAL_MS` to vary the typing pace, or `LUSTRINE_TEX_CACHE=off` to force a fresh LuaTeX cache. The first run for a TeX installation may still rebuild the cache. An authoritative layout after the last edit took about 0.61 s in the updated runs; an eligible paragraph appears sooner, and edits that require reflow still wait for rtex's full pass.
+
+The app keeps temporary project files private but reuses an installation-keyed LuaTeX font cache. It also retains exact font bytes and outlines in the live session, stages accepted rows only once, and coalesces fallback layout requests. The development profile optimizes Lustrine and JSON decoding while retaining debug line tables. The sample uses the [lighter shaping path recommended by rtex](https://github.com/HenryXiaoYang/realtime-tex/blob/v0.0.9/docs/live-editing.md#making-it-faster); Lustrine does not change font options in user-supplied source.
+
+## Engine-only reference benchmark
 
 The persistent rtex live path supports paragraph updates and page deltas. The reproducible engine-only benchmark is run from the repository root with:
 

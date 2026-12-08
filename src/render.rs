@@ -11,6 +11,7 @@ use gpui_kit::{
 use serde::Deserialize;
 use serde_json::Value;
 
+pub(crate) use assets::FontCache;
 use assets::{Assets, Font, ImageInfo, MAX_FONTS, MAX_IMAGES, Segment, glyph_path};
 use graphics::{Graphics, Ink};
 
@@ -176,12 +177,17 @@ fn check_complexity(records: usize, segments: usize) -> Result<(), String> {
 }
 
 impl Page {
+    #[cfg(test)]
     pub(crate) fn decode(value: Value) -> Result<Self, String> {
+        Self::decode_cached(value, &mut FontCache::default())
+    }
+
+    pub(crate) fn decode_cached(value: Value, fonts: &mut FontCache) -> Result<Self, String> {
         let dl = DisplayList::parse(value, "page")?;
         let (Some(w @ 1..), Some(h @ 1..)) = (dl.page_width, dl.page_height) else {
             return Err("The preview requires valid rtex page dimensions.".into());
         };
-        let mut decoder = Decoder::new(&dl);
+        let mut decoder = Decoder::new(&dl, fonts);
         let other = decoder.marks(&dl.other, (0., 0.))?;
         let mut rows = Vec::with_capacity(dl.lines.len());
         for row in &dl.lines {
@@ -258,13 +264,24 @@ impl Page {
             .then_some(unit)
     }
 
-    /// Stage a replacement on one page. The caller validates all fragments and
-    /// commits the staged pages together. `self` is unchanged even on error.
+    #[cfg(test)]
     pub(crate) fn replace_unit(
         &self,
         unit: i64,
         dl: &Value,
         rows: &[RowPlacement],
+    ) -> Result<Self, String> {
+        self.replace_unit_cached(unit, dl, rows, &mut FontCache::default())
+    }
+
+    /// Stage a replacement on one page. The caller validates all fragments and
+    /// commits the staged pages together. `self` is unchanged even on error.
+    pub(crate) fn replace_unit_cached(
+        &self,
+        unit: i64,
+        dl: &Value,
+        rows: &[RowPlacement],
+        fonts: &mut FontCache,
     ) -> Result<Self, String> {
         const GEOMETRY: &str =
             "Live update changed the unit's anchored row geometry; waiting for a full layout.";
@@ -291,7 +308,7 @@ impl Page {
                     .into(),
             );
         }
-        let mut decoder = Decoder::new(&dl);
+        let mut decoder = Decoder::new(&dl, fonts);
         decoder.marks(&dl.other, (0., 0.))?;
         let mut replacements = HashMap::with_capacity(rows.len());
         for old in self.rows.iter().filter(|row| row.unit == unit) {
@@ -456,18 +473,18 @@ impl Page {
     }
 }
 
-struct Decoder<'a> {
-    dl: &'a DisplayList,
-    assets: Assets<'a>,
+struct Decoder<'list, 'cache> {
+    dl: &'list DisplayList,
+    assets: Assets<'list, 'cache>,
     graphics: Graphics,
     segments: usize,
 }
 
-impl<'a> Decoder<'a> {
-    fn new(dl: &'a DisplayList) -> Self {
+impl<'list, 'cache> Decoder<'list, 'cache> {
+    fn new(dl: &'list DisplayList, fonts: &'cache mut FontCache) -> Self {
         Self {
             dl,
-            assets: Assets::default(),
+            assets: Assets::new(fonts),
             graphics: Graphics::default(),
             segments: 0,
         }

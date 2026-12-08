@@ -150,7 +150,12 @@ impl TempProject {
             .canonicalize()
             .map_err(|e| format!("Cannot resolve the temporary TeX project: {e}"))?;
         let project = root.join("project");
-        for dir in [&project, &root.join("tmp"), &root.join("texmf-var")] {
+        for dir in [
+            &project,
+            &root.join("tmp"),
+            &root.join("texmf-var"),
+            &root.join("texmf-cache"),
+        ] {
             fs::create_dir(dir)
                 .map_err(|e| format!("Cannot prepare the temporary TeX project: {e}"))?;
         }
@@ -245,6 +250,7 @@ impl Config {
             .env("shell_escape", "f")
             .env("TMPDIR", root.join("tmp"))
             .env("TEXMFVAR", root.join("texmf-var"))
+            .env("TEXMFCACHE", reusable_tex_cache(&self.vars, root))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             // v0.0.9 reports TeX issues via Diagnostics on stdout. No unbounded stderr buffer.
@@ -252,6 +258,75 @@ impl Config {
             .kill_on_drop(true);
         command
     }
+}
+
+fn reusable_tex_cache(vars: &[(&str, OsString)], root: &Path) -> OsString {
+    if env::var_os("LUSTRINE_TEX_CACHE").is_some_and(|value| value == "off") {
+        return root.join("texmf-cache").into_os_string();
+    }
+    let configured = vars
+        .iter()
+        .find(|(name, _)| *name == "RTEX_TEXLIVE_BIN")
+        .map(|(_, value)| PathBuf::from(value));
+    let binary = configured.map(|path| path.join("lualatex")).or_else(|| {
+        vars.iter()
+            .find(|(name, _)| *name == "PATH")
+            .and_then(|(_, value)| {
+                env::split_paths(value)
+                    .map(|dir| dir.join("lualatex"))
+                    .find(|path| is_executable(path))
+            })
+    });
+    let Some(binary) = binary.filter(|path| is_executable(path)) else {
+        return root.join("texmf-cache").into_os_string();
+    };
+    use std::hash::{Hash, Hasher};
+    let resolved = fs::canonicalize(&binary).unwrap_or(binary);
+    let Ok(metadata) = fs::metadata(&resolved) else {
+        return root.join("texmf-cache").into_os_string();
+    };
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    resolved.hash(&mut hasher);
+    metadata.len().hash(&mut hasher);
+    metadata.modified().ok().hash(&mut hasher);
+    for (name, value) in vars
+        .iter()
+        .filter(|(name, _)| matches!(*name, "TEXMFCNF" | "TEXMFHOME" | "RTEX_TEXLIVE_BIN"))
+    {
+        name.hash(&mut hasher);
+        value.hash(&mut hasher);
+    }
+    let cache = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(".lustrine-tools/cache")
+        .join(format!("{:016x}", hasher.finish()));
+    if secure_cache_dir(&cache).is_ok() {
+        cache.into_os_string()
+    } else {
+        root.join("texmf-cache").into_os_string()
+    }
+}
+
+fn secure_cache_dir(path: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(path)?;
+    let metadata = path.symlink_metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(io::Error::other("TeX cache is not private"));
+        }
+    }
+    if !metadata.is_dir() {
+        return Err(io::Error::other("TeX cache is not a directory"));
+    }
+    Ok(())
 }
 
 fn find_rtex(
@@ -745,6 +820,22 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::future::Future;
+
+    #[cfg(unix)]
+    #[test]
+    fn does_not_follow_a_symlink_for_the_shared_tex_cache() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("tex-cache");
+        secure_cache_dir(&folder).unwrap();
+        assert_eq!(
+            folder.metadata().unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let link = root.path().join("other-cache");
+        symlink(&folder, &link).unwrap();
+        assert!(secure_cache_dir(&link).is_err());
+    }
 
     #[cfg(unix)]
     #[test]

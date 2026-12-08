@@ -133,6 +133,11 @@ fn maps_events_before_reply_and_coalesces_while_waiting() {
                 .unwrap();
             assert_eq!(command(&mut commands).await["cmd"], "set_document");
             send_line(&mut child_out, json!({"reply": "set_document", "result": {"source_revision": 5, "routed": "background"}})).await;
+            assert!(
+                timeout(Duration::from_millis(45), commands.fill_buf())
+                    .await
+                    .is_err()
+            );
             assert_eq!(
                 command(&mut commands).await,
                 json!({"cmd": "request_layout"})
@@ -302,6 +307,7 @@ fn accepts_only_exact_safe_paragraph_placements() {
         fragments,
         total_us: 27,
         dl,
+        ..
     } = make(original.clone()).unwrap()
     else {
         panic!("expected a paragraph")

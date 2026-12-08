@@ -36,4 +36,8 @@ Apple M3 Pro, macOS 27.2.1, 11 logical CPUs, LuaHBTeX 1.15.0 / TeX Live 2022. Bo
 
 The native two-page capture reported roughly 12 s of cold rtex layout time on this host. Neither the cold sample nor the warm timings are end-to-end UI measurements.
 
+## Performance follow-up
+
+On the two-page sample, the warm prepared-frame median improved from 16.94 ms to 10.23 ms with the same full-shaping fonts, or 7.66 ms with the sample's new Basic shaping. Repeated startup with a populated LuaTeX cache took about 1.15 s versus 9.50 s with a fresh cache per session. See [the pipeline benchmark](performance.md) for reproduction and timing boundaries. Formatting, strict Clippy, 32 standard tests, the build, and eight real integrations passed for the follow-up.
+
 GPT-6 Luna handled scoped fallback, benchmark, and documentation work. GPT-6.2 Sol handled the live transport, renderer, integration and independent review. No execution budget or model spend was exposed.

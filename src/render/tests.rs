@@ -278,6 +278,88 @@ fn stretch_and_slant_use_font_up_coordinates() {
     assert_eq!(space.at(1., 0.), (17., 50.));
 }
 
+// Minimal SFNT with one triangular glyph, so the cache test needs no system font or TeX.
+fn triangle_font(width: i16) -> Vec<u8> {
+    let mut head = [0; 54];
+    head[18..20].copy_from_slice(&1000u16.to_be_bytes()); // units per em
+    let mut glyf: Vec<u8> = [1, 0, 0, width, 500, 2, 0] // contour, bounds, end point, no instructions
+        .into_iter()
+        .flat_map(i16::to_be_bytes)
+        .collect();
+    glyf.extend([1, 1, 1]); // all three points on-curve
+    glyf.extend(
+        [0, width, -width, 0, 0, 500]
+            .into_iter()
+            .flat_map(i16::to_be_bytes),
+    );
+    glyf.push(0); // short loca offsets are in two-byte units
+    let loca = [0, 0, 0, (glyf.len() / 2) as u8];
+    let tables: [(&[u8; 4], &[u8]); 5] = [
+        (b"glyf", &glyf),
+        (b"head", &head),
+        (b"hhea", &[0; 36]),
+        (b"loca", &loca),
+        (b"maxp", &[0, 1, 0, 0, 0, 1]),
+    ];
+    let mut font = vec![0, 1, 0, 0, 0, tables.len() as u8, 0, 0, 0, 0, 0, 0];
+    let mut offset = (font.len() + 16 * tables.len()) as u32;
+    for (tag, data) in tables {
+        let len = data.len() as u32;
+        font.extend(tag);
+        font.extend([0; 4]); // checksums aren't read by the outline parser
+        font.extend(offset.to_be_bytes());
+        font.extend(len.to_be_bytes());
+        offset += len;
+    }
+    for (_, data) in tables {
+        font.extend(data);
+    }
+    font
+}
+
+#[test]
+fn reuses_exact_font_outline_across_lists_and_invalidates_replaced_file() {
+    use std::fs;
+
+    fn outline(page: &Page) -> &Arc<[Segment]> {
+        let Mark::Glyph { outline, .. } = &page.rows[0].marks.list[0] else {
+            panic!("expected a glyph outline");
+        };
+        outline
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("triangle.ttf");
+    fs::write(&path, triangle_font(250)).unwrap();
+    let resources = json!({"1":{"filename":path, "format":"truetype", "size":655360,
+        "subfont":0, "slant":0, "extend":0, "squeeze":0}});
+    let glyphs = json!([["g", 1, 65, 0, 500, 3000, 0, 0]]);
+    let mut full = page(json!([row(17, 1, 500, 3000, glyphs.clone())]), json!([]));
+    full["fonts"] = resources.clone();
+    let mut patch = paragraph(json!([row(0, 0, 500, 3000, glyphs)]));
+    patch["fonts"] = resources;
+
+    let mut fonts = FontCache::default();
+    let original = Page::decode_cached(full.clone(), &mut fonts).unwrap();
+    let patched = original
+        .replace_unit_cached(17, &patch, &[FIRST], &mut fonts)
+        .unwrap();
+    assert!(Arc::ptr_eq(outline(&original), outline(&patched)));
+
+    // Replace at the same path and size; the cache must not rely on length alone.
+    let replacement = tmp.path().join("replacement.ttf");
+    fs::write(&replacement, triangle_font(750)).unwrap();
+    fs::rename(replacement, &path).unwrap();
+    let newer = Page::decode_cached(full.clone(), &mut fonts).unwrap();
+    assert!(!Arc::ptr_eq(outline(&original), outline(&newer)));
+    assert!(outline(&newer).iter().any(|segment| {
+        matches!(segment, Segment::Line(x, y) if (*x - 0.75).abs() < 1e-6 && *y == 0.)
+    }));
+
+    fs::remove_file(path).unwrap();
+    assert!(Page::decode_cached(full, &mut fonts).is_err());
+}
+
 #[test]
 fn decodes_png_and_jpeg_from_exact_absolute_resource_paths() {
     let tmp = tempfile::tempdir().unwrap();

@@ -18,6 +18,9 @@ const MAX_TOTAL_FONT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_IMAGE_SIDE: u32 = 4096;
 const MAX_TOTAL_IMAGE_PIXELS: u64 = 16 * 1024 * 1024;
 const MAX_OUTLINE_SEGMENTS: usize = 16_384;
+const MAX_CACHED_FONTS: usize = 2 * MAX_FONTS;
+const MAX_CACHED_OUTLINE_COST: usize = 256 * 1024;
+const FONT_LIMIT: &str = "Font collections and oversized font sets are not supported.";
 
 #[derive(Deserialize)]
 pub(super) struct Font {
@@ -74,7 +77,7 @@ pub(super) struct ImageInfo {
     pages: u32,
 }
 
-fn read_asset(path: &Path) -> Result<Vec<u8>, String> {
+fn asset_metadata(path: &Path) -> Result<fs::Metadata, String> {
     // These are exact paths from a trusted TeX session, not a document sandbox.
     // In particular, do not resolve a relative path against the app's cwd or search TeX trees.
     if !path.is_absolute() {
@@ -91,6 +94,11 @@ fn read_asset(path: &Path) -> Result<Vec<u8>, String> {
             path.display()
         ));
     }
+    Ok(metadata)
+}
+
+fn read_asset_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    let error = |e| format!("Could not read the asset {}: {e}", path.display());
     let mut bytes = Vec::new();
     File::open(path)
         .map_err(error)?
@@ -103,72 +111,217 @@ fn read_asset(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+fn same_file(previous: &fs::Metadata, current: &fs::Metadata) -> bool {
+    if previous.len() != current.len() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        previous.dev() == current.dev()
+            && previous.ino() == current.ino()
+            && previous.mtime() == current.mtime()
+            && previous.mtime_nsec() == current.mtime_nsec()
+            && previous.ctime() == current.ctime()
+            && previous.ctime_nsec() == current.ctime_nsec()
+    }
+    #[cfg(not(unix))]
+    {
+        previous
+            .modified()
+            .is_ok_and(|time| current.modified().is_ok_and(|current| current == time))
+    }
+}
+
+/// Session-owned exact font bytes and normalized outlines, keyed by rtex's paths.
 #[derive(Default)]
-pub(super) struct Assets<'a> {
-    fonts: HashMap<&'a Path, Vec<u8>>,
+pub(crate) struct FontCache {
+    files: HashMap<PathBuf, CachedFont>,
+    bytes: usize,
+    outline_cost: usize,
+    list: u64,
+}
+
+struct CachedFont {
+    metadata: fs::Metadata,
+    bytes: Box<[u8]>,
+    glyphs: HashMap<u16, Arc<[Segment]>>,
+    outline_cost: usize,
+    last_list: u64,
+}
+
+impl FontCache {
+    fn start_list(&mut self) {
+        if self.list == u64::MAX {
+            *self = Self::default();
+        }
+        self.list += 1;
+    }
+
+    fn remove(&mut self, path: &Path) {
+        if let Some(font) = self.files.remove(path) {
+            self.bytes -= font.bytes.len();
+            self.outline_cost -= font.outline_cost;
+        }
+    }
+
+    fn check_file(&mut self, path: &Path, list_bytes: &mut usize) -> Result<(), String> {
+        if self
+            .files
+            .get(path)
+            .is_some_and(|font| font.last_list == self.list)
+        {
+            return Ok(());
+        }
+        let metadata = asset_metadata(path).inspect_err(|_| self.remove(path))?;
+        if let Some(font) = self.files.get_mut(path)
+            && same_file(&font.metadata, &metadata)
+        {
+            *list_bytes += font.bytes.len();
+            if *list_bytes > MAX_TOTAL_FONT_BYTES {
+                return Err(FONT_LIMIT.into());
+            }
+            font.last_list = self.list;
+            return Ok(());
+        }
+
+        self.remove(path);
+        let bytes = read_asset_bytes(path)?;
+        *list_bytes += bytes.len();
+        if *list_bytes > MAX_TOTAL_FONT_BYTES || ttf_parser::fonts_in_collection(&bytes).is_some() {
+            return Err(FONT_LIMIT.into());
+        }
+        while self.bytes + bytes.len() > MAX_TOTAL_FONT_BYTES
+            || self.files.len() >= MAX_CACHED_FONTS
+        {
+            // Keep this list's verified files pinned, so each path is checked
+            // and charged only once even if earlier lists filled the cache.
+            let path = self
+                .files
+                .iter()
+                .filter(|(_, font)| font.last_list != self.list)
+                .min_by_key(|(_, font)| font.last_list)
+                .map(|(path, _)| path.clone())
+                .ok_or(FONT_LIMIT)?;
+            self.remove(&path);
+        }
+        self.bytes += bytes.len();
+        self.files.insert(
+            path.to_owned(),
+            CachedFont {
+                metadata,
+                bytes: bytes.into_boxed_slice(),
+                glyphs: HashMap::new(),
+                outline_cost: 0,
+                last_list: self.list,
+            },
+        );
+        Ok(())
+    }
+
+    fn glyph(
+        &mut self,
+        path: &Path,
+        index: u16,
+        list_bytes: &mut usize,
+    ) -> Result<Arc<[Segment]>, String> {
+        self.check_file(path, list_bytes)?;
+        let font = &self.files[path];
+        if let Some(outline) = font.glyphs.get(&index) {
+            return Ok(outline.clone());
+        }
+
+        let outline = parse_outline(&font.bytes, path, index)?;
+        // Charge even empty glyphs for their allocation and map entry.
+        let cost = outline.len().max(16);
+        while self.outline_cost + cost > MAX_CACHED_OUTLINE_COST {
+            let oldest = self
+                .files
+                .values_mut()
+                .filter(|font| font.outline_cost > 0)
+                .min_by_key(|font| font.last_list)
+                .expect("a single outline fits the cache budget");
+            self.outline_cost -= std::mem::take(&mut oldest.outline_cost);
+            oldest.glyphs = HashMap::new();
+        }
+        let font = self
+            .files
+            .get_mut(path)
+            .expect("the verified font is pinned");
+        font.glyphs.insert(index, outline.clone());
+        font.outline_cost += cost;
+        self.outline_cost += cost;
+        Ok(outline)
+    }
+}
+
+fn parse_outline(bytes: &[u8], path: &Path, index: u16) -> Result<Arc<[Segment]>, String> {
+    // Standalone OpenType fonts have one SFNT face, at parser index 0.
+    let face =
+        Face::parse(bytes, 0).map_err(|e| format!("Invalid font {}: {e:?}", path.display()))?;
+    if index >= face.number_of_glyphs() {
+        return Err("A glyph index is out of bounds for the exact font resource.".into());
+    }
+    let glyph = GlyphId(index);
+    if face.is_variable()
+        || face.is_color_glyph(glyph)
+        || face.glyph_svg_image(glyph).is_some()
+        || face.glyph_raster_image(glyph, u16::MAX).is_some()
+    {
+        return Err(
+            "Variable fonts and glyphs with color, SVG, or bitmap drawings are not supported yet."
+                .into(),
+        );
+    }
+    let mut outline = Outline::default();
+    if (face.outline_glyph(glyph, &mut outline).is_none() && !outline.0.is_empty())
+        || outline.0.len() > MAX_OUTLINE_SEGMENTS
+    {
+        return Err("The exact font contains an invalid or oversized glyph outline.".into());
+    }
+    let scale = 1.0 / f32::from(face.units_per_em());
+    for segment in &mut outline.0 {
+        segment.normalize(scale);
+    }
+    Ok(outline.0.into())
+}
+
+pub(super) struct Assets<'list, 'cache> {
+    fonts: &'cache mut FontCache,
     font_bytes: usize,
-    glyphs: HashMap<(&'a Path, u16), Arc<[Segment]>>,
-    images: HashMap<&'a Path, Arc<RenderImage>>,
+    glyphs: HashMap<(&'list Path, u16), Arc<[Segment]>>,
+    images: HashMap<&'list Path, Arc<RenderImage>>,
     image_pixels: u64,
 }
 
-impl<'a> Assets<'a> {
-    pub(super) fn glyph(&mut self, font: &'a Font, index: u16) -> Result<Arc<[Segment]>, String> {
+impl<'list, 'cache> Assets<'list, 'cache> {
+    pub(super) fn new(fonts: &'cache mut FontCache) -> Self {
+        fonts.start_list();
+        Self {
+            fonts,
+            font_bytes: 0,
+            glyphs: HashMap::new(),
+            images: HashMap::new(),
+            image_pixels: 0,
+        }
+    }
+
+    pub(super) fn glyph(
+        &mut self,
+        font: &'list Font,
+        index: u16,
+    ) -> Result<Arc<[Segment]>, String> {
         let path = font.filename.as_path();
         let outline = match self.glyphs.entry((path, index)) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let bytes = match self.fonts.entry(path) {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => {
-                        let bytes = read_asset(path)?;
-                        self.font_bytes += bytes.len();
-                        if self.font_bytes > MAX_TOTAL_FONT_BYTES
-                            || ttf_parser::fonts_in_collection(&bytes).is_some()
-                        {
-                            return Err(
-                                "Font collections and oversized font sets are not supported."
-                                    .into(),
-                            );
-                        }
-                        entry.insert(bytes)
-                    }
-                };
-                // Standalone OpenType fonts have one SFNT face, at parser index 0.
-                let face = Face::parse(bytes, 0)
-                    .map_err(|e| format!("Invalid font {}: {e:?}", path.display()))?;
-                if index >= face.number_of_glyphs() {
-                    return Err(
-                        "A glyph index is out of bounds for the exact font resource.".into(),
-                    );
-                }
-                let glyph = GlyphId(index);
-                if face.is_variable()
-                    || face.is_color_glyph(glyph)
-                    || face.glyph_svg_image(glyph).is_some()
-                    || face.glyph_raster_image(glyph, u16::MAX).is_some()
-                {
-                    return Err("Variable fonts and glyphs with color, SVG, or bitmap drawings are not supported yet.".into());
-                }
-                let mut outline = Outline::default();
-                if (face.outline_glyph(glyph, &mut outline).is_none() && !outline.0.is_empty())
-                    || outline.0.len() > MAX_OUTLINE_SEGMENTS
-                {
-                    return Err(
-                        "The exact font contains an invalid or oversized glyph outline.".into(),
-                    );
-                }
-                let scale = 1.0 / f32::from(face.units_per_em());
-                for segment in &mut outline.0 {
-                    segment.normalize(scale);
-                }
-                entry.insert(outline.0.into())
+                entry.insert(self.fonts.glyph(path, index, &mut self.font_bytes)?)
             }
         };
         Ok(outline.clone())
     }
 
-    pub(super) fn image(&mut self, info: &'a ImageInfo) -> Result<Arc<RenderImage>, String> {
+    pub(super) fn image(&mut self, info: &'list ImageInfo) -> Result<Arc<RenderImage>, String> {
         if (info.page, info.pages) != (1, 1) {
             return Err("Only single-page raster image resources are supported natively.".into());
         }
@@ -176,7 +329,8 @@ impl<'a> Assets<'a> {
         let image = match self.images.entry(path) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let bytes = read_asset(path)?;
+                asset_metadata(path)?;
+                let bytes = read_asset_bytes(path)?;
                 let error =
                     |e| format!("Could not decode the raster image {}: {e}", path.display());
                 let format = image::guess_format(&bytes).map_err(error)?;

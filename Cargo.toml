@@ -35,3 +35,10 @@ gpui = { package = "gpui-pre", version = "=0.3.14", features = [
 
 [profile.dev]
 debug = "line-tables-only"
+
+# Keep the interactive preview usable in the default `cargo run` build, too.
+[profile.dev.package.lustrine]
+opt-level = 1
+
+[profile.dev.package.serde_json]
+opt-level = 2

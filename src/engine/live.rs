@@ -10,6 +10,7 @@ mod layout;
 use layout::PageDeltas;
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const LAYOUT_QUIET_PERIOD: Duration = Duration::from_millis(100);
 const MAX_PDF_BYTES: usize = 32 * 1024 * 1024;
 const MAX_RECENT_REVISIONS: usize = 1024;
 const REQUEST_LAYOUT: &[u8] = b"{\"cmd\":\"request_layout\"}\n";
@@ -43,6 +44,8 @@ pub(crate) enum LiveEvent {
         dl: Value,
         fragments: Vec<LiveFragment>,
         total_us: u64,
+        #[cfg(test)]
+        decoded_at: std::time::Instant,
     },
     Status {
         revision: u64,
@@ -168,7 +171,7 @@ impl<'a> Dialogue<'a> {
         updates: &mut watch::Receiver<Source>,
         failure_revision: &mut u64,
     ) -> Result<(), String> {
-        let mut request_layout = false;
+        let mut request_layout_at = None;
         loop {
             tokio::select! {
                 biased;
@@ -208,9 +211,10 @@ impl<'a> Dialogue<'a> {
                         self.revisions.pop_first();
                     }
                     self.layout_deadline = Some(Instant::now() + SESSION_TIMEOUT);
-                    // A geometry-preserving fast edit (or identical text) need not schedule a
-                    // pass in rtex. Settle it, unless a newer source supersedes it first.
-                    request_layout = unchanged || result.routed == "fast";
+                    // rtex already schedules passes for reflow. Coalesce our fallback for
+                    // patch-only/no-op edits instead of queuing a full pass per keystroke.
+                    request_layout_at = (unchanged || result.routed == "fast")
+                        .then(|| Instant::now() + LAYOUT_QUIET_PERIOD);
                     if let Some(outcome) = result.outcome {
                         let structural = outcome.preamble_changed || !outcome.removed.is_empty()
                             || !outcome.added.is_empty() || outcome.touched.len() > 1;
@@ -218,8 +222,8 @@ impl<'a> Dialogue<'a> {
                     }
                     self.replay(deferred).await?;
                 }
-                () = async {}, if request_layout && self.layout_deadline.is_some() => {
-                    request_layout = false;
+                () = layout_timeout(request_layout_at), if self.layout_deadline.is_some() => {
+                    request_layout_at = None;
                     let (_, deferred) = wire.exchange(REQUEST_LAYOUT, "request_layout").await?;
                     self.replay(deferred).await?;
                 }
@@ -479,6 +483,8 @@ impl ParagraphUpdate {
             dl: self.dl,
             fragments,
             total_us: self.timing.total_us,
+            #[cfg(test)]
+            decoded_at: std::time::Instant::now(),
         })
     }
 }
