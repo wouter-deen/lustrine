@@ -2,7 +2,7 @@ use gpui_kit::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Styled as _,
     assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
+        ActiveTheme as _, Disableable as _, Placement, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         label::Label,
         menu::{DropdownMenu as _, PopupMenuItem},
@@ -70,6 +70,7 @@ impl Workspace {
                     .icon(icon)
                     .accessibility_label(label)
                     .tooltip(label)
+                    .tooltip_placement(Placement::Right)
                     .selected(selected)
                     .toggled(selected)
                     .on_click(cx.listener(move |view, _, _, cx| {

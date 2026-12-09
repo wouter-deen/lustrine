@@ -1539,6 +1539,49 @@ fn sidebar_rail_switches_panels_and_stays_visible_when_collapsed(cx: &mut TestAp
 }
 
 #[gpui::test]
+fn sidebar_rail_tooltips_are_centered_to_the_right_of_each_icon(cx: &mut TestAppContext) {
+    use gpui_kit::component::Theme;
+
+    let data = tempfile::tempdir().unwrap();
+    let (_, mut cx) = open_workspace(cx, px(860.), data.path());
+    let marker = gpui::Hsla::from(gpui::rgb(0x7a135e));
+    cx.update(|_, cx| {
+        cx.set_reduce_motion(true);
+        Theme::global_mut(cx).tokens.popover = marker.into();
+    });
+    cx.run_until_parked();
+
+    for collapsed in [false, true] {
+        if collapsed {
+            let toggle = bounds(&mut cx, "sidebar-toggle");
+            cx.simulate_click(toggle.center(), Modifiers::default());
+        }
+        for (selector, offset) in [("outline-tab", -4.), ("settings-tab", 4.)] {
+            let button = bounds(&mut cx, selector);
+            let cursor = point(button.center().x, button.center().y + px(offset));
+            cx.simulate_mouse_move(cursor, None, Modifiers::default());
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+                let tip = window
+                    .painted_quads()
+                    .into_iter()
+                    .find(|quad| quad.background == gpui::Background::from(marker))
+                    .expect("hovered icon paints a tooltip")
+                    .bounds;
+                let button = button.scale(window.scale_factor());
+                assert!(
+                    tip.left() > button.right(),
+                    "{selector}: {tip:?} vs {button:?}"
+                );
+                assert!((tip.center().y - button.center().y).0.abs() <= window.scale_factor());
+            });
+        }
+    }
+}
+
+#[gpui::test]
 fn document_settings_controls_change_generated_source_and_support_undo(cx: &mut TestAppContext) {
     let data = tempfile::tempdir().unwrap();
     let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());

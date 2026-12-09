@@ -2,6 +2,11 @@
 
 **Phase 3 / v0.2.0 is ready for operator review.** This is a working-tree build based on `825a736`, not a new commit or tag. Launch with `cargo run --locked` and follow the [v0.2.0 review walkthrough](development.md#v020-review-walkthrough). The v0.3.0 gate remains closed.
 
+## Sidebar tooltips
+
+- Both rail tooltips are centered to the right of their icons. A headless regression test verified the painted positions at the minimum window width with the panel open and collapsed.
+- On Apple Silicon macOS, formatting, `git diff --check`, strict Clippy, editor diagnostics, the locked build, **135 standard tests**, the opt-in installed catalog test, and **10 opt-in real-engine/export tests** passed. An eight-second launch smoke test initialized isolated SQLite state. No manual visual walkthrough or other platforms were tested.
+
 ## Sidebar outline icon
 
 - The outline button uses Lucide `FileText`, included in GPUI Kit's default bundle. A regression test loads both configured rail icons from that bundle and checks that GPUI rasterizes each to a non-blank image.
