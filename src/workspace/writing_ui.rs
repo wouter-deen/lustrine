@@ -998,7 +998,7 @@ impl Workspace {
             })
             .when(details, |pane| {
                 let (input, _) = self.metadata.as_ref().expect("details field");
-                pane.child(self.document_properties(cx))
+                pane.child(self.metadata_controls(cx))
                     .child(Label::new(self.target.label()))
                     .child(
                         div().flex_1().min_h_0().child(

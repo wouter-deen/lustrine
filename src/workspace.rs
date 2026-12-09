@@ -7,11 +7,12 @@ mod latex_completion;
 mod latex_symbols;
 mod projects;
 mod sections;
-
+mod sidebar;
 mod writing_ui;
 use latex_catalog::InstalledCatalog;
 use projects::Projects;
 use sections::SectionTree;
+use sidebar::{RAIL_WIDTH, SidebarPanel};
 
 use writing_ui::WritingState;
 
@@ -29,7 +30,7 @@ use gpui_kit::{
         menu::{DropdownMenu as _, PopupMenuItem},
         resizable::{h_resizable, resizable_panel},
         scroll::{ScrollableElement as _, ScrollbarAxis},
-        sidebar::{Sidebar, SidebarMenu, SidebarToggleButton},
+        sidebar::SidebarToggleButton,
         status_bar::StatusBar,
         tag::Tag,
         v_virtual_list,
@@ -40,7 +41,7 @@ use gpui_kit::{
 };
 
 use crate::{
-    document::{Document, FontSize, History, Template},
+    document::{Document, History},
     engine::Source,
     preview::{self, Drawing, Frame, PreparedPage, Timing, Update},
 };
@@ -64,6 +65,7 @@ pub(crate) struct Workspace {
     trusted: bool,
     trust_pending: bool,
     sidebar_open: bool,
+    sidebar_panel: SidebarPanel,
     frame: Option<Frame>,
     message: Option<String>,
     source_revision: u64,
@@ -157,6 +159,7 @@ impl Workspace {
             trusted: true,
             trust_pending: false,
             sidebar_open: true,
+            sidebar_panel: SidebarPanel::Outline,
             frame: None,
             message: None,
             source_revision: 0,
@@ -593,57 +596,6 @@ impl Workspace {
         )
     }
 
-    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let busy = self.projects.edits_blocked();
-        let controls = div().flex_shrink_0().child(
-            div()
-                .flex()
-                .gap_1()
-                .child(
-                    Button::new("new-project")
-                        .ghost()
-                        .xsmall()
-                        .label("New")
-                        .disabled(busy)
-                        .on_click(cx.listener(|this, _, window, cx| this.new_project(window, cx))),
-                )
-                .child(
-                    Button::new("open-project")
-                        .ghost()
-                        .xsmall()
-                        .label("Open…")
-                        .disabled(busy)
-                        .on_click(cx.listener(|this, _, window, cx| this.open_project(window, cx))),
-                ),
-        );
-        div()
-            .debug_selector(|| "sidebar-pane".into())
-            .relative()
-            .size_full()
-            .child(
-                Sidebar::<SidebarMenu>::new("documents-sidebar")
-                    .collapsible(false)
-                    .w_full()
-                    .border_0(),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p_3()
-                    .child(controls)
-                    .child(self.sections.render(
-                        self.history.document(),
-                        self.selected_section(),
-                        busy,
-                        cx,
-                    )),
-            )
-    }
-
     fn editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.projects.edits_blocked();
         let controls = div()
@@ -708,8 +660,7 @@ impl Workspace {
             .child(self.writing_surface(cx))
     }
 
-    fn document_properties(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
-        let settings = self.history.document().settings;
+    fn metadata_controls(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
         let busy = self.projects.edits_blocked();
         let fields = [
             ("author", "Author", EditTarget::Author),
@@ -730,52 +681,6 @@ impl Workspace {
                         this.set_target(target, true, window, cx)
                     }))
             }))
-            .child(
-                Button::new("template")
-                    .xsmall()
-                    .ghost()
-                    .disabled(busy)
-                    .label(match settings.template {
-                        Template::Article => "Letter",
-                        Template::Compact => "Compact",
-                    })
-                    .tooltip("Switch page template")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.edit(
-                            |document| {
-                                document.settings.template = match document.settings.template {
-                                    Template::Article => Template::Compact,
-                                    Template::Compact => Template::Article,
-                                }
-                            },
-                            cx,
-                        );
-                    })),
-            )
-            .child(
-                Button::new("font-size")
-                    .xsmall()
-                    .ghost()
-                    .disabled(busy)
-                    .label(match settings.font_size {
-                        FontSize::Pt10 => "10 pt",
-                        FontSize::Pt11 => "11 pt",
-                        FontSize::Pt12 => "12 pt",
-                    })
-                    .tooltip("Switch document font size")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.edit(
-                            |document| {
-                                document.settings.font_size = match document.settings.font_size {
-                                    FontSize::Pt10 => FontSize::Pt11,
-                                    FontSize::Pt11 => FontSize::Pt12,
-                                    FontSize::Pt12 => FontSize::Pt10,
-                                }
-                            },
-                            cx,
-                        );
-                    })),
-            )
     }
 
     fn preview(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -951,7 +856,7 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let min_writing_width = MIN_EDITOR_WIDTH + MIN_PREVIEW_WIDTH;
         let max_sidebar_width =
-            (window.viewport_size().width - min_writing_width).max(MIN_SIDEBAR_WIDTH);
+            (window.viewport_size().width - RAIL_WIDTH - min_writing_width).max(MIN_SIDEBAR_WIDTH);
         div()
             .size_full()
             .flex()
@@ -959,35 +864,42 @@ impl Render for Workspace {
             .overflow_hidden()
             .child(self.title_bar(cx))
             .child(
-                div().flex_1().min_h_0().child(
-                    h_resizable("workspace-split")
-                        .child(
-                            resizable_panel()
-                                .size(DEFAULT_SIDEBAR_WIDTH)
-                                .size_range(MIN_SIDEBAR_WIDTH..max_sidebar_width)
-                                .fixed()
-                                .visible(self.sidebar_open)
-                                .child(self.sidebar(cx)),
-                        )
-                        .child(
-                            resizable_panel()
-                                .size_range(min_writing_width..Pixels::MAX)
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.sidebar_rail(cx))
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            h_resizable("workspace-split")
                                 .child(
-                                    h_resizable("writing-split")
+                                    resizable_panel()
+                                        .size(DEFAULT_SIDEBAR_WIDTH)
+                                        .size_range(MIN_SIDEBAR_WIDTH..max_sidebar_width)
+                                        .fixed()
+                                        .visible(self.sidebar_open)
+                                        .child(self.sidebar(cx)),
+                                )
+                                .child(
+                                    resizable_panel()
+                                        .size_range(min_writing_width..Pixels::MAX)
                                         .child(
-                                            resizable_panel()
-                                                .size(px(520.))
-                                                .size_range(MIN_EDITOR_WIDTH..Pixels::MAX)
-                                                .child(self.editor(cx)),
-                                        )
-                                        .child(
-                                            resizable_panel()
-                                                .size_range(MIN_PREVIEW_WIDTH..Pixels::MAX)
-                                                .child(self.preview(cx)),
+                                            h_resizable("writing-split")
+                                                .child(
+                                                    resizable_panel()
+                                                        .size(px(520.))
+                                                        .size_range(MIN_EDITOR_WIDTH..Pixels::MAX)
+                                                        .child(self.editor(cx)),
+                                                )
+                                                .child(
+                                                    resizable_panel()
+                                                        .size_range(MIN_PREVIEW_WIDTH..Pixels::MAX)
+                                                        .child(self.preview(cx)),
+                                                ),
                                         ),
                                 ),
                         ),
-                ),
+                    ),
             )
             .child(
                 StatusBar::new()

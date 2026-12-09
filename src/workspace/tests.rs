@@ -12,7 +12,7 @@ use gpui::{
 
 use super::{EditTarget, InstalledCatalog, Projects, Workspace};
 use crate::{
-    document::{Block, BlockKind, Document, Mark, TextStyle},
+    document::{Block, BlockKind, Document, FontSize, Mark, Template, TextStyle},
     preview::{Frame, Timing, Update},
     storage,
 };
@@ -1493,6 +1493,95 @@ fn sidebar_omits_block_dropdown_recents_and_recovery_drafts(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn sidebar_rail_switches_panels_and_stays_visible_when_collapsed(cx: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
+    let rail = bounds(&mut cx, "sidebar-rail");
+    let outline = bounds(&mut cx, "outline-tab");
+    let settings = bounds(&mut cx, "settings-tab");
+    let pane = bounds(&mut cx, "sidebar-pane");
+    let heading = bounds(&mut cx, "outline-heading-4");
+    assert_eq!(rail.right(), pane.left());
+    assert!(outline.bottom() < settings.top());
+    assert!(cx.debug_bounds("document-settings").is_none());
+    cx.simulate_click(heading.center(), Modifiers::default());
+    let (section, editor) = cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        (
+            view.selected_section().unwrap(),
+            view.source_editor().clone(),
+        )
+    });
+
+    cx.simulate_click(settings.center(), Modifiers::default());
+    assert_eq!(bounds(&mut cx, "sidebar-pane"), pane);
+    assert!(cx.debug_bounds("outline-heading-4").is_none());
+    assert!(bounds(&mut cx, "page-preset").bottom() < bounds(&mut cx, "font-size").top());
+    assert!(bounds(&mut cx, "section-source").size.height > px(0.));
+
+    cx.simulate_click(settings.center(), Modifiers::default());
+    assert!(cx.debug_bounds("sidebar-pane").is_none());
+    assert_eq!(bounds(&mut cx, "sidebar-rail"), rail);
+    assert_eq!(bounds(&mut cx, "editor-pane").left(), rail.right());
+    let toggle = bounds(&mut cx, "sidebar-toggle");
+    cx.simulate_click(toggle.center(), Modifiers::default());
+    assert!(cx.debug_bounds("document-settings").is_some());
+    cx.simulate_click(outline.center(), Modifiers::default());
+    assert_eq!(bounds(&mut cx, "sidebar-pane"), pane);
+    assert!(cx.debug_bounds("outline-heading-4").is_some());
+    assert!(cx.debug_bounds("document-settings").is_none());
+    cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        assert_eq!(view.selected_section(), Some(section));
+        assert_eq!(view.source_editor(), &editor);
+        assert_eq!(view.source_revision, 0);
+    });
+}
+
+#[gpui::test]
+fn document_settings_controls_change_generated_source_and_support_undo(cx: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
+    let blocks = cx.update(|_, cx| workspace.read(cx).history.document().blocks.clone());
+    let settings = bounds(&mut cx, "settings-tab");
+    cx.simulate_click(settings.center(), Modifiers::default());
+    for (selector, keys) in [
+        ("page-preset", "down enter"),
+        ("font-size", "down down down enter"),
+    ] {
+        let control = bounds(&mut cx, selector);
+        cx.simulate_click(control.center(), Modifiers::default());
+        cx.simulate_keystrokes(keys);
+        cx.run_until_parked();
+    }
+    cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        let document = view.history.document();
+        assert_eq!(document.settings.template, Template::Article);
+        assert_eq!(document.settings.font_size, FontSize::Pt12);
+        assert_eq!(document.blocks, blocks);
+        assert_eq!(view.source_revision, 2);
+        let source = view.source().text;
+        assert!(source.contains(r"\documentclass[12pt]{article}"));
+        assert!(source.contains(r"\usepackage[letterpaper,margin=1in]{geometry}"));
+    });
+
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            view.history_step(false, window, cx);
+            assert_eq!(view.history.document().settings.font_size, FontSize::Pt10);
+            view.history_step(false, window, cx);
+            assert_eq!(view.history.document().settings.template, Template::Compact);
+            view.history_step(true, window, cx);
+            view.history_step(true, window, cx);
+            assert_eq!(view.history.document().settings.template, Template::Article);
+            assert_eq!(view.history.document().settings.font_size, FontSize::Pt12);
+        });
+    });
+    assert!(cx.debug_bounds("document-settings").is_some());
+}
+
+#[gpui::test]
 fn sidebar_toggle_preserves_section_source(cx: &mut TestAppContext) {
     let data = tempfile::tempdir().unwrap();
     let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
@@ -1616,7 +1705,7 @@ fn narrow_window_keeps_both_panes_visible(cx: &mut TestAppContext) {
     drag_divider(&mut cx, "editor-pane", 2., 320.);
     assert_eq!(
         bounds(&mut cx, "sidebar-pane").size.width,
-        width - super::MIN_EDITOR_WIDTH - super::MIN_PREVIEW_WIDTH
+        width - super::RAIL_WIDTH - super::MIN_EDITOR_WIDTH - super::MIN_PREVIEW_WIDTH
     );
     assert_eq!(bounds(&mut cx, "preview-pane").right(), width);
 }

@@ -2,6 +2,16 @@
 
 **Phase 3 / v0.2.0 is ready for operator review.** This is a working-tree build based on `825a736`, not a new commit or tag. Launch with `cargo run --locked` and follow the [v0.2.0 review walkthrough](development.md#v020-review-walkthrough). The v0.3.0 gate remains closed.
 
+## Sidebar outline icon
+
+- The outline button uses Lucide `FileText`, included in GPUI Kit's default bundle. A regression test loads both configured rail icons from that bundle and checks that GPUI rasterizes each to a non-blank image.
+- On Apple Silicon macOS, formatting, `git diff --check`, strict Clippy, editor diagnostics, the locked build, **134 standard tests**, the opt-in installed catalog test, and **10 opt-in real-engine/export tests** passed. An eight-second launch smoke test initialized isolated SQLite state. No manual visual walkthrough or other platforms were tested.
+
+## Sidebar navigation and document settings
+
+- The icon rail stays visible when the resizable panel is collapsed. It switches between the section outline and the existing page preset and font size, shown as labeled dropdown rows. New/Open remain in the File menu; Details still edits author and custom preamble. There are no new settings or project schema changes.
+- On Apple Silicon macOS, formatting, `git diff --check`, strict Clippy, editor diagnostics, the locked build, **133 standard tests**, the opt-in installed catalog test, and **10 opt-in real-engine/export tests** passed. Headless GPUI tests covered panel switching without changing the open section, collapse/reopen, pane minimum widths, settings changes in generated LaTeX, and undo/redo. An eight-second launch smoke test initialized isolated SQLite state. No manual visual walkthrough, other platforms, or timing benchmark were run.
+
 ## Resizable sidebar
 
 - Drag the sidebar's right edge to resize it. Hiding and reopening the sidebar keeps its chosen width, and the editor–preview divider still adjusts those two panes independently. The sidebar is capped on narrow windows so both writing panes stay visible.
