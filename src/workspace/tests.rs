@@ -528,7 +528,7 @@ fn latex_completion_does_not_rewrap_the_source(cx: &mut TestAppContext) {
     let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
     make_blank_project(&workspace, &mut cx);
     // Put the final command just inside the editor's wrap boundary.
-    drag_divider(&mut cx, 2., -2.);
+    drag_divider(&mut cx, "preview-pane", 2., -2.);
     focus_body(&mut cx);
     let source = cx.update(|_, cx| workspace.read(cx).source_editor().clone());
     let text = r"This sentence ends with the LaTeX command prefix \tex";
@@ -1541,11 +1541,42 @@ fn assert_selected_source_matches_projection(
 fn dragging_the_divider_resizes_both_panes(cx: &mut TestAppContext) {
     let data = tempfile::tempdir().unwrap();
     let (_, mut cx) = open_workspace(cx, px(1200.), data.path());
+    let sidebar = bounds(&mut cx, "sidebar-pane");
     let editor = bounds(&mut cx, "editor-pane");
     let preview = bounds(&mut cx, "preview-pane");
-    drag_divider(&mut cx, -2., 96.);
+    drag_divider(&mut cx, "preview-pane", -2., 96.);
     assert!(bounds(&mut cx, "editor-pane").size.width > editor.size.width);
     assert!(bounds(&mut cx, "preview-pane").size.width < preview.size.width);
+    assert_eq!(bounds(&mut cx, "sidebar-pane"), sidebar);
+}
+
+#[gpui::test]
+fn dragging_the_sidebar_divider_resizes_the_tree_and_keeps_its_width_when_toggled(
+    cx: &mut TestAppContext,
+) {
+    let data = tempfile::tempdir().unwrap();
+    let (_, mut cx) = open_workspace(cx, px(1200.), data.path());
+    let initial = bounds(&mut cx, "sidebar-pane");
+    let row = bounds(&mut cx, "current-document");
+
+    drag_divider(&mut cx, "editor-pane", 2., 96.);
+    let wider = bounds(&mut cx, "sidebar-pane");
+    assert_eq!(wider.size.width, initial.size.width + px(96.));
+    assert_eq!(bounds(&mut cx, "editor-pane").left(), wider.right());
+    assert!(bounds(&mut cx, "current-document").size.width > row.size.width);
+
+    for _ in 0..2 {
+        let toggle = bounds(&mut cx, "sidebar-toggle");
+        cx.simulate_click(toggle.center(), Modifiers::default());
+    }
+    assert_eq!(bounds(&mut cx, "sidebar-pane"), wider);
+
+    drag_divider(&mut cx, "editor-pane", -2., -320.);
+    assert_eq!(
+        bounds(&mut cx, "sidebar-pane").size.width,
+        super::MIN_SIDEBAR_WIDTH
+    );
+    assert_eq!(bounds(&mut cx, "preview-pane").right(), px(1200.));
 }
 
 #[gpui::test]
@@ -1553,14 +1584,20 @@ fn narrow_window_keeps_both_panes_visible(cx: &mut TestAppContext) {
     let width = px(860.);
     let data = tempfile::tempdir().unwrap();
     let (_, mut cx) = open_workspace(cx, px(1200.), data.path());
+    drag_divider(&mut cx, "editor-pane", 2., 96.);
+    let wide_sidebar = bounds(&mut cx, "sidebar-pane").size.width;
     cx.simulate_resize(size(width, px(540.)));
     cx.run_until_parked();
-    drag_divider(&mut cx, 2., -320.);
+    assert!(bounds(&mut cx, "sidebar-pane").size.width < wide_sidebar);
+    assert_eq!(bounds(&mut cx, "preview-pane").right(), width);
+
+    drag_divider(&mut cx, "editor-pane", -2., -64.);
+    drag_divider(&mut cx, "preview-pane", 2., -320.);
     assert_eq!(
         bounds(&mut cx, "editor-pane").size.width,
         super::MIN_EDITOR_WIDTH
     );
-    drag_divider(&mut cx, -2., 400.);
+    drag_divider(&mut cx, "preview-pane", -2., 400.);
     assert_eq!(
         bounds(&mut cx, "preview-pane").size.width,
         super::MIN_PREVIEW_WIDTH
@@ -1575,6 +1612,13 @@ fn narrow_window_keeps_both_panes_visible(cx: &mut TestAppContext) {
         assert_eq!(editor.right(), preview.left());
         assert_eq!(preview.right(), width);
     }
+
+    drag_divider(&mut cx, "editor-pane", 2., 320.);
+    assert_eq!(
+        bounds(&mut cx, "sidebar-pane").size.width,
+        width - super::MIN_EDITOR_WIDTH - super::MIN_PREVIEW_WIDTH
+    );
+    assert_eq!(bounds(&mut cx, "preview-pane").right(), width);
 }
 
 #[gpui::test]
@@ -2011,10 +2055,10 @@ fn wait_for_timeout(
     }
 }
 
-fn drag_divider(cx: &mut VisualTestContext, from: f32, delta: f32) {
-    let preview = bounds(cx, "preview-pane");
-    let boundary = preview.left();
-    let y = preview.center().y;
+fn drag_divider(cx: &mut VisualTestContext, right_pane: &'static str, from: f32, delta: f32) {
+    let pane = bounds(cx, right_pane);
+    let boundary = pane.left();
+    let y = pane.center().y;
     let start = point(boundary + px(from), y);
     let end = point(boundary + px(delta), y);
     let modifiers = Modifiers::default();

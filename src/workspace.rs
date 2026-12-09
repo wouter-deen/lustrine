@@ -45,6 +45,8 @@ use crate::{
     preview::{self, Drawing, Frame, PreparedPage, Timing, Update},
 };
 
+const DEFAULT_SIDEBAR_WIDTH: Pixels = px(255.);
+const MIN_SIDEBAR_WIDTH: Pixels = px(160.);
 const MIN_EDITOR_WIDTH: Pixels = px(340.);
 const MIN_PREVIEW_WIDTH: Pixels = px(260.);
 
@@ -615,10 +617,15 @@ impl Workspace {
                 ),
         );
         div()
+            .debug_selector(|| "sidebar-pane".into())
             .relative()
-            .h_full()
-            .flex_shrink_0()
-            .child(Sidebar::<SidebarMenu>::new("documents-sidebar").collapsible(false))
+            .size_full()
+            .child(
+                Sidebar::<SidebarMenu>::new("documents-sidebar")
+                    .collapsible(false)
+                    .w_full()
+                    .border_0(),
+            )
             .child(
                 div()
                     .absolute()
@@ -941,7 +948,10 @@ impl Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let min_writing_width = MIN_EDITOR_WIDTH + MIN_PREVIEW_WIDTH;
+        let max_sidebar_width =
+            (window.viewport_size().width - min_writing_width).max(MIN_SIDEBAR_WIDTH);
         div()
             .size_full()
             .flex()
@@ -949,27 +959,35 @@ impl Render for Workspace {
             .overflow_hidden()
             .child(self.title_bar(cx))
             .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .when(self.sidebar_open, |row| row.child(self.sidebar(cx)))
-                    .child(
-                        div().flex_1().min_w_0().min_h_0().child(
-                            h_resizable("writing-split")
+                div().flex_1().min_h_0().child(
+                    h_resizable("workspace-split")
+                        .child(
+                            resizable_panel()
+                                .size(DEFAULT_SIDEBAR_WIDTH)
+                                .size_range(MIN_SIDEBAR_WIDTH..max_sidebar_width)
+                                .fixed()
+                                .visible(self.sidebar_open)
+                                .child(self.sidebar(cx)),
+                        )
+                        .child(
+                            resizable_panel()
+                                .size_range(min_writing_width..Pixels::MAX)
                                 .child(
-                                    resizable_panel()
-                                        .size(px(520.))
-                                        .size_range(MIN_EDITOR_WIDTH..Pixels::MAX)
-                                        .child(self.editor(cx)),
-                                )
-                                .child(
-                                    resizable_panel()
-                                        .size_range(MIN_PREVIEW_WIDTH..Pixels::MAX)
-                                        .child(self.preview(cx)),
+                                    h_resizable("writing-split")
+                                        .child(
+                                            resizable_panel()
+                                                .size(px(520.))
+                                                .size_range(MIN_EDITOR_WIDTH..Pixels::MAX)
+                                                .child(self.editor(cx)),
+                                        )
+                                        .child(
+                                            resizable_panel()
+                                                .size_range(MIN_PREVIEW_WIDTH..Pixels::MAX)
+                                                .child(self.preview(cx)),
+                                        ),
                                 ),
                         ),
-                    ),
+                ),
             )
             .child(
                 StatusBar::new()
