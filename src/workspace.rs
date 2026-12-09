@@ -4,14 +4,12 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 mod projects;
 mod sections;
-mod writing;
-mod writing_blocks;
+
 mod writing_ui;
 use projects::Projects;
 use sections::SectionTree;
 
 use writing_ui::WritingState;
-pub(crate) use writing_ui::bind_keys as bind_writing_keys;
 
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -24,6 +22,7 @@ use gpui_kit::{
         empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle},
         input::{InputEvent, TextareaState},
         label::Label,
+        menu::{DropdownMenu as _, PopupMenuItem},
         resizable::{h_resizable, resizable_panel},
         scroll::{ScrollableElement as _, ScrollbarAxis},
         sidebar::{Sidebar, SidebarMenu, SidebarToggleButton},
@@ -33,11 +32,11 @@ use gpui_kit::{
     },
     div, img,
     prelude::FluentBuilder as _,
-    px, relative, rgb, size,
+    px, rgb, size,
 };
 
 use crate::{
-    document::{BlockKind, Document, FontSize, History, Template},
+    document::{Document, FontSize, History, Template},
     engine::Source,
     preview::{self, Drawing, Frame, PreparedPage, Timing, Update},
 };
@@ -72,7 +71,7 @@ pub(crate) struct Workspace {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EditTarget {
     Body,
-    Title,
+
     Author,
     Preamble,
 }
@@ -80,7 +79,6 @@ enum EditTarget {
 impl EditTarget {
     fn label(self) -> &'static str {
         match self {
-            Self::Title => "Title",
             Self::Author => "Author",
             Self::Preamble => "Custom preamble (LaTeX)",
             Self::Body => "Document body",
@@ -89,7 +87,6 @@ impl EditTarget {
 
     fn text_mut(self, document: &mut Document) -> Option<&mut String> {
         match self {
-            Self::Title => Some(&mut document.title),
             Self::Author => Some(&mut document.author),
             Self::Preamble => Some(&mut document.preamble),
             Self::Body => None,
@@ -98,7 +95,6 @@ impl EditTarget {
 
     fn text(self, document: &Document) -> &str {
         match self {
-            Self::Title => &document.title,
             Self::Author => &document.author,
             Self::Preamble => &document.preamble,
             Self::Body => "",
@@ -119,7 +115,7 @@ impl Workspace {
     fn with_projects(projects: Projects, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let document = Document::example();
         let writing = WritingState::new(&document, window, cx);
-        let sections = SectionTree::new(&document, cx);
+        let sections = SectionTree::new(&document, window, cx);
         projects.refresh(window, cx);
         let flight = Rc::new(RefCell::new(None::<Compilation>));
         let stopping = Rc::new(RefCell::new(Vec::new()));
@@ -267,7 +263,7 @@ impl Workspace {
         self.trusted = false;
         self.trust_pending = false;
         self.history = History::new(document);
-        self.sections.sync(self.history.document(), cx);
+        self.sections = SectionTree::new(self.history.document(), window, cx);
         self.writing = WritingState::new(self.history.document(), window, cx);
         self.set_target(EditTarget::Body, false, window, cx);
     }
@@ -467,7 +463,114 @@ impl Workspace {
                             })),
                     ),
                 )
-                .child(Label::new("Lustrine")),
+                .child(Label::new("Lustrine"))
+                .child(div().flex_1())
+                .children(self.project_history(cx)),
+        )
+    }
+
+    fn project_history(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if self.projects.recents.is_empty() && self.projects.recoveries.is_empty() {
+            return None;
+        }
+        let weak = cx.entity().downgrade();
+        let recents: Vec<_> = self
+            .projects
+            .recents
+            .iter()
+            .map(|recent| (recent.path.clone(), recent.title.clone()))
+            .collect();
+        let recoveries = self.projects.recoveries.clone();
+        Some(
+            Button::new("project-history")
+                .debug_selector(|| "project-history".into())
+                .ghost()
+                .small()
+                .label("Project history")
+                .disabled(self.projects.edits_blocked())
+                .dropdown_menu(move |mut menu, window, cx| {
+                    if !recents.is_empty() {
+                        let recents = recents.clone();
+                        let weak = weak.clone();
+                        menu = menu.submenu("Recent projects", window, cx, move |menu, _, _| {
+                            recents.iter().fold(
+                                menu.scrollable(true).max_h(px(320.)),
+                                |menu, (path, title)| {
+                                    let path = path.clone();
+                                    let label = if title.trim().is_empty() {
+                                        path.file_stem()
+                                            .and_then(|name| name.to_str())
+                                            .unwrap_or("Untitled")
+                                    } else {
+                                        title
+                                    };
+                                    let workspace = weak.clone();
+                                    let label =
+                                        format!("{} — {}", short_label(label), path.display());
+                                    menu.item(PopupMenuItem::new(label).on_click(
+                                        move |_, window, cx| {
+                                            let _ = workspace.update(cx, |view, cx| {
+                                                view.open_recent(path.clone(), window, cx)
+                                            });
+                                        },
+                                    ))
+                                },
+                            )
+                        });
+                    }
+                    if !recoveries.is_empty() {
+                        let recoveries = recoveries.clone();
+                        let weak = weak.clone();
+                        menu =
+                            menu.submenu("Recovery drafts", window, cx, move |menu, window, cx| {
+                                recoveries.iter().fold(
+                                    menu.scrollable(true).max_h(px(320.)),
+                                    |menu, draft| {
+                                        let name = if draft.title.trim().is_empty() {
+                                            "Untitled"
+                                        } else {
+                                            &draft.title
+                                        };
+                                        let location = draft.path.as_ref().map_or_else(
+                                            || "Unsaved project".into(),
+                                            |path| path.display().to_string(),
+                                        );
+                                        let key = draft.id.simple().to_string();
+                                        let label = format!(
+                                            "{} · {} — {location}",
+                                            short_label(name),
+                                            &key[..8]
+                                        );
+                                        let workspace = weak.clone();
+                                        let id = draft.id;
+                                        menu.submenu(label, window, cx, move |menu, _, _| {
+                                            let open = workspace.clone();
+                                            let discard = workspace.clone();
+                                            menu.item(
+                                                PopupMenuItem::new("Open recovered copy").on_click(
+                                                    move |_, window, cx| {
+                                                        let _ = open.update(cx, |view, cx| {
+                                                            view.recover_document(id, window, cx)
+                                                        });
+                                                    },
+                                                ),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new("Discard draft…").on_click(
+                                                    move |_, window, cx| {
+                                                        let _ = discard.update(cx, |view, cx| {
+                                                            view.discard_recovery(id, window, cx)
+                                                        });
+                                                    },
+                                                ),
+                                            )
+                                        })
+                                    },
+                                )
+                            });
+                    }
+                    menu
+                }),
         )
     }
 
@@ -494,79 +597,6 @@ impl Workspace {
                         .on_click(cx.listener(|this, _, window, cx| this.open_project(window, cx))),
                 ),
         );
-        let mut contents = div().flex().flex_col().w_full().gap_1();
-        if !self.projects.recoveries.is_empty() {
-            contents = contents.child(Label::new("Recovery drafts"));
-            for (index, recovery) in self.projects.recoveries.iter().enumerate() {
-                let id = recovery.id;
-                let label = if recovery.title.trim().is_empty() {
-                    "Untitled"
-                } else {
-                    &recovery.title
-                };
-                let location = recovery
-                    .path
-                    .as_ref()
-                    .map_or_else(|| "Unsaved draft".into(), |path| path.display().to_string());
-                contents = contents.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .min_w_0()
-                        .gap_1()
-                        .child(
-                            Button::new(("recover", index))
-                                .ghost()
-                                .xsmall()
-                                .flex_1()
-                                .min_w_0()
-                                .label(short_label(label))
-                                .tooltip(location)
-                                .disabled(busy)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.recover_document(id, window, cx)
-                                })),
-                        )
-                        .child(
-                            Button::new(("discard", index))
-                                .ghost()
-                                .xsmall()
-                                .label("×")
-                                .tooltip("Discard recovery draft")
-                                .accessibility_label("Discard recovery draft")
-                                .disabled(busy)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.discard_recovery(id, window, cx)
-                                })),
-                        ),
-                );
-            }
-        }
-        if !self.projects.recents.is_empty() {
-            contents = contents.child(Label::new("Recent projects"));
-            for (index, recent) in self.projects.recents.iter().enumerate() {
-                let path = recent.path.clone();
-                let label = if recent.title.trim().is_empty() {
-                    path.file_stem()
-                        .and_then(|stem| stem.to_str())
-                        .unwrap_or("Untitled")
-                } else {
-                    &recent.title
-                };
-                contents = contents.child(
-                    Button::new(("recent", index))
-                        .ghost()
-                        .small()
-                        .w_full()
-                        .label(short_label(label))
-                        .tooltip(path.display().to_string())
-                        .disabled(busy)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_recent(path.clone(), window, cx)
-                        })),
-                );
-            }
-        }
         div()
             .relative()
             .h_full()
@@ -581,13 +611,12 @@ impl Workspace {
                     .gap_2()
                     .p_3()
                     .child(controls)
-                    .child(self.sections.render(self.history.document(), busy, cx))
-                    .when(
-                        !self.projects.recoveries.is_empty() || !self.projects.recents.is_empty(),
-                        |sidebar| {
-                            sidebar.child(contents.max_h(relative(0.35)).overflow_y_scrollbar())
-                        },
-                    ),
+                    .child(self.sections.render(
+                        self.history.document(),
+                        self.selected_section(),
+                        busy,
+                        cx,
+                    )),
             )
     }
 
@@ -659,7 +688,6 @@ impl Workspace {
         let settings = self.history.document().settings;
         let busy = self.projects.edits_blocked();
         let fields = [
-            ("title", "Title", EditTarget::Title),
             ("author", "Author", EditTarget::Author),
             ("preamble", "Preamble", EditTarget::Preamble),
         ];
@@ -931,19 +959,6 @@ impl Render for Workspace {
                     .left(self.projects.status(self.history.document()))
                     .right(self.preview_status()),
             )
-    }
-}
-
-fn block_label(kind: BlockKind) -> &'static str {
-    match kind {
-        BlockKind::Paragraph => "Paragraph",
-        BlockKind::Heading => "Section",
-        BlockKind::Subheading => "Subsection",
-        BlockKind::Subsubheading => "Subsubsection",
-        BlockKind::BulletItem => "Bullet list",
-        BlockKind::NumberedItem => "Numbered list",
-        BlockKind::Equation => "Display equation",
-        BlockKind::RawLatex => "Raw LaTeX",
     }
 }
 

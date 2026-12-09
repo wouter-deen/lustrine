@@ -6,9 +6,8 @@ use std::{
 };
 
 use gpui::{
-    AppContext as _, Bounds, Entity, EntityInputHandler as _, Focusable as _, Modifiers,
-    MouseButton, Pixels, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, WindowBounds,
-    WindowOptions, point, px, size,
+    AppContext as _, Bounds, Entity, Focusable as _, Modifiers, MouseButton, Pixels,
+    TestAppContext, VisualTestContext, WindowBounds, WindowOptions, point, px, size,
 };
 
 use super::{EditTarget, Projects, Workspace};
@@ -71,7 +70,7 @@ fn live_button_renders_two_pages_and_follows_an_edit(cx: &mut TestAppContext) {
     let document = bounds(&mut cx, "current-document");
     cx.simulate_click(document.center(), Modifiers::default());
     cx.update(|window, cx| {
-        let editor = workspace.read(cx).block_input(0).unwrap().clone();
+        let editor = workspace.read(cx).source_editor().clone();
         let value = editor.read(cx).value().to_string();
         let start = value.find("careful").expect("sample contains careful");
         editor.update(cx, |editor, cx| {
@@ -82,7 +81,13 @@ fn live_button_renders_two_pages_and_follows_an_edit(cx: &mut TestAppContext) {
     wait_for_frame(&workspace, &mut cx, 1);
     cx.update(|_, cx| {
         let view = workspace.read(cx);
-        assert!(view.history.document().blocks[0].text.contains("precise"));
+        assert!(
+            view.history
+                .document()
+                .section_source(None)
+                .unwrap()
+                .contains("precise")
+        );
         assert!(
             view.frame
                 .as_ref()
@@ -92,20 +97,25 @@ fn live_button_renders_two_pages_and_follows_an_edit(cx: &mut TestAppContext) {
                 .all(|page| matches!(page.drawing, crate::preview::Drawing::Native(_)))
         );
     });
-    cx.update(|_, cx| {
-        let editor = workspace.read(cx).block_input(0).unwrap().clone();
-        let value = editor.read(cx).value();
+    cx.update(|window, cx| {
+        let editor = workspace.read(cx).source_editor().clone();
+        let value = editor.read(cx).value().to_string();
         let start = value.find("precise").unwrap();
         editor.update(cx, |input, cx| {
-            input.set_selected_range(start..start + "precise".len(), cx)
+            input.set_selected_range(start..start + "precise".len(), cx);
+            input.replace(r"\textbf{precise}", window, cx);
         });
-        crate::workspace::bind_writing_keys(cx);
     });
-    cx.simulate_keystrokes(&primary_key("b"));
     wait_for_frame(&workspace, &mut cx, 2);
     cx.update(|_, cx| {
         let view = workspace.read(cx);
-        assert!(view.source().text.contains(r"\textbf{precise}"));
+        assert!(
+            view.history
+                .document()
+                .section_source(None)
+                .unwrap()
+                .contains(r"\textbf{precise}")
+        );
         assert!(
             view.frame
                 .as_ref()
@@ -177,7 +187,7 @@ fn make_blank_project(workspace: &Entity<Workspace>, cx: &mut VisualTestContext)
         assert_eq!(document.blocks.len(), 1);
         assert_eq!(document.blocks[0].kind, BlockKind::Paragraph);
         assert!(document.blocks[0].text.is_empty());
-        assert!(workspace.read(cx).body_value().is_empty());
+        assert_eq!(document.section_source(None), Some(String::new()));
     });
 }
 
@@ -206,16 +216,513 @@ fn redo_key() -> &'static str {
 }
 
 #[gpui::test]
-fn sidebar_document_focuses_the_first_editor_and_toggling_preserves_text(cx: &mut TestAppContext) {
+fn sidebar_adds_nested_sections_and_keeps_names_separate_from_source(cx: &mut TestAppContext) {
     let data = tempfile::tempdir().unwrap();
     let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
     make_blank_project(&workspace, &mut cx);
+
     let document = bounds(&mut cx, "current-document");
     cx.simulate_click(document.center(), Modifiers::default());
+    let pane = bounds(&mut cx, "section-source");
     cx.update(|window, cx| {
-        let editor = workspace.read(cx).block_input(0).unwrap().read(cx);
-        assert!(editor.focus_handle(cx).is_focused(window));
+        let source = workspace.read(cx).source_editor().read(cx);
+        assert!(source.focus_handle(cx).is_focused(window));
+        assert!(source.text_origin_offset().unwrap() > px(0.));
+        assert!(source.input_bounds().size.height > px(100.));
+        assert!(source.input_bounds().bottom() <= pane.bottom());
     });
+
+    let add = bounds(&mut cx, "add-section-child");
+    cx.simulate_click(add.center(), Modifiers::default());
+    cx.run_until_parked();
+    let first_section = cx.update(|window, cx| {
+        let view = workspace.read(cx);
+        let id = view.selected_section().expect("new section is selected");
+        assert!(
+            view.section_name_input()
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+        assert_eq!(view.history.document().blocks[0].kind, BlockKind::Heading);
+        id
+    });
+    cx.simulate_input("Methods");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let view = workspace.read(cx);
+        assert_eq!(view.history.document().blocks[0].text, "Methods");
+        assert!(
+            view.source_editor()
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+        assert_eq!(
+            view.history.document().section_source(Some(first_section)),
+            Some(String::new())
+        );
+    });
+    cx.simulate_input(r"\begin{equation}x^2 + y^2 = z^2\end{equation}");
+    cx.run_until_parked();
+
+    let heading = bounds(&mut cx, "outline-heading-0");
+    cx.simulate_click(heading.center(), Modifiers::default());
+    let add = bounds(&mut cx, "add-section-child");
+    cx.simulate_click(add.center(), Modifiers::default());
+    cx.run_until_parked();
+    let second_section = cx.update(|window, cx| {
+        let view = workspace.read(cx);
+        let id = view.selected_section().expect("new subsection is selected");
+        assert!(
+            view.section_name_input()
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+        id
+    });
+    cx.simulate_input("Procedure");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.simulate_input(r"\frac{a}{b}");
+    cx.run_until_parked();
+
+    let subsection = bounds(&mut cx, "outline-heading-2");
+    cx.simulate_click(subsection.center(), Modifiers::default());
+    let add = bounds(&mut cx, "add-section-child");
+    cx.simulate_click(add.center(), Modifiers::default());
+    cx.run_until_parked();
+    let third_section = cx.update(|window, cx| {
+        let view = workspace.read(cx);
+        let id = view
+            .selected_section()
+            .expect("new subsubsection is selected");
+        assert!(
+            view.section_name_input()
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+        id
+    });
+    cx.simulate_input("Details");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.simulate_input(r"\text{deep body}");
+    cx.run_until_parked();
+
+    let deep_source = cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        assert_eq!(view.selected_section(), Some(third_section));
+        view.history
+            .document()
+            .section_source(Some(third_section))
+            .unwrap()
+    });
+    let name = bounds(&mut cx, "section-name");
+    cx.simulate_click(name.center(), Modifiers::default());
+    cx.simulate_keystrokes(&primary_key("a"));
+    cx.simulate_input("Fine detail");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+
+    cx.update(|window, cx| {
+        let view = workspace.read(cx);
+        let document = view.history.document();
+        assert_eq!(view.selected_section(), Some(third_section));
+        assert_eq!(document.blocks[0].text, "Methods");
+        assert_eq!(document.blocks[0].kind, BlockKind::Heading);
+        assert_eq!(document.blocks[1].kind, BlockKind::RawLatex);
+        assert_eq!(
+            document.blocks[1].text,
+            r"\begin{equation}x^2 + y^2 = z^2\end{equation}"
+        );
+        assert_eq!(document.blocks[2].text, "Procedure");
+        assert_eq!(document.blocks[2].kind, BlockKind::Subheading);
+        assert_eq!(document.blocks[3].kind, BlockKind::RawLatex);
+        assert_eq!(document.blocks[3].text, r"\frac{a}{b}");
+        assert_eq!(document.blocks[4].text, "Fine detail");
+        assert_eq!(document.blocks[4].kind, BlockKind::Subsubheading);
+        assert_eq!(
+            document.section_source(Some(third_section)),
+            Some(deep_source)
+        );
+        assert!(
+            view.source_editor()
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+        assert_eq!(view.source_editor().read(cx).value(), r"\text{deep body}");
+    });
+    assert_ne!(first_section, second_section);
+    assert_ne!(second_section, third_section);
+}
+
+#[gpui::test]
+fn section_editor_projects_only_root_and_immediate_heading_bodies(cx: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
+    let mut document = Document::new();
+    document.blocks = vec![
+        Block {
+            text: "Root front matter".into(),
+            ..Block::new(BlockKind::Paragraph)
+        },
+        Block {
+            text: "Methods".into(),
+            ..Block::new(BlockKind::Heading)
+        },
+        Block {
+            text: "Methods direct body".into(),
+            marks: vec![Mark {
+                range: 8..14,
+                style: TextStyle::Bold,
+            }],
+            ..Block::new(BlockKind::Paragraph)
+        },
+        Block {
+            text: r"\int_0^1 x\,dx".into(),
+            ..Block::new(BlockKind::Equation)
+        },
+        Block {
+            text: "Procedure".into(),
+            ..Block::new(BlockKind::Subheading)
+        },
+        Block {
+            text: r"x^2 + y^2".into(),
+            ..Block::new(BlockKind::Equation)
+        },
+        Block {
+            text: "Details".into(),
+            ..Block::new(BlockKind::Subsubheading)
+        },
+        Block {
+            text: r"\label{deep-only}".into(),
+            ..Block::new(BlockKind::RawLatex)
+        },
+        Block {
+            text: "Limitations".into(),
+            ..Block::new(BlockKind::Subheading)
+        },
+        Block {
+            text: r"\label{sibling-only}".into(),
+            ..Block::new(BlockKind::RawLatex)
+        },
+        Block {
+            text: "Results".into(),
+            ..Block::new(BlockKind::Heading)
+        },
+        Block {
+            text: "Results body".into(),
+            ..Block::new(BlockKind::Paragraph)
+        },
+    ];
+    let original = document.clone();
+    let methods = document.blocks[1].id;
+    let procedure = document.blocks[4].id;
+    let details = document.blocks[6].id;
+    let limitations = document.blocks[8].id;
+    let results = document.blocks[10].id;
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| view.replace_document(document, window, cx))
+    });
+
+    let root = bounds(&mut cx, "current-document");
+    cx.simulate_click(root.center(), Modifiers::default());
+    let root_source = assert_selected_source_matches_projection(&workspace, &mut cx, None);
+    assert_eq!(root_source, "Root front matter");
+    assert!(!root_source.contains("Methods"));
+    assert!(!root_source.contains(r"\section*"));
+
+    let methods_entry = bounds(&mut cx, "outline-heading-1");
+    cx.simulate_click(methods_entry.center(), Modifiers::default());
+    let methods_source =
+        assert_selected_source_matches_projection(&workspace, &mut cx, Some(methods));
+    assert!(methods_source.contains(r"\textbf{direct}"));
+    assert!(methods_source.contains(r"\["));
+    assert!(methods_source.contains(r"\int_0^1 x\,dx"));
+    assert!(!methods_source.contains("Procedure"));
+    assert!(!methods_source.contains("deep-only"));
+    assert!(!methods_source.contains("sibling-only"));
+    assert!(!methods_source.contains(r"\section*"));
+
+    let procedure_entry = bounds(&mut cx, "outline-heading-4");
+    cx.simulate_click(procedure_entry.center(), Modifiers::default());
+    let procedure_source =
+        assert_selected_source_matches_projection(&workspace, &mut cx, Some(procedure));
+    assert!(procedure_source.contains(r"x^2 + y^2"));
+    assert!(!procedure_source.contains("Details"));
+    assert!(!procedure_source.contains("deep-only"));
+    assert!(!procedure_source.contains("sibling-only"));
+    assert!(!procedure_source.contains(r"\subsection*"));
+
+    let details_entry = bounds(&mut cx, "outline-heading-6");
+    cx.simulate_click(details_entry.center(), Modifiers::default());
+    let details_source =
+        assert_selected_source_matches_projection(&workspace, &mut cx, Some(details));
+    assert_eq!(details_source, r"\label{deep-only}");
+    assert!(!details_source.contains("sibling-only"));
+
+    let limitations_entry = bounds(&mut cx, "outline-heading-8");
+    cx.simulate_click(limitations_entry.center(), Modifiers::default());
+    let sibling_source =
+        assert_selected_source_matches_projection(&workspace, &mut cx, Some(limitations));
+    assert_eq!(sibling_source, r"\label{sibling-only}");
+    assert!(!sibling_source.contains("Results"));
+
+    let results_entry = bounds(&mut cx, "outline-heading-10");
+    cx.simulate_click(results_entry.center(), Modifiers::default());
+    let results_source =
+        assert_selected_source_matches_projection(&workspace, &mut cx, Some(results));
+    assert_eq!(results_source, "Results body");
+
+    cx.update(|_, cx| assert_eq!(*workspace.read(cx).history.document(), original));
+}
+
+#[gpui::test]
+fn section_switch_commits_queued_source_and_name_to_the_outgoing_section(cx: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
+    let mut document = Document::new();
+    let heading = Block {
+        text: "Methods".into(),
+        ..Block::new(BlockKind::Heading)
+    };
+    let section = heading.id;
+    document.blocks.push(heading);
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| view.replace_document(document, window, cx))
+    });
+    cx.update(|window, cx| {
+        let source = workspace.read(cx).source_editor().clone();
+        let title = workspace.read(cx).section_name_input().clone();
+        source.update(cx, |editor, cx| editor.replace("Root preface", window, cx));
+        title.update(cx, |input, cx| input.replace("Root title", window, cx));
+        workspace.update(cx, |view, cx| {
+            view.jump_to_section(Some(section), window, cx)
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        assert_eq!(view.selected_section(), Some(section));
+        assert!(view.source_editor().read(cx).value().is_empty());
+        assert_eq!(view.section_name_input().read(cx).value(), "Methods");
+        assert_eq!(
+            view.history.document().section_source(None).as_deref(),
+            Some("Root preface")
+        );
+        assert_eq!(view.history.document().title, "Root title");
+    });
+}
+
+#[gpui::test]
+fn folding_the_tree_does_not_close_the_selected_source(cx: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
+    let heading = bounds(&mut cx, "outline-heading-4");
+    cx.simulate_click(heading.center(), Modifiers::default());
+    let (selected, editor) = cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        (
+            view.selected_section().unwrap(),
+            view.source_editor().clone(),
+        )
+    });
+    let disclosure = bounds(&mut cx, "section-disclosure-0");
+    cx.simulate_click(disclosure.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("outline-heading-4").is_none());
+    cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        assert_eq!(view.selected_section(), Some(selected));
+        assert_eq!(view.source_editor(), &editor);
+    });
+}
+
+#[gpui::test]
+fn source_names_and_section_creation_share_keyboard_undo_redo(cx: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
+    make_blank_project(&workspace, &mut cx);
+    focus_body(&mut cx);
+    cx.simulate_input("front");
+
+    let add = bounds(&mut cx, "add-section-child");
+    cx.simulate_click(add.center(), Modifiers::default());
+    cx.run_until_parked();
+    let section = cx.update(|_, cx| workspace.read(cx).selected_section().unwrap());
+    cx.simulate_input("Methods");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.simulate_input(r"x^2 + y^2");
+    cx.run_until_parked();
+
+    cx.update(|_, cx| {
+        let document = workspace.read(cx).history.document();
+        assert_eq!(document.section_source(None), Some("front".into()));
+        assert_eq!(
+            document.section_source(Some(section)),
+            Some(r"x^2 + y^2".into())
+        );
+        assert_eq!(
+            document
+                .blocks
+                .iter()
+                .find(|block| block.id == section)
+                .unwrap()
+                .text,
+            "Methods"
+        );
+    });
+
+    cx.simulate_keystrokes(&primary_key("z"));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let document = workspace.read(cx).history.document();
+        assert_eq!(document.section_source(None), Some("front".into()));
+        assert_eq!(document.section_source(Some(section)), Some(String::new()));
+        assert_eq!(
+            document
+                .blocks
+                .iter()
+                .find(|block| block.id == section)
+                .unwrap()
+                .text,
+            "Methods"
+        );
+    });
+    cx.simulate_keystrokes(&primary_key("z"));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let document = workspace.read(cx).history.document();
+        assert!(
+            document
+                .blocks
+                .iter()
+                .find(|block| block.id == section)
+                .unwrap()
+                .text
+                .is_empty()
+        );
+    });
+    cx.simulate_keystrokes(&primary_key("z"));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let document = workspace.read(cx).history.document();
+        assert!(!document.blocks.iter().any(|block| block.id == section));
+        assert_eq!(document.section_source(None), Some("front".into()));
+    });
+
+    cx.simulate_keystrokes(redo_key());
+    cx.simulate_keystrokes(redo_key());
+    cx.simulate_keystrokes(redo_key());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let document = workspace.read(cx).history.document();
+        assert_eq!(document.section_source(None), Some("front".into()));
+        assert_eq!(
+            document.section_source(Some(section)),
+            Some(r"x^2 + y^2".into())
+        );
+        assert_eq!(
+            document
+                .blocks
+                .iter()
+                .find(|block| block.id == section)
+                .unwrap()
+                .text,
+            "Methods"
+        );
+    });
+}
+
+#[gpui::test]
+fn native_editor_handles_unicode_selection_and_clipboard_within_one_section(
+    cx: &mut TestAppContext,
+) {
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
+    make_blank_project(&workspace, &mut cx);
+    focus_body(&mut cx);
+    cx.simulate_input("aé🦀b");
+    let editor = cx.update(|_, cx| workspace.read(cx).source_editor().clone());
+    cx.update(|_, cx| editor.update(cx, |input, cx| input.set_selected_range(1..7, cx)));
+
+    cx.simulate_keystrokes(&primary_key("c"));
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("é🦀")
+    );
+    cx.simulate_keystrokes(&primary_key("x"));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert_eq!(
+            workspace.read(cx).history.document().section_source(None),
+            Some("ab".into())
+        );
+        assert_eq!(editor.read(cx).selected_range(), 1..1);
+    });
+    cx.simulate_keystrokes(&primary_key("v"));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert_eq!(
+            workspace.read(cx).history.document().section_source(None),
+            Some("aé🦀b".into())
+        );
+        assert_eq!(editor.read(cx).cursor(), "aé🦀".len());
+    });
+    cx.simulate_keystrokes("right backspace");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert_eq!(
+            workspace.read(cx).history.document().section_source(None),
+            Some("aé🦀".into())
+        );
+        assert_eq!(editor.read(cx).cursor(), "aé🦀".len());
+    });
+}
+
+#[gpui::test]
+fn sidebar_omits_block_dropdown_recents_and_recovery_drafts(cx: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
+    cx.update(|_, cx| {
+        workspace.update(cx, |view, cx| {
+            view.projects.recents = vec![storage::Recent {
+                path: data.path().join("Recent.lus"),
+                title: "Recent project".into(),
+            }];
+            view.projects.recoveries = vec![storage::Recovery {
+                id: uuid::Uuid::new_v4(),
+                path: None,
+                title: "Recovery draft".into(),
+            }];
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+
+    assert!(bounds(&mut cx, "current-document").size.width > px(0.));
+    assert!(bounds(&mut cx, "add-section-child").size.width > px(0.));
+    assert!(bounds(&mut cx, "project-history").size.width > px(0.));
+    assert!(cx.debug_bounds("block-type").is_none());
+    assert!(cx.debug_bounds("recent-0").is_none());
+    assert!(cx.debug_bounds("recover-0").is_none());
+    assert!(cx.debug_bounds("discard-0").is_none());
+}
+
+#[gpui::test]
+fn sidebar_toggle_preserves_section_source(cx: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
+    make_blank_project(&workspace, &mut cx);
+    focus_body(&mut cx);
     cx.simulate_input("Coverage text");
 
     let toggle = bounds(&mut cx, "sidebar-toggle");
@@ -223,640 +730,36 @@ fn sidebar_document_focuses_the_first_editor_and_toggling_preserves_text(cx: &mu
     cx.simulate_click(toggle.center(), Modifiers::default());
     cx.update(|_, cx| assert!(!workspace.read(cx).sidebar_open));
     let toggle = bounds(&mut cx, "sidebar-toggle");
-    assert!(toggle.center().x < px(600.));
     cx.simulate_click(toggle.center(), Modifiers::default());
     cx.update(|_, cx| {
-        let workspace = workspace.read(cx);
-        assert!(workspace.sidebar_open);
-        assert_eq!(workspace.body_value(), "Coverage text");
-        assert_eq!(workspace.history.document().blocks[0].text, "Coverage text");
-    });
-}
-
-#[gpui::test]
-fn native_block_editors_are_independent_and_stacked_in_document_order(cx: &mut TestAppContext) {
-    let data = tempfile::tempdir().unwrap();
-    let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
-    let mut document = Document::new();
-    document.blocks[0].text = "first block".into();
-    document.blocks.push(Block::new(BlockKind::Paragraph));
-    cx.update(|window, cx| {
-        workspace.update(cx, |view, cx| {
-            view.replace_document(document.clone(), window, cx)
-        })
-    });
-    cx.run_until_parked();
-
-    let first_card = bounds(&mut cx, "writing-block-0");
-    let first_label = bounds(&mut cx, "writing-block-label-0");
-    let first_editor_bounds = bounds(&mut cx, "writing-block-editor-0");
-    let second_card = bounds(&mut cx, "writing-block-1");
-    let second_label = bounds(&mut cx, "writing-block-label-1");
-    let second_editor_bounds = bounds(&mut cx, "writing-block-editor-1");
-    assert!(first_card.bottom() <= second_card.top());
-    assert!(first_label.top() >= first_card.top());
-    assert!(first_label.bottom() <= first_editor_bounds.top());
-    assert!(first_editor_bounds.top() >= first_card.top());
-    assert!(second_label.top() >= second_card.top());
-    assert!(second_label.bottom() <= second_editor_bounds.top());
-    assert!(second_editor_bounds.top() >= second_card.top());
-
-    cx.update(|_, cx| {
         let view = workspace.read(cx);
-        assert_ne!(view.block_input(0), view.block_input(1));
-    });
-    cx.simulate_click(second_editor_bounds.center(), Modifiers::default());
-    cx.simulate_input("second only");
-    cx.run_until_parked();
-    cx.update(|_, cx| {
-        let blocks = &workspace.read(cx).history.document().blocks;
-        assert_eq!(blocks[0].text, "first block");
-        assert_eq!(blocks[1].text, "second only");
-    });
-}
-
-#[gpui::test]
-fn sidebar_adds_and_navigates_nested_sections_under_the_document(cx: &mut TestAppContext) {
-    let data = tempfile::tempdir().unwrap();
-    let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
-    make_blank_project(&workspace, &mut cx);
-    for (index, name) in ["Methods", "Procedure", "Materials"]
-        .into_iter()
-        .enumerate()
-    {
-        let add = bounds(&mut cx, "add-section-child");
-        cx.simulate_click(add.center(), Modifiers::default());
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            let editor = workspace.read(cx).block_input(index).unwrap().read(cx);
-            assert!(editor.focus_handle(cx).is_focused(window));
-        });
-        cx.simulate_input(name);
-        cx.run_until_parked();
-    }
-    let section = bounds(&mut cx, "section-label-1");
-    let subsection = bounds(&mut cx, "section-label-2");
-    let subsubsection = bounds(&mut cx, "section-label-3");
-    assert!(section.left() < subsection.left() && subsection.left() < subsubsection.left());
-    assert!(section.top() < subsection.top() && subsection.top() < subsubsection.top());
-    let root = bounds(&mut cx, "current-document");
-    cx.simulate_click(root.center(), Modifiers::default());
-    let add = bounds(&mut cx, "add-section-child");
-    cx.simulate_click(add.center(), Modifiers::default());
-    cx.simulate_input("Results");
-    cx.run_until_parked();
-    let sibling = bounds(&mut cx, "section-label-4");
-    assert_eq!(sibling.left(), section.left());
-    cx.update(|_, cx| {
-        let document = workspace.read(cx).history.document();
+        assert!(view.sidebar_open);
         assert_eq!(
-            document
-                .blocks
-                .iter()
-                .map(|block| (block.kind, block.text.as_str()))
-                .collect::<Vec<_>>(),
-            [
-                (BlockKind::Heading, "Methods"),
-                (BlockKind::Subheading, "Procedure"),
-                (BlockKind::Subsubheading, "Materials"),
-                (BlockKind::Heading, "Results"),
-            ]
+            view.history.document().section_source(None),
+            Some("Coverage text".into())
         );
-    });
-    let subsubsection = bounds(&mut cx, "section-label-3");
-    cx.simulate_click(subsubsection.center(), Modifiers::default());
-    cx.update(|window, cx| {
-        assert!(
-            workspace
-                .read(cx)
-                .block_input(2)
-                .unwrap()
-                .read(cx)
-                .focus_handle(cx)
-                .is_focused(window)
-        )
+        assert_eq!(view.source_editor().read(cx).value(), "Coverage text");
     });
 }
 
-#[gpui::test]
-fn block_list_scrollbar_stays_in_the_viewport_and_the_editors_have_gutters(
-    cx: &mut TestAppContext,
-) {
-    let data = tempfile::tempdir().unwrap();
-    let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
-    let mut document = Document::new();
-    document.blocks = (0..20)
-        .map(|index| Block {
-            text: format!("Block {}", index + 1),
-            ..Block::new(BlockKind::Paragraph)
-        })
-        .collect();
+fn assert_selected_source_matches_projection(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    section: Option<uuid::Uuid>,
+) -> String {
     cx.update(|window, cx| {
-        workspace.update(cx, |view, cx| view.replace_document(document, window, cx))
-    });
-    let toggle = bounds(&mut cx, "sidebar-toggle");
-    cx.simulate_click(toggle.center(), Modifiers::default());
-    cx.run_until_parked();
-    let viewport = bounds(&mut cx, "writing-viewport");
-    assert_eq!(viewport, bounds(&mut cx, "scrollbar-overlay"));
-    let card = bounds(&mut cx, "writing-block-0");
-    cx.update(|_, cx| {
-        assert!(
-            workspace
-                .read(cx)
-                .block_input(0)
-                .unwrap()
-                .read(cx)
-                .text_origin_offset()
-                .unwrap()
-                > px(0.)
-        )
-    });
-    cx.simulate_event(ScrollEvent {
-        position: point(viewport.left() + px(4.), viewport.center().y),
-        delta: ScrollDelta::Lines(point(0., -3.)),
-        ..Default::default()
-    });
-    cx.run_until_parked();
-    assert_eq!(viewport, bounds(&mut cx, "scrollbar-overlay"));
-    assert!(bounds(&mut cx, "writing-block-0").top() < card.top());
-}
-
-#[gpui::test]
-fn a_wrapped_block_grows_before_the_next_card(cx: &mut TestAppContext) {
-    let data = tempfile::tempdir().unwrap();
-    let (workspace, mut cx) = open_workspace(cx, px(1000.), data.path());
-    let mut document = Document::new();
-    document.blocks[0].text = "First".into();
-    document.blocks.push(Block {
-        text: "Following heading".into(),
-        ..Block::new(BlockKind::Heading)
-    });
-    cx.update(|window, cx| {
-        workspace.update(cx, |view, cx| view.replace_document(document, window, cx))
-    });
-    let before = bounds(&mut cx, "writing-block-1").top();
-    focus_body(&mut cx);
-    let first = cx.update(|_, cx| workspace.read(cx).block_input(0).unwrap().clone());
-    cx.update(|window, cx| {
-        first.update(cx, |input, cx| {
-            input.replace("wrapped writing across the card ".repeat(12), window, cx)
-        })
-    });
-    cx.run_until_parked();
-    let first_box = bounds(&mut cx, "writing-block-0");
-    let following = bounds(&mut cx, "writing-block-1");
-    assert!(following.top() > before);
-    assert!(first_box.bottom() <= following.top());
-    cx.update(|_, cx| assert!(first.read(cx).display_map().display_row_count() > 1));
-}
-
-#[gpui::test]
-fn body_keyboard_selection_clipboard_and_unicode_editing_follow_the_projection(
-    cx: &mut TestAppContext,
-) {
-    let data = tempfile::tempdir().unwrap();
-    let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
-    make_blank_project(&workspace, &mut cx);
-    focus_body(&mut cx);
-
-    cx.simulate_input("alpha");
-    cx.simulate_keystrokes("enter");
-    cx.simulate_input("beta");
-    cx.simulate_keystrokes("enter");
-    cx.simulate_input("gamma");
-    cx.run_until_parked();
-
-    let first_editor = cx.update(|_, cx| workspace.read(cx).block_input(0).unwrap().clone());
-    cx.update(|window, cx| {
-        first_editor.update(cx, |input, cx| {
-            input.set_selected_range(2..2, cx);
-            input.focus(window, cx);
-        });
-    });
-    cx.simulate_keystrokes(
-        "shift-right shift-right shift-right shift-right shift-right shift-right",
-    );
-    cx.update(|_, cx| assert_eq!(workspace.read(cx).body_selection(cx), 2..8));
-
-    cx.simulate_keystrokes(&primary_key("c"));
-    assert_eq!(
-        cx.read_from_clipboard()
-            .and_then(|item| item.text())
-            .as_deref(),
-        Some("pha\nbe")
-    );
-    cx.simulate_keystrokes(&primary_key("x"));
-    cx.run_until_parked();
-    cx.update(|_, cx| {
-        let document = workspace.read(cx).history.document();
-        assert_eq!(
-            document
-                .blocks
-                .iter()
-                .map(|block| block.text.as_str())
-                .collect::<Vec<_>>(),
-            ["alta", "gamma"]
-        );
-        assert_eq!(workspace.read(cx).body_selection(cx), 2..2);
-    });
-    cx.simulate_keystrokes(&primary_key("v"));
-    cx.run_until_parked();
-    cx.update(|_, cx| {
-        let document = workspace.read(cx).history.document();
-        assert_eq!(
-            document
-                .blocks
-                .iter()
-                .map(|block| block.text.as_str())
-                .collect::<Vec<_>>(),
-            ["alpha", "beta", "gamma"]
-        );
-    });
-
-    make_blank_project(&workspace, &mut cx);
-    focus_body(&mut cx);
-    cx.simulate_input("aé🦀b");
-    let editor = cx.update(|_, cx| workspace.read(cx).block_input(0).unwrap().clone());
-    cx.update(|_, cx| {
-        editor.update(cx, |input, cx| input.set_selected_range(1..1, cx));
-    });
-    cx.simulate_keystrokes("right");
-    cx.update(|_, cx| assert_eq!(editor.read(cx).cursor(), "aé".len()));
-    cx.simulate_keystrokes("right");
-    cx.update(|_, cx| assert_eq!(editor.read(cx).cursor(), "aé🦀".len()));
-    cx.simulate_keystrokes("backspace");
-    cx.run_until_parked();
-    cx.update(|_, cx| {
-        assert_eq!(workspace.read(cx).history.document().blocks[0].text, "aéb");
-        assert_eq!(editor.read(cx).cursor(), "aé".len());
-    });
-    cx.simulate_keystrokes("delete");
-    cx.run_until_parked();
-    cx.update(|_, cx| {
-        assert_eq!(workspace.read(cx).history.document().blocks[0].text, "aé");
-        assert_eq!(editor.read(cx).cursor(), "aé".len());
-    });
-}
-
-#[gpui::test]
-fn slash_commands_and_bold_shortcut_update_structured_writing(cx: &mut TestAppContext) {
-    let data = tempfile::tempdir().unwrap();
-    let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
-    make_blank_project(&workspace, &mut cx);
-    focus_body(&mut cx);
-    cx.simulate_input("/");
-    cx.simulate_keystrokes("down enter");
-    cx.run_until_parked();
-    cx.update(|_, cx| {
-        let document = workspace.read(cx).history.document();
-        assert_eq!(document.blocks[0].kind, BlockKind::Heading);
-        assert!(document.blocks[0].text.is_empty());
-    });
-
-    make_blank_project(&workspace, &mut cx);
-    focus_body(&mut cx);
-    cx.simulate_input("bold me");
-    let editor = cx.update(|_, cx| workspace.read(cx).block_input(0).unwrap().clone());
-    cx.update(|_, cx| {
-        editor.update(cx, |input, cx| input.set_selected_range(0..4, cx));
-        crate::workspace::bind_writing_keys(cx);
-    });
-    cx.simulate_keystrokes(&primary_key("b"));
-    cx.run_until_parked();
-    cx.update(|_, cx| {
-        let block = &workspace.read(cx).history.document().blocks[0];
-        assert_eq!(block.text, "bold me");
-        assert_eq!(block.marks.len(), 1);
-        assert_eq!(block.marks[0].range, 0..4);
-        assert_eq!(block.marks[0].style, TextStyle::Bold);
-        assert_eq!(editor.read(cx).selected_range(), 0..4);
-    });
-}
-
-#[gpui::test]
-fn writing_and_structural_edits_share_keyboard_undo_redo(cx: &mut TestAppContext) {
-    let data = tempfile::tempdir().unwrap();
-    let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
-    make_blank_project(&workspace, &mut cx);
-    focus_body(&mut cx);
-    cx.simulate_input("draft");
-    cx.run_until_parked();
-
-    cx.update(|window, cx| {
-        workspace.update(cx, |view, cx| {
-            view.add_block(BlockKind::Equation, window, cx)
-        });
-    });
-    let equation_editor = cx.update(|_, cx| workspace.read(cx).block_input(1).unwrap().clone());
-    cx.update(|_, cx| {
-        let document = workspace.read(cx).history.document();
-        assert_eq!(document.blocks.len(), 2);
-        assert_eq!(document.blocks[0].text, "draft");
-        assert_eq!(document.blocks[1].kind, BlockKind::Equation);
-        assert!(document.blocks[1].text.is_empty());
-        assert_eq!(equation_editor.read(cx).selected_range(), 0..0);
-    });
-
-    cx.simulate_keystrokes(&primary_key("z"));
-    cx.run_until_parked();
-    cx.update(|_, cx| {
-        let document = workspace.read(cx).history.document();
-        assert_eq!(document.blocks.len(), 1);
-        assert_eq!(document.blocks[0].text, "draft");
-        assert_eq!(workspace.read(cx).body_selection(cx), 5..5);
-    });
-    cx.simulate_keystrokes(&primary_key("z"));
-    cx.run_until_parked();
-    cx.update(|_, cx| {
-        let document = workspace.read(cx).history.document();
-        assert_eq!(document.blocks.len(), 1);
-        assert!(document.blocks[0].text.is_empty());
-        assert_eq!(workspace.read(cx).body_selection(cx), 0..0);
-    });
-
-    cx.simulate_keystrokes(redo_key());
-    cx.run_until_parked();
-    cx.update(|_, cx| {
-        let document = workspace.read(cx).history.document();
-        assert_eq!(document.blocks[0].text, "draft");
-        assert_eq!(workspace.read(cx).body_selection(cx), 5..5);
-    });
-    cx.simulate_keystrokes(redo_key());
-    cx.run_until_parked();
-    cx.update(|_, cx| {
-        let document = workspace.read(cx).history.document();
-        assert_eq!(document.blocks.len(), 2);
-        assert_eq!(document.blocks[1].kind, BlockKind::Equation);
-        assert_eq!(
-            workspace.read(cx).block_input(1).unwrap().read(cx).cursor(),
-            0
-        );
-    });
-}
-
-#[gpui::test]
-fn typing_runs_group_while_heading_moves_keep_identity_and_outline_navigation(
-    cx: &mut TestAppContext,
-) {
-    let data = tempfile::tempdir().unwrap();
-    let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
-    make_blank_project(&workspace, &mut cx);
-    focus_body(&mut cx);
-    for key in ["a", "b", "c"] {
-        cx.simulate_input(key);
-    }
-    cx.simulate_keystrokes(&primary_key("z"));
-    cx.update(|_, cx| {
-        assert!(
-            workspace.read(cx).history.document().blocks[0]
-                .text
-                .is_empty()
-        )
-    });
-    cx.simulate_keystrokes(redo_key());
-    cx.simulate_keystrokes("enter");
-    cx.simulate_input("/");
-    let heading_command = bounds(&mut cx, "slash-command-1");
-    cx.simulate_click(heading_command.center(), Modifiers::default());
-    cx.simulate_input("Section");
-    let (heading, heading_editor) = cx.update(|_, cx| {
-        crate::workspace::bind_writing_keys(cx);
         let view = workspace.read(cx);
-        assert_eq!(view.history.document().blocks[1].kind, BlockKind::Heading);
-        assert_eq!(view.history.document().blocks[1].text, "Section");
-        (
-            view.history.document().blocks[1].id,
-            view.block_input(1).unwrap().clone(),
-        )
-    });
-    cx.simulate_keystrokes("alt-shift-up");
-    cx.update(|_, cx| {
-        let blocks = &workspace.read(cx).history.document().blocks;
-        assert_eq!(blocks[0].id, heading);
-        assert_eq!(blocks[0].text, "Section");
-        assert_eq!(blocks[1].text, "abc");
-        assert_eq!(heading_editor.read(cx).cursor(), "Section".len());
-    });
-    let entry = bounds(&mut cx, "outline-heading-0");
-    cx.simulate_click(entry.center(), Modifiers::default());
-    cx.update(|window, cx| {
-        assert_eq!(heading_editor.read(cx).selected_range(), 0..0);
-        assert!(heading_editor.read(cx).focus_handle(cx).is_focused(window));
-    });
-}
-
-#[gpui::test]
-fn composing_unicode_preserves_untouched_semantic_blocks(cx: &mut TestAppContext) {
-    let data = tempfile::tempdir().unwrap();
-    let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
-    let mut document = Document::new();
-    document.blocks[0].text = "aaaa".into();
-    document.blocks.extend([
-        Block {
-            text: "A section".into(),
-            marks: vec![Mark {
-                range: 2..9,
-                style: TextStyle::Italic,
-            }],
-            ..Block::new(BlockKind::Heading)
-        },
-        Block {
-            text: "x^2".into(),
-            ..Block::new(BlockKind::Equation)
-        },
-    ]);
-    cx.update(|window, cx| {
-        workspace.update(cx, |view, cx| {
-            view.replace_document(document.clone(), window, cx)
-        })
-    });
-    focus_body(&mut cx);
-    let editor = cx.update(|_, cx| workspace.read(cx).block_input(0).unwrap().clone());
-    cx.update(|_, cx| editor.update(cx, |input, cx| input.set_selected_range(1..1, cx)));
-    cx.update(|window, cx| {
-        editor.update(cx, |input, cx| {
-            input.replace_and_mark_text_in_range(None, "a", None, window, cx);
-        })
-    });
-    cx.update(|_, cx| assert_eq!(*workspace.read(cx).history.document(), document));
-    cx.update(|window, cx| {
-        editor.update(cx, |input, cx| {
-            input.replace_text_in_range(None, "あ", window, cx);
-        })
-    });
-    cx.update(|_, cx| {
-        let current = workspace.read(cx).history.document();
-        assert_eq!(current.blocks[0].text, "aあaaa");
-        assert_eq!(current.blocks[1..], document.blocks[1..]);
-        assert_eq!(editor.read(cx).cursor(), "aあ".len());
-    });
-    cx.simulate_keystrokes(&primary_key("z"));
-    cx.update(|_, cx| {
-        assert_eq!(*workspace.read(cx).history.document(), document);
-        assert_eq!(editor.read(cx).selected_range(), 1..1);
-    });
-}
-
-#[gpui::test]
-fn replacing_all_blocks_with_prose_does_not_preserve_raw_latex_trust(cx: &mut TestAppContext) {
-    let data = tempfile::tempdir().unwrap();
-    let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
-    let mut document = Document::new();
-    document.blocks[0].text = "para".into();
-    document.blocks.push(Block {
-        text: "x".into(),
-        ..Block::new(BlockKind::RawLatex)
-    });
-    cx.update(|window, cx| {
-        workspace.update(cx, |view, cx| {
-            view.replace_document(document.clone(), window, cx)
-        })
-    });
-    focus_body(&mut cx);
-    // Native Editor composition is local to one block. Exercise the former
-    // whole-body trust boundary through cross-editor select-all and paste.
-    cx.simulate_keystrokes(&primary_key("a"));
-    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-        "para\n\\emph{new}".to_string(),
-    ));
-    cx.simulate_keystrokes(&primary_key("v"));
-    cx.run_until_parked();
-    cx.update(|_, cx| {
-        let view = workspace.read(cx);
-        assert_eq!(view.history.document().blocks[1].kind, BlockKind::Paragraph);
-        assert_eq!(view.history.document().blocks[1].text, r"\emph{new}");
-        assert_eq!(view.body_value(), "para\n\\emph{new}");
-        assert!(view.source().text.contains(r"\textbackslash{}emph\{new\}"));
-    });
-}
-
-#[gpui::test]
-fn ime_replacing_a_cross_card_selection_keeps_new_prose_escaped(cx: &mut TestAppContext) {
-    let data = tempfile::tempdir().unwrap();
-    let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
-    let mut document = Document::new();
-    document.blocks[0].text = "para".into();
-    document.blocks.push(Block {
-        text: "x".into(),
-        ..Block::new(BlockKind::RawLatex)
-    });
-    cx.update(|window, cx| {
-        workspace.update(cx, |view, cx| {
-            view.replace_document(document.clone(), window, cx)
-        })
-    });
-    focus_body(&mut cx);
-    cx.simulate_keystrokes(&primary_key("a"));
-    let editor = cx.update(|_, cx| workspace.read(cx).block_input(1).unwrap().clone());
-    cx.update(|window, cx| {
-        editor.update(cx, |input, cx| {
-            input.replace_and_mark_text_in_range(None, "x", None, window, cx)
-        })
-    });
-    cx.update(|_, cx| assert_eq!(*workspace.read(cx).history.document(), document));
-    cx.update(|window, cx| {
-        editor.update(cx, |input, cx| {
-            input.replace_text_in_range(None, r"\emph{new}", window, cx)
-        })
-    });
-    cx.update(|_, cx| {
-        let view = workspace.read(cx);
-        assert_eq!(view.history.document().blocks.len(), 1);
-        assert_eq!(view.history.document().blocks[0].kind, BlockKind::Paragraph);
-        assert!(view.source().text.contains(r"\textbackslash{}emph\{new\}"));
-    });
-}
-
-#[gpui::test]
-fn oversized_paste_leaves_the_document_and_selection_unchanged(cx: &mut TestAppContext) {
-    let data = tempfile::tempdir().unwrap();
-    let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
-    make_blank_project(&workspace, &mut cx);
-    focus_body(&mut cx);
-    cx.simulate_input("keep this");
-    cx.simulate_keystrokes(&primary_key("a"));
-    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-        "\n".repeat(crate::document::MAX_BLOCKS),
-    ));
-    cx.simulate_keystrokes(&primary_key("v"));
-    cx.run_until_parked();
-    cx.update(|_, cx| {
-        assert_eq!(
-            workspace.read(cx).history.document().blocks[0].text,
-            "keep this"
-        );
-        assert_eq!(workspace.read(cx).body_selection(cx), 0..9);
-        assert!(
-            workspace
-                .read(cx)
-                .projects
-                .notice
-                .as_deref()
-                .is_some_and(|notice| notice.contains("4,096 lines"))
-        );
-    });
-}
-
-#[gpui::test]
-fn writing_does_not_join_prose_and_equations(cx: &mut TestAppContext) {
-    let data = tempfile::tempdir().unwrap();
-    let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
-    let mut document = Document::new();
-    document.blocks[0].text = "Prose".into();
-    document.blocks.push(Block {
-        text: "x^2".into(),
-        ..Block::new(BlockKind::Equation)
-    });
-    cx.update(|window, cx| {
-        workspace.update(cx, |view, cx| {
-            view.replace_document(document.clone(), window, cx)
-        })
-    });
-    let equation_editor = cx.update(|_, cx| workspace.read(cx).block_input(1).unwrap().clone());
-    cx.update(|_, cx| equation_editor.update(cx, |input, cx| input.set_selected_range(0..0, cx)));
-    let equation_bounds = bounds(&mut cx, "writing-block-editor-1");
-    cx.simulate_click(equation_bounds.center(), Modifiers::default());
-    cx.update(|_, cx| equation_editor.update(cx, |input, cx| input.set_selected_range(0..0, cx)));
-    cx.simulate_keystrokes("backspace");
-    cx.update(|_, cx| {
-        let view = workspace.read(cx);
-        assert_eq!(*view.history.document(), document);
-        assert!(!view.history.can_undo());
-        assert_eq!(view.body_value(), "Prose\nx^2");
-        assert_eq!(equation_editor.read(cx).value(), "x^2");
-        assert_eq!(equation_editor.read(cx).selected_range(), 0..0);
-    });
-}
-
-#[gpui::test]
-fn undo_restores_caret_and_reversed_selection_instead_of_deleted_range(cx: &mut TestAppContext) {
-    let data = tempfile::tempdir().unwrap();
-    let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
-    make_blank_project(&workspace, &mut cx);
-    focus_body(&mut cx);
-    cx.simulate_input("ab");
-    cx.simulate_keystrokes("backspace");
-    cx.simulate_keystrokes(&primary_key("z"));
-    let editor = cx.update(|_, cx| workspace.read(cx).block_input(0).unwrap().clone());
-    cx.update(|_, cx| {
-        assert_eq!(editor.read(cx).value(), "ab");
-        assert_eq!(editor.read(cx).selected_range(), 2..2);
-    });
-    cx.simulate_keystrokes(redo_key());
-    cx.update(|_, cx| assert_eq!(editor.read(cx).selected_range(), 1..1));
-    cx.update(|_, cx| {
-        editor.update(cx, |input, cx| {
-            input.set_selected_range_with_direction(0..1, true, cx)
-        })
-    });
-    cx.simulate_input("z");
-    cx.simulate_keystrokes(&primary_key("z"));
-    cx.update(|_, cx| {
-        assert_eq!(editor.read(cx).value(), "a");
-        assert_eq!(editor.read(cx).selected_range(), 0..1);
-        assert!(editor.read(cx).is_selection_reversed());
-    });
+        assert_eq!(view.selected_section(), section);
+        let expected = view
+            .history
+            .document()
+            .section_source(section)
+            .expect("selected section has a projected source body");
+        let editor = view.source_editor().read(cx);
+        assert_eq!(editor.value(), expected);
+        assert!(editor.focus_handle(cx).is_focused(window));
+        expected
+    })
 }
 
 #[gpui::test]
@@ -980,7 +883,7 @@ fn save_shortcut_keeps_the_editor_live_during_a_pending_write(app: &mut TestAppC
     let document = bounds(&mut cx, "current-document");
     cx.simulate_click(document.center(), Modifiers::default());
     cx.simulate_input("Saved snapshot");
-    let editor = cx.update(|_, cx| workspace.read(cx).block_input(0).unwrap().clone());
+    let editor = cx.update(|_, cx| workspace.read(cx).source_editor().clone());
 
     let lock = std::fs::File::open(&projects).unwrap();
     lock.lock().unwrap();
@@ -997,11 +900,11 @@ fn save_shortcut_keeps_the_editor_live_during_a_pending_write(app: &mut TestAppC
     cx.simulate_input(" plus later edits");
     cx.update(|window, cx| {
         let view = workspace.read(cx);
-        assert_eq!(view.block_input(0), Some(&editor));
+        assert_eq!(view.source_editor(), &editor);
         assert!(editor.read(cx).focus_handle(cx).is_focused(window));
         assert_eq!(
-            view.history.document().blocks[0].text,
-            "Saved snapshot plus later edits"
+            view.history.document().section_source(None).as_deref(),
+            Some("Saved snapshot plus later edits")
         );
     });
     assert_eq!(storage::load_project(&path).unwrap(), original);
@@ -1010,17 +913,24 @@ fn save_shortcut_keeps_the_editor_live_during_a_pending_write(app: &mut TestAppC
 
     wait_for_file_idle(&workspace, &mut cx);
     assert_eq!(
-        storage::load_project(&path).unwrap().blocks[0].text,
-        "Saved snapshot"
+        storage::load_project(&path)
+            .unwrap()
+            .section_source(None)
+            .as_deref(),
+        Some("Saved snapshot")
     );
     cx.update(|window, cx| {
         let view = workspace.read(cx);
-        assert_eq!(*view.history.document(), original);
+        assert_eq!(
+            view.history.document().section_source(None),
+            Some(String::new())
+        );
+        assert_eq!(view.history.document().blocks[0].kind, BlockKind::RawLatex);
         assert_eq!(
             view.projects.status(view.history.document()),
             "Unsaved changes"
         );
-        assert_eq!(view.block_input(0), Some(&editor));
+        assert_eq!(view.source_editor(), &editor);
         assert!(editor.read(cx).focus_handle(cx).is_focused(window));
     });
     app.background_executor
@@ -1035,7 +945,7 @@ fn save_shortcut_keeps_the_editor_live_during_a_pending_write(app: &mut TestAppC
     assert!(warnings.is_empty());
     assert_eq!(entries.len(), 1);
     let (recovered, location) = recovery.load_recovery(entries[0].id).unwrap();
-    assert_eq!(recovered.blocks[0].text, "");
+    assert_eq!(recovered.section_source(None), Some(String::new()));
     assert_eq!(location, Some(path.canonicalize().unwrap()));
 }
 
@@ -1044,23 +954,26 @@ fn structured_changes_undo_redo_and_reopen_from_a_named_project(app: &mut TestAp
     app.background_executor.allow_parking();
     let data = tempfile::tempdir().unwrap();
     let (workspace, mut cx) = open_workspace(app, px(1200.), data.path());
+    make_blank_project(&workspace, &mut cx);
     let before = cx.update(|_, cx| workspace.read(cx).history.document().clone());
     cx.update(|window, cx| {
-        workspace.update(cx, |view, cx| {
-            view.add_block(BlockKind::Equation, window, cx)
-        })
-    });
-    cx.update(|window, cx| {
-        let editor = workspace.read(cx).block_input(1).unwrap().clone();
-        assert_eq!(editor.read(cx).cursor(), 0);
+        let editor = workspace.read(cx).source_editor().clone();
         editor.update(cx, |editor, cx| editor.replace(r"x^2 + 1", window, cx));
     });
+    let after_source = cx.update(|_, cx| workspace.read(cx).history.document().clone());
+    assert_eq!(after_source.section_source(None), Some(r"x^2 + 1".into()));
+    cx.update(|_, cx| {
+        workspace.update(cx, |view, cx| {
+            assert!(view.edit(|document| document.title = "Round Trip".into(), cx));
+        })
+    });
     let after = cx.update(|_, cx| workspace.read(cx).history.document().clone());
-    assert_eq!(after.blocks[1].text, r"x^2 + 1");
+    assert_eq!(after.blocks[0].kind, BlockKind::RawLatex);
+    assert_eq!(after.section_source(None), Some(r"x^2 + 1".into()));
     cx.update(|window, cx| {
         workspace.update(cx, |view, cx| {
             view.history_step(false, window, cx);
-            assert!(view.history.document().blocks[1].text.is_empty());
+            assert_eq!(*view.history.document(), after_source);
             view.history_step(false, window, cx);
             assert_eq!(*view.history.document(), before);
             view.history_step(true, window, cx);

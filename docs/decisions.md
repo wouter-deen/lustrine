@@ -2,11 +2,11 @@
 
 ## Keep one native desktop binary
 
-Use GPUI Kit's components for standard UI, including sidebar and toggle, window chrome, split panels, native Editor cards and notices. Use a custom canvas for positioned preview painting, not for the writing editor. Keep the document model independent of GPUI so generation, validation and editing history can be tested without a window.
+Use GPUI Kit's components for standard UI, including the sidebar, window chrome, split panels, the native code editor, and notices. Use a custom canvas for positioned preview painting, not for the writing editor. Follow system appearance at launch and when it changes, with Kit's default theme. Keep the document model independent of GPUI so generation, validation and editing can be tested without a window.
 
 ## Keep the portable document separate from local state
 
-Store semantic content, inline marks, and UUIDs in a single versioned JSON `.lus` file. Generated TeX and rendered pages are derived output, not project data. v0.2 writes project and recovery schema v2, reads project v0/v1 and recovery v1, and leaves the existing SQLite database unchanged. Existing `.lustrine` paths remain supported. Use SQLite for machine-local project history and separate atomic snapshots for recovery. Recovery is not a named save: opening a snapshot produces an unnamed copy so it cannot silently replace the original. Require a new path for first save, Save As, and export rather than interpreting a picker selection as permission to overwrite.
+Keep the single portable, versioned JSON `.lus` project format at schema v2; generated TeX and rendered pages are derived output, not separate project files. Existing semantic content projects into the LaTeX editor view but is not rewritten merely by opening or saving an untouched project. On source edit, persist the edited body using the existing RawLatex blocks; section titles remain escaped. v0.2 reads project v0/v1 and recovery v1, leaves the existing SQLite database unchanged, and continues supporting existing `.lustrine` paths. Use SQLite for machine-local project history and separate atomic snapshots for recovery. Recovery is not a named save: opening a snapshot produces an unnamed copy so it cannot silently replace the original. Require a new path for first save, Save As, and export rather than interpreting a picker selection as permission to overwrite.
 
 ## Keep typesetting explicit and export independent
 
@@ -14,9 +14,9 @@ Use the pinned rtex 0.0.9 subprocess protocol rather than linking its unstable R
 
 Opening or recovering a project never runs its TeX. Starting preview for a new, opened, or recovered project requires in-memory confirmation; PDF export asks independently every time. The built-in sample still needs **Start live**, but is initially trusted. Shell-escape restrictions and temporary directories do not constitute a sandbox.
 
-## Give each semantic block its own native editor card
+## Edit the selected section as LaTeX
 
-Render every semantic block in its own GPUI Kit Editor card, stacked in document order with an always-visible type label or list marker. Bound long cards to 20 display rows with internal scrolling. A shared semantic projection maps UTF-8 edits to document blocks and supports boundary navigation, keyboard selection with Shift+arrows and select-all, plain-text paste/copy, and common grouped undo. Mouse dragging selects within a card; use the keyboard to select across cards. Rich-text clipboard interchange is not supported. Keep paragraphs, heading levels, list items, inline marks, and trusted equation/raw-LaTeX blocks semantic through editing and generation, with editor state local to the workspace. Native project save/recovery and live preview remain unchanged.
+Use one native GPUI Kit code editor with line numbers. Its source is precisely the immediate body of the selected section: not the section title, nested children, or siblings. The document root is the leading content before the first section. Type LaTeX directly; do not interpose block cards, a block-type dropdown, or slash commands. Keep the nested section tree and its add-section, add-subsection, and add-subsubsection actions in the sidebar. Creating a section focuses a separate one-line name field; Enter moves focus to the new source. Keep Details, and put project history (recents and recovery when available) in the title bar. Preview and export continue operating on the whole document, with their existing trust prompts.
 
 ## Pin GPUI Kit 0.11.0 for stable Rust
 

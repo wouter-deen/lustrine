@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::fmt::{self, Write as _};
 use std::mem;
@@ -281,10 +282,11 @@ impl Document {
     }
 
     /// Returns the immediate body of a heading, or the front matter before the
-    /// first heading when `section` is `None`. An unknown heading has no body.
+    /// first heading when `section` is `None`. Returns `None` for a non-heading
+    /// or missing ID, and an empty string for a section without body source.
     pub(crate) fn section_source(&self, section: Option<Uuid>) -> Option<String> {
         let range = self.section_body_range(section)?;
-        Some(project_section_body(&self.blocks[range]))
+        Some(project_section_body(&self.blocks[range]).into_owned())
     }
 
     /// Changes only the selected body, keeping its first block ID when possible.
@@ -294,23 +296,15 @@ impl Document {
             return false;
         };
         let body = &self.blocks[range.clone()];
-        let unchanged = match body {
-            [block] if block.kind == BlockKind::RawLatex => block.text == source,
-            _ => project_section_body(body) == source,
-        };
-        if unchanged {
+        if project_section_body(body) == source {
             return false;
         }
-        let mut block = match body.first() {
-            Some(first) => Block {
-                id: first.id,
-                kind: BlockKind::RawLatex,
-                text: String::new(),
-                marks: Vec::new(),
-            },
-            None => Block::new(BlockKind::RawLatex),
+        let block = Block {
+            id: body.first().map_or_else(Uuid::new_v4, |block| block.id),
+            kind: BlockKind::RawLatex,
+            text: source,
+            marks: Vec::new(),
         };
-        block.text = source;
         self.blocks.splice(range, [block]);
         true
     }
@@ -414,11 +408,11 @@ fn is_section_heading(kind: BlockKind) -> bool {
     )
 }
 
-fn project_section_body(blocks: &[Block]) -> String {
-    if let [block] = blocks
-        && block.kind == BlockKind::RawLatex
-    {
-        return block.text.clone();
+fn project_section_body(blocks: &[Block]) -> Cow<'_, str> {
+    match blocks {
+        [] => return Cow::Borrowed(""),
+        [block] if block.kind == BlockKind::RawLatex => return Cow::Borrowed(&block.text),
+        _ => {}
     }
     let mut source = String::new();
     let mut out = Output {
@@ -429,7 +423,7 @@ fn project_section_body(blocks: &[Block]) -> String {
         // Drop only the emitter's final separator, not any user-authored whitespace.
         source.truncate(source.len() - BLOCK_SEPARATOR.len());
     }
-    source
+    Cow::Owned(source)
 }
 
 const BLOCK_SEPARATOR: &str = "\n\n";
@@ -455,16 +449,12 @@ fn write_blocks(
             };
             let group_start = out.len;
             writeln!(out, "\\begin{{{environment}}}")?;
-            for item_index in index..end {
-                let item = &blocks[item_index];
-                let start = if item_index == index {
-                    group_start
-                } else {
-                    out.len
-                };
+            let group = &blocks[index..end];
+            for (offset, item) in group.iter().enumerate() {
+                let start = if offset == 0 { group_start } else { out.len };
                 out.write_str("\\item ")?;
                 write_marked_plain(out, &item.text, &item.marks)?;
-                let is_last = item_index + 1 == end;
+                let is_last = offset + 1 == group.len();
                 if is_last {
                     write!(out, "\n\\end{{{environment}}}")?;
                 }
@@ -1111,6 +1101,165 @@ mod tests {
             assert!(generated.source.is_char_boundary(mapping.range.start));
             assert!(generated.source.is_char_boundary(mapping.range.end));
         }
+    }
+
+    #[test]
+    fn section_source_projects_legacy_blocks_without_converting_them() {
+        use BlockKind::*;
+
+        let mut document = Document::new();
+        document.title = "Not front matter source".into();
+        document.blocks = [
+            (Paragraph, "  \t"),
+            (Paragraph, "  Café & tea\n"),
+            (BulletItem, "#1"),
+            (BulletItem, "#2"),
+            (NumberedItem, "A_B"),
+            (NumberedItem, "C"),
+            (Equation, r"x_1 = \frac{1}{2}"),
+            (RawLatex, "\\smallskip\n% keep the trailing newline\n"),
+            (Paragraph, "  "),
+            (Heading, "Next"),
+        ]
+        .map(|(kind, text)| Block {
+            text: text.into(),
+            ..Block::new(kind)
+        })
+        .to_vec();
+        document.blocks[1].marks.push(Mark {
+            range: 2..7,
+            style: TextStyle::Bold,
+        });
+        document.validate().unwrap();
+        let before = document.clone();
+        let source = document.section_source(None).unwrap();
+        assert_eq!(
+            source,
+            concat!(
+                "\\textbf{Café} \\& tea\n\n",
+                "\\begin{itemize}\n\\item \\#1\n\\item \\#2\n\\end{itemize}\n\n",
+                "\\begin{enumerate}\n\\item A\\_B\n\\item C\n\\end{enumerate}\n\n",
+                "\\[\nx_1 = \\frac{1}{2}\n\\]\n\n",
+                "\\smallskip\n% keep the trailing newline\n",
+            ),
+        );
+        let generated = document.generate();
+        assert_eq!(
+            source,
+            generated.source[generated.blocks[1].range.start..generated.blocks[7].range.end],
+        );
+        assert!(!document.replace_section_source(None, source));
+        assert_eq!(document, before);
+        assert_eq!(document.generate(), generated);
+    }
+
+    #[test]
+    fn section_body_edits_leave_heading_names_children_and_siblings_intact() {
+        use BlockKind::*;
+
+        let mut document = Document::new();
+        document.blocks = [
+            (Paragraph, "Front & matter"),
+            (Heading, "Same & name"),
+            (Paragraph, "First"),
+            (Equation, "x^2"),
+            (Subheading, ""),
+            (Paragraph, "Child"),
+            (Subsubheading, "Grandchild"),
+            (Paragraph, "Grandchild body"),
+            (Heading, "Same & name"),
+            (Paragraph, "Sibling"),
+        ]
+        .map(|(kind, text)| Block {
+            text: text.into(),
+            ..Block::new(kind)
+        })
+        .to_vec();
+        document.blocks[1].marks.push(Mark {
+            range: 0..4,
+            style: TextStyle::Italic,
+        });
+        let before = document.blocks.clone();
+        let (heading, child, grandchild, sibling) =
+            (before[1].id, before[4].id, before[6].id, before[8].id);
+        for (section, expected) in [
+            (None, r"Front \& matter"),
+            (Some(heading), "First\n\n\\[\nx^2\n\\]"),
+            (Some(child), "Child"),
+            (Some(grandchild), "Grandchild body"),
+            (Some(sibling), "Sibling"),
+        ] {
+            assert_eq!(document.section_source(section).as_deref(), Some(expected));
+        }
+        for invalid in [document.id, before[2].id] {
+            assert_eq!(document.section_source(Some(invalid)), None);
+            assert!(!document.replace_section_source(Some(invalid), "Ignored".into()));
+        }
+
+        let edited = r"\emph{Edited body}";
+        assert!(document.replace_section_source(Some(heading), edited.into()));
+        assert_eq!(&document.blocks[..2], &before[..2]);
+        assert_eq!(&document.blocks[3..], &before[4..]);
+        let body = &document.blocks[2];
+        assert_eq!(body.id, before[2].id);
+        assert_eq!(body.kind, RawLatex);
+        assert!(body.marks.is_empty());
+
+        document.blocks[1].text = "Renamed #1".into();
+        assert_eq!(
+            document.section_source(Some(heading)).as_deref(),
+            Some(edited)
+        );
+        let generated = document.generate();
+        assert_eq!(
+            &generated.source[generated.blocks[1].range.clone()],
+            r"\section*{\textit{Rena}med \#1}",
+        );
+        assert_eq!(&generated.source[generated.blocks[2].range.clone()], edited);
+    }
+
+    #[test]
+    fn raw_section_source_round_trips_exactly_with_stable_body_ids() {
+        let mut document = Document::new();
+        let root_body = document.blocks[0].id;
+        let heading = Block::new(BlockKind::Heading);
+        let section = Some(heading.id);
+        document.blocks.push(heading);
+        for section in [None, section] {
+            assert_eq!(document.section_source(section).as_deref(), Some(""));
+            assert!(!document.replace_section_source(section, String::new()));
+        }
+
+        let raw_math = "\t\\begin{align}\r\nα &= 1\r\n\\end{align}\n\n";
+        assert!(document.replace_section_source(None, raw_math.into()));
+        assert_eq!(document.blocks[0].id, root_body);
+        assert_eq!(document.blocks[0].kind, BlockKind::RawLatex);
+        assert!(document.replace_section_source(section, raw_math.into()));
+        let section_body = document.blocks[2].id;
+        assert_ne!(section_body, root_body);
+        assert_ne!(Some(section_body), section);
+        document.validate().unwrap();
+        let json = serde_json::to_string(&document).unwrap();
+        let mut reopened: Document = serde_json::from_str(&json).unwrap();
+        assert_eq!(reopened, document);
+        assert_eq!(reopened.section_source(None).as_deref(), Some(raw_math));
+        let generated = reopened.generate();
+        assert!(
+            generated
+                .source
+                .contains("\\usepackage{amsmath}\n\\usepackage{unicode-math}")
+        );
+        assert_eq!(
+            &generated.source[generated.blocks[2].range.clone()],
+            raw_math
+        );
+        assert_eq!(reopened.section_source(section).as_deref(), Some(raw_math));
+        assert!(!reopened.replace_section_source(section, raw_math.into()));
+        assert!(reopened.replace_section_source(section, String::new()));
+        assert_eq!(reopened.section_source(section).as_deref(), Some(""));
+        assert!(!reopened.replace_section_source(section, String::new()));
+        assert_eq!(reopened.blocks[2].id, section_body);
+        assert_eq!(reopened.blocks[2].kind, BlockKind::RawLatex);
     }
 
     #[test]

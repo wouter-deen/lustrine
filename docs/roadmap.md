@@ -4,19 +4,18 @@ The operator approved **v0.0.3 — Real-time Preview**, authorized **Phase 2** f
 
 ## v0.2.0 — Writing Experience (current release)
 
-Phase 3 presents every semantic block in its own native GPUI Kit Editor card, stacked in document order with an always-visible type label or list marker. Long blocks are bounded to 20 display rows and scroll internally. The scope includes paragraphs, headings, ordered and unordered lists, inline bold/italic/code, Unicode editing, toolbar and slash commands, a document outline, block insertion/deletion/reordering, contextual shortcuts, and common grouped undo/redo. One shared semantic projection supports boundary navigation, keyboard selection with Shift+arrows and select-all, and plain-text paste/copy. Mouse dragging selects within a card; use the keyboard to select across cards. Rich-text clipboard interchange is not supported. The existing Details metadata/settings, display-equation and raw-LaTeX blocks, native project save/recovery, and live preview remain available. Projects write schema v2 while reading v0/v1; recovery reads v1 snapshots; the SQLite database is unchanged. Existing `.lustrine` names remain supported.
+Phase 3 provides one native GPUI Kit code editor with line numbers. It shows the immediate body of the selected section as LaTeX, excluding that section's title, children, and siblings; the root source is the leading content before the first section. Users type LaTeX directly, without block cards, block-type dropdowns, or slash commands. A nested sidebar provides the section tree and actions to add a section, subsection, or subsubsection. A new item is named in a separate one-line field; Enter focuses its source. The sidebar is limited to the tree and New/Open actions. Details remains available, while Project history in the title bar provides recents and recovery when entries exist. The app follows system appearance at launch and on change, using Kit's default theme.
 
-Rich-text interchange with other applications is not promised. Advanced equation workflows, templates, themes, view modes, and human-readable diagnostics are outside v0.2.0 and remain at the v0.3.0 gate. Use the [v0.2.0 review walkthrough](development.md#v020-review-walkthrough) and [development checks](development.md#checks); actual verification belongs in [Status](status.md).
+The single portable `.lus` schema v2 continues. Existing semantic content projects into the LaTeX view without rewriting until that source is edited; edits use existing RawLatex blocks and section titles remain escaped, preserving untouched projects. Preview and export continue to operate on the whole document and retain trust prompts. Existing `.lustrine` paths, recovery, and SQLite behavior remain supported. Advanced equation workflows, templates, view modes, and human-readable diagnostics remain at the v0.3.0 gate. Use the [v0.2.0 review walkthrough](development.md#v020-review-walkthrough) and [development checks](development.md#checks); actual verification belongs in [Status](status.md).
 
 ### v0.2.0 exit criteria
 
-- Every semantic block appears in its own native GPUI Kit Editor card, stacked in document order with a persistent type label or list marker; long cards are limited to 20 display rows with internal scrolling.
-- The shared semantic projection supports block-boundary navigation, Shift+arrows and select-all keyboard selection, plain-text paste/copy, and common grouped undo/redo. Mouse dragging selects within a card; use the keyboard to select across cards.
-- Toolbar type changes, **Block** actions, slash command Up/Down/Enter/Escape, Cmd+B/I, Cmd+Shift+C, and Option+Shift+Up/Down behave consistently with the document model.
-- Formatting, lists, and bounded undo remain coherent. The sidebar tree follows heading levels and adds sections, subsections, and subsubsections under the selected parent. Stock Kit editors show line numbers; card heights and scrollbars follow their viewports.
-- Details metadata/settings and existing equation/raw-LaTeX blocks remain available; trusted TeX boundaries are not silently treated as prose.
-- v2 project and recovery writes reopen correctly; v0/v1 project and v1 recovery reads remain supported, including legacy `.lustrine` paths, without changing SQLite.
-- New/opened/recovered document preview retains its trust confirmation; PDF export retains its independent warning.
+- One native GPUI Kit code editor with line numbers shows only the selected section's immediate body as LaTeX; root selection shows leading content before the first section.
+- The nested sidebar adds section/subsection/subsubsection entries. Creation focuses a separate one-line name field, and Enter focuses the new source. The sidebar contains only the tree and New/Open actions; Project history in the title bar exposes recents and recovery when present.
+- The app follows system appearance at launch and on change with Kit's default theme; Details remains available.
+- Existing semantic projects display as projected LaTeX and are not rewritten until source edit. Edited source persists through existing RawLatex blocks, section titles remain escaped, and untouched projects remain preserved.
+- The single `.lus` schema v2 remains portable; v0/v1 project and v1 recovery reads, v2 writes, legacy `.lustrine` paths, recovery behavior, and unchanged SQLite remain supported.
+- Whole-document preview and export retain their trust prompts.
 
 Passing checks does not approve v0.3.0.
 

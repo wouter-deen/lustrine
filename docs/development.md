@@ -33,7 +33,7 @@ The first run for a TeX installation can take several seconds while LuaTeX index
 
 ### Local state for review
 
-On macOS, recents and recovery live under `~/Library/Application Support/Lustrine/` in `state.sqlite3` and `recovery/`, respectively. Set `LUSTRINE_DATA_DIR` to a separate writable directory for a clean review without changing your usual recents or drafts. Reuse that directory across launches when checking recovery. New `.lus` files go wherever you choose in the save picker. Open an existing `.lustrine` file as before; **Save** preserves its path, and **Save As…** writes a `.lus` copy.
+On macOS, project history (recents and recovery) lives under `~/Library/Application Support/Lustrine/` in `state.sqlite3` and `recovery/`, respectively. Open **Project history** from the title bar when entries exist. Set `LUSTRINE_DATA_DIR` to a separate writable directory for a clean review without changing your usual recents or drafts. Reuse that directory across launches when checking recovery. New `.lus` files go wherever you choose in the save picker. Open an existing `.lustrine` file as before; **Save** preserves its path, and **Save As…** writes a `.lus` copy.
 
 ## Checks
 
@@ -47,13 +47,13 @@ cargo build --locked
 cargo run --locked
 ```
 
-The standard tests cover model and writing-edit paths, including Unicode/selection/clipboard handling, slash formatting, and shared undo/redo, as well as schema migration, atomic/no-clobber writes, recovery, named save/reopen, and stale preview event rejection without external TeX tools. With rtex, TeX Live, and Ghostscript configured, run the real-engine opt-in suite:
+The standard test suite covers document, storage, and preview behavior without requiring external TeX tools. With rtex, TeX Live, and Ghostscript configured, run the real-engine opt-in suite:
 
 ```sh
 cargo test --locked -- --ignored --skip real_rtex_typing_pipeline --test-threads=2
 ```
 
-This suite covers real rtex rendering and updates, fallback, and the structured sample in the workspace. It also checks the workspace’s preview-independent `.tex` and PDF export workflow and runs `real_lualatex_export` to check two-pass reference resolution and preservation of an existing PDF when compilation fails. To run just that test on Unix with TeX Live (no rtex or Ghostscript required):
+This suite covers real rtex rendering and updates, fallback, and the workspace sample. It also checks the preview-independent whole-document `.tex` and PDF export workflow and runs `real_lualatex_export` to check two-pass reference resolution and preservation of an existing PDF when compilation fails. To run just that test on Unix with TeX Live (no rtex or Ghostscript required):
 
 ```sh
 cargo test --locked real_lualatex_export -- --ignored
@@ -65,12 +65,11 @@ Use the [v0.2.0 review walkthrough](#v020-review-walkthrough) to inspect the cur
 
 This is a test plan, not a verification report. Use disposable files and a separate `LUSTRINE_DATA_DIR` if you want to avoid affecting existing local state. Use only source you trust for preview or PDF export: LuaLaTeX is not sandboxed.
 
-1. **Check the default editor and scrollbars.** Launch the unsaved **Editing in place** sample. Cards should have Kit's default editor appearance and numbered gutter, with a type label above each editor. Wrap a short paragraph, then make it longer than 20 display rows. The card should grow to fit, then scroll internally at the cap; the document scrollbar should stay at the right edge of the editor pane as you scroll between cards. Open **Details**, then return to writing.
-2. **Build a section tree.** Create a blank project. With the document root selected, click **Add section**, then name the focused heading. Select the new section and choose **Add subsection**, then repeat with **Add subsubsection**. Check indentation, expansion, and navigation, then select the root to add a sibling section. The toolbar and `/` commands still change block types; verify that changes to section headings appear in the tree.
-3. **Format, navigate, select, and use the clipboard.** Select prose and try Cmd+B, Cmd+I, and Cmd+Shift+C. Type and move the caret around multibyte Unicode text. Use keyboard boundary navigation, Shift+arrows across blocks, and select-all; then copy and paste plain text across block boundaries. Mouse dragging selects within a card; use the keyboard to select across cards. Do not expect rich-text clipboard interoperability.
-4. **Check grouped history and reordering.** Type a short run of characters without a pause and undo once; check that the typing run is grouped. Make a separate formatting or block change and check it remains a separate history step. Select a block and use Option+Shift+Up/Down to reorder it; verify the text, marks, and outline stay with the block as applicable.
-5. **Check project and legacy-format compatibility.** Save a new project as `.lus`, close and reopen it, and compare content, marks, block types, metadata, and settings. With disposable copies, open a legacy flat-v0 or envelope-v1 project and a v1 recovery snapshot, then save and confirm new project/recovery writes use v2. Open an existing `.lustrine` file, save at its original path, and use **Save As…** for a `.lus` copy. Keep the existing SQLite data in place; it is not part of this format migration.
-6. **Check live preview and trust prompts.** With rtex 0.0.9 and LuaLaTeX configured, edit known-safe content and choose **Start live**. Confirm that a new, opened, or recovered document asks before its first preview; cancel should leave preview stopped. Confirm only when the source is trusted. PDF export asks independently each time. Shell escape is disabled, but LuaLaTeX is not sandboxed; do not preview or compile untrusted source.
+1. **Check system appearance and the editor.** Launch the unsaved **Editing in place** sample. Confirm the workspace follows the current system appearance and uses Kit's default theme. The single native code editor should have line numbers. Select the root and confirm its source is the leading content before the first section; select a section and confirm its source excludes the section title, children, and siblings. Type LaTeX directly.
+2. **Create and navigate nested sections.** Start a blank project. Use the sidebar's **Add section**, then type a name into the separate one-line field and press Enter. Confirm focus moves to the new section's source. Select it and add a subsection, then add a subsubsection. Verify the tree nesting and that selecting each entry changes the source shown. Confirm the sidebar otherwise contains only the tree and New/Open actions; there are no block cards, type dropdown, or slash commands.
+3. **Check projection and preservation.** Open a disposable project containing legacy semantic blocks. Confirm their content appears as LaTeX in the editor. Save without editing and verify the project retains its previous semantic content. Then edit a selected section's source and save; verify the edited body is represented by existing RawLatex blocks, the section title remains escaped, and other sections and untouched content remain intact.
+4. **Check project history and Details.** Open **Details** and inspect the retained metadata/settings. Use the title-bar **Project history** when recents or recovery entries exist. Save a `.lus` project, close and reopen it, and compare section structure, source, metadata, and settings. With disposable copies, open v0/v1 projects and a v1 recovery snapshot, then confirm subsequent writes use schema v2. Confirm existing `.lustrine` files still open and save at their original paths; Save As can create a `.lus` copy.
+5. **Check whole-document preview/export and trust prompts.** With rtex 0.0.9 and LuaLaTeX configured, edit known-safe content and choose **Start live**. Confirm preview reflects the whole document, not only the selected section. New, opened, or recovered documents should ask before first preview; cancel leaves preview stopped. Export LaTeX and PDF from trusted content and confirm each covers the whole document. PDF export asks independently every time. Shell escape is disabled, but LuaLaTeX is not sandboxed; do not preview or compile untrusted source.
 
 ## Phase 2 review walkthrough
 

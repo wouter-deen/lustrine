@@ -12,8 +12,10 @@ mod workspace;
 
 use gpui_kit::{
     Action, AnyWindowHandle, App, AppContext as _, Bounds, Context, Global, KeyBinding, Menu,
-    MenuItem, QuitMode, WeakEntity, Window, WindowBounds, WindowOptions, actions, assets::Assets,
-    component::TitleBar, px, size,
+    MenuItem, QuitMode, WeakEntity, Window, WindowBounds, WindowOptions, actions,
+    assets::Assets,
+    component::{Theme, TitleBar},
+    px, size,
 };
 
 use workspace::Workspace;
@@ -99,7 +101,7 @@ fn configure_menus(cx: &mut App) {
             "ctrl-shift-s",
         ]
     };
-    workspace::bind_writing_keys(cx);
+
     cx.bind_keys([
         KeyBinding::new(quit, Quit, None),
         KeyBinding::new(close, CloseWindow, None),
@@ -157,6 +159,12 @@ fn main() {
         }
 
         match gpui_kit::open_window(options, cx, |window, cx| {
+            Theme::sync_system_appearance(Some(window), cx);
+            window
+                .observe_window_appearance(|window, cx| {
+                    Theme::sync_system_appearance(Some(window), cx);
+                })
+                .detach();
             let workspace = cx.new(|cx| Workspace::new(window, cx));
             let view = workspace.downgrade();
             window.on_window_should_close(cx, move |window, cx| {

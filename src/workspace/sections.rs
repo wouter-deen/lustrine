@@ -2,12 +2,12 @@ use std::{collections::HashMap, mem};
 
 use gpui_kit::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, ScrollStrategy, Styled as _, Subscription,
+    ParentElement as _, ScrollStrategy, Styled as _, Subscription, Window,
     assets::IconName,
     base::actions::Confirm,
     component::{
         Disableable as _, Icon, Sizable as _,
-        button::Button,
+        button::{Button, ButtonVariants as _},
         list::ListItem,
         tree::{Tree, TreeItem, TreeState},
     },
@@ -34,7 +34,11 @@ pub(super) struct SectionTree {
 }
 
 impl SectionTree {
-    pub(super) fn new(document: &Document, cx: &mut Context<Workspace>) -> Self {
+    pub(super) fn new(
+        document: &Document,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Self {
         let headings = heading_nodes(document);
         let (heading_indices, heading_kinds) = heading_maps(&headings);
         let items = tree_items(document, &headings, &HashMap::new());
@@ -43,7 +47,17 @@ impl SectionTree {
             state.set_selected_index(Some(0), cx);
             state
         });
-        let state_observation = cx.observe(&state, |_, _, cx| cx.notify());
+        let state_observation = cx.observe_in(&state, window, |view, tree, window, cx| {
+            if view.sections.state != tree {
+                return;
+            }
+            if let Some(section) = selected_section(tree.read(cx))
+                && section != view.selected_section()
+            {
+                view.select_section(section, false, window, cx);
+            }
+            cx.notify();
+        });
 
         Self {
             state,
@@ -77,11 +91,8 @@ impl SectionTree {
         let items = tree_items(document, &headings, &expanded);
         self.state.update(cx, |state, cx| {
             state.set_items(items, cx);
-            let index = selected
-                .as_ref()
-                .and_then(|id| state.index_of(id))
-                .unwrap_or(0);
-            state.set_selected_index(Some(index), cx);
+            let index = selected.as_ref().and_then(|id| state.index_of(id));
+            state.set_selected_index(index, cx);
         });
 
         self.document_id = document.id;
@@ -94,12 +105,17 @@ impl SectionTree {
     pub(super) fn render(
         &self,
         document: &Document,
+        active_section: Option<Uuid>,
         busy: bool,
         cx: &mut Context<Workspace>,
     ) -> impl IntoElement {
         let workspace = cx.entity().downgrade();
         let jump_workspace = workspace.clone();
         let heading_indices = self.heading_indices.clone();
+        let tree_state = self.state.downgrade();
+        let active_id =
+            active_section.map_or_else(|| document_root_id(document.id), |id| id.to_string());
+        let visible_active = gpui_kit::SharedString::from(active_id.clone());
         let tree = Tree::new(&self.state, move |index, entry, _selected, _, _| {
             let item_id = entry.item().id.clone();
             let is_document = entry.is_root();
@@ -121,6 +137,9 @@ impl SectionTree {
             let label = entry.item().label.clone();
             let depth = entry.depth();
             let click_workspace = jump_workspace.clone();
+            let click_tree = tree_state.clone();
+            let disclosure_tree = tree_state.clone();
+            let active = visible_active.clone();
 
             ListItem::new(("section-tree-entry", index))
                 .debug_selector(move || selector.clone())
@@ -133,14 +152,30 @@ impl SectionTree {
                         .min_w_0()
                         .items_center()
                         .gap_1()
-                        .child(div().w_4().flex_shrink_0().when(entry.is_folder(), |slot| {
+                        .child(div().w_6().flex_shrink_0().when(entry.is_folder(), |slot| {
+                            let label = if entry.is_expanded() {
+                                "Collapse"
+                            } else {
+                                "Expand"
+                            };
                             slot.child(
-                                Icon::new(if entry.is_expanded() {
-                                    IconName::ChevronDown
-                                } else {
-                                    IconName::ChevronRight
-                                })
-                                .xsmall(),
+                                Button::new(("section-disclosure", index))
+                                    .debug_selector(|| format!("section-disclosure-{index}"))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(if entry.is_expanded() {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .accessibility_label(format!("{label} {}", entry.item().label))
+                                    .disabled(busy)
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let _ = disclosure_tree.update(cx, |state, cx| {
+                                            toggle_branch(state, &item_id, &active, cx)
+                                        });
+                                    }),
                             )
                         }))
                         .when(is_document, |row| {
@@ -155,6 +190,10 @@ impl SectionTree {
                         ),
                 )
                 .on_click(move |_, window, cx| {
+                    // A file row selects its editor; only the disclosure button folds children.
+                    cx.stop_propagation();
+                    let _ = click_tree
+                        .update(cx, |state, cx| state.set_selected_index(Some(index), cx));
                     let _ = click_workspace.update(cx, |this, cx| {
                         this.jump_to_section(section_id, window, cx);
                     });
@@ -170,7 +209,7 @@ impl SectionTree {
             .selected_item()
             .map(|item| item.id.clone());
         let add_action = selected
-            .or_else(|| Some(root_id.clone().into()))
+            .or_else(|| Some(active_id.into()))
             .and_then(|selected| {
                 if selected.as_ref() == root_id {
                     Some((None, "Add section"))
@@ -202,6 +241,22 @@ impl SectionTree {
         });
 
         let state = self.state.clone();
+        let tree = div()
+            .id("section-tree-list")
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .capture_action(cx.listener(move |this, _: &Confirm, window, cx| {
+                if busy {
+                    return;
+                }
+                if let Some(section) = selected_section(state.read(cx)) {
+                    this.jump_to_section(section, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(tree);
         div()
             .id("section-tree-panel")
             .flex_1()
@@ -209,34 +264,64 @@ impl SectionTree {
             .flex()
             .flex_col()
             .w_full()
-            .capture_action(cx.listener(move |this, _: &Confirm, window, cx| {
-                if busy {
-                    return;
-                }
-                if let Some(entry) = state.read(cx).selected_entry() {
-                    let section = if entry.is_root() {
-                        None
-                    } else {
-                        Uuid::parse_str(entry.item().id.as_ref()).ok()
-                    };
-                    this.jump_to_section(section, window, cx);
-                    cx.stop_propagation();
-                }
-            }))
             .when_some(action, |this, action| {
                 this.child(div().flex_shrink_0().child(action))
             })
             .child(tree)
     }
 
-    pub(super) fn reveal(&self, id: Uuid, cx: &mut App) {
-        let item_id = id.to_string().into();
+    pub(super) fn show(&self, section: Option<Uuid>, cx: &mut App) {
+        let item_id = section
+            .map_or_else(|| document_root_id(self.document_id), |id| id.to_string())
+            .into();
         self.state.update(cx, |state, cx| {
+            if state.selected_item().is_some_and(|item| item.id == item_id) {
+                return;
+            }
             state.reveal_item(&item_id, ScrollStrategy::Center, cx);
             if let Some(index) = state.index_of(&item_id) {
                 state.set_selected_index(Some(index), cx);
             }
         });
+    }
+}
+
+fn toggle_branch(
+    state: &mut TreeState,
+    id: &gpui_kit::SharedString,
+    active: &gpui_kit::SharedString,
+    cx: &mut Context<TreeState>,
+) {
+    let Some(branch) = state.index_of(id).and_then(|index| state.entry(index)) else {
+        return;
+    };
+    if !branch.is_folder() {
+        return;
+    }
+    let mut expanded = expanded_items(state);
+    expanded.insert(id.to_string(), !branch.is_expanded());
+    let Some(root) = state.entry(0) else { return };
+    fn set_expansion(item: TreeItem, expanded: &HashMap<String, bool>) -> TreeItem {
+        let is_expanded = expanded.get(item.id.as_ref()).copied().unwrap_or(true);
+        let mut item = item.expanded(is_expanded);
+        item.children = mem::take(&mut item.children)
+            .into_iter()
+            .map(|child| set_expansion(child, expanded))
+            .collect();
+        item
+    }
+    let root = set_expansion(root.item().clone(), &expanded);
+    state.set_items(vec![root], cx);
+    // A folded folder can hide the open section without closing its editor.
+    state.set_selected_index(state.index_of(active), cx);
+}
+
+fn selected_section(state: &TreeState) -> Option<Option<Uuid>> {
+    let entry = state.selected_entry()?;
+    if entry.is_root() {
+        Some(None)
+    } else {
+        Uuid::parse_str(entry.item().id.as_ref()).ok().map(Some)
     }
 }
 

@@ -2,13 +2,11 @@
 
 ## 0.2.0 — Writing Experience
 
-- Use Kit’s default appearance and code editor with line numbers. Fit cards to wrapped content up to the internal-scroll limit, and keep the document scrollbar fixed to the editor pane.
-- Navigate the sidebar’s document tree and add a section, subsection, or subsubsection as a child of the selected entry.
-
-- Presented every semantic block in its own native GPUI Kit Editor card, stacked in document order with an always-visible type label or list marker. Cards support paragraphs, three heading levels, bullet and numbered list items, and inline bold, italic, and code marks. Added a block-type dropdown, **Block** menu, slash commands, document outline, and block reordering; long blocks are limited to 20 display rows and scroll internally.
-- Added one shared semantic projection for block-boundary navigation, keyboard selection (Shift+arrows and select-all), plain-text paste/copy, and common grouped bounded undo/redo. Mouse dragging selects within a card; use the keyboard to select across cards. Rich-text clipboard interoperability is not promised.
-- Kept document metadata and existing display-equation and raw-LaTeX blocks. Project files now write schema v2 and read v0/v1 projects; recovery reads v1 snapshots and writes v2. Existing `.lustrine` paths and the SQLite database remain unchanged.
-- Advanced equation workflows, templates, themes, view modes, and human-readable diagnostics remain deferred to v0.3.0. Preview trust confirmation and the independent PDF-export warning remain in place; LuaLaTeX is not sandboxed.
+- Replaced the block-card writing surface with one native GPUI Kit code editor with line numbers. The editor shows the immediate body of the selected section as LaTeX; the section title, children, and siblings are not part of that source. The root source is the leading document content before the first section.
+- Added nested sidebar actions for sections, subsections, and subsubsections. A new item opens a separate one-line section-name field; Enter focuses its source. The sidebar contains the section tree and New/Open actions. Project history in the title bar provides recents and recovery when entries exist; Details remains available.
+- Follow system appearance at launch and on appearance changes, using Kit's default theme. Users type LaTeX directly; there are no block cards, block-type dropdown, or slash commands.
+- Continued using the single portable `.lus` schema v2. Existing semantic content projects into LaTeX without rewriting it until the source is edited; edits use the existing RawLatex blocks, while section titles remain escaped. Untouched projects retain their prior content. Recovery and the existing `.lustrine` paths remain supported.
+- Preview and export remain whole-document operations and keep their trust prompts. Advanced equation workflows, templates, view modes, and human-readable diagnostics remain deferred to v0.3.0; LuaLaTeX is not sandboxed.
 
 [v0.2.0 review walkthrough](docs/development.md#v020-review-walkthrough) · [Release boundary](docs/roadmap.md#v020--writing-experience-current-release)
 

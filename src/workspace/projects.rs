@@ -404,10 +404,23 @@ impl Workspace {
             return;
         }
         let worker = self.projects.worker.clone();
+        let location = self
+            .projects
+            .recoveries
+            .iter()
+            .find(|draft| draft.id == id)
+            .and_then(|draft| draft.path.as_ref())
+            .map_or_else(
+                || "Unsaved project".into(),
+                |path| path.display().to_string(),
+            );
+        let prompt = format!(
+            "{location}\nDraft: {id}\n\nThis removes the recovery snapshot, not any named project file."
+        );
         let confirm = window.prompt(
             PromptLevel::Warning,
             "Discard this recovery draft?",
-            Some("This removes the recovery snapshot, not any named project file."),
+            Some(&prompt),
             &["Discard Recovery", "Cancel"],
             cx,
         );

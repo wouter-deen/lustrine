@@ -1,8 +1,14 @@
 # Status — v0.2.0 Writing Experience
 
-**Phase 3 / v0.2.0 is ready for operator review.** This is a working-tree build based on `733e13c`, not a new commit or tag. Launch with `cargo run --locked` and follow the [v0.2.0 review walkthrough](development.md#v020-review-walkthrough). The v0.3.0 gate remains closed.
+**Phase 3 / v0.2.0 is ready for operator review.** This is a working-tree build based on `825a736`, not a new commit or tag. Launch with `cargo run --locked` and follow the [v0.2.0 review walkthrough](development.md#v020-review-walkthrough). The v0.3.0 gate remains closed.
 
-## Section tree and stock editor follow-up
+## Section-scoped LaTeX source follow-up
+
+- One numbered Kit editor shows only the selected section’s LaTeX body; a separate one-line field names it. Tests cover new nested items, section/source isolation, queued edits during navigation, collapse without closing the editor, Unicode editing, and shared undo/redo. Unchanged legacy source projections preserve the original project representation. Recents and recovery are under Project history, not in the sidebar.
+- Formatting, locked check, strict Clippy, editor diagnostics, and the development build passed on Apple Silicon macOS. **98 standard tests** and **10 opt-in real-engine/export tests** passed. The rtex workspace test rendered a source edit and typed `\textbf{…}` in the native preview. `cargo run --locked` initialized isolated SQLite state and exposed an on-screen window during the eight-second smoke test.
+- The window synchronizes Kit’s default theme to system appearance at launch and on appearance changes. A live appearance switch and a manual visual walkthrough were not performed. Other platforms and the historical benchmark were not retested.
+
+## Section tree and stock editor follow-up (superseded UI)
 
 - The workspace uses the default Kit appearance. Each block has Kit’s stock code-editor gutter and line numbers. Geometry tests verify wrapped-row sizing, internal scrolling at the long-card cap, and that the document scrollbar overlay remains attached to the fixed viewport while cards scroll beneath it.
 - The sidebar uses Kit’s tree, with the document as root and up to three semantic heading levels below it. A click-through test added a section, subsection, subsubsection, and sibling section, then navigated back to the nested editor. The project schema and preview engine are unchanged.
