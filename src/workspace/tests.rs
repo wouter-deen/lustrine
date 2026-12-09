@@ -242,7 +242,7 @@ fn latex_completion_refines_accepts_and_undoes_in_the_source_editor(cx: &mut Tes
     cx.simulate_keystrokes("down enter");
     cx.run_until_parked();
 
-    let assert_source = |cx: &mut VisualTestContext, expected: &str| {
+    let assert_source = |cx: &mut VisualTestContext, expected: &str, caret: &str| {
         cx.update(|_, cx| {
             let view = workspace.read(cx);
             let editor = view.source_editor().read(cx);
@@ -251,17 +251,17 @@ fn latex_completion_refines_accepts_and_undoes_in_the_source_editor(cx: &mut Tes
                 view.history.document().section_source(None).as_deref(),
                 Some(expected)
             );
-            assert_eq!(editor.cursor(), expected.len());
+            assert_eq!(editor.cursor(), caret.len());
             assert!(!editor.completion_menu_state().open);
         });
     };
-    assert_source(&mut cx, "🦀 \\textbf");
+    assert_source(&mut cx, r"🦀 \textbf{}", r"🦀 \textbf{");
     cx.simulate_keystrokes(&primary_key("z"));
     cx.run_until_parked();
-    assert_source(&mut cx, "🦀 \\tex");
+    assert_source(&mut cx, r"🦀 \tex", r"🦀 \tex");
     cx.simulate_keystrokes(redo_key());
     cx.run_until_parked();
-    assert_source(&mut cx, "🦀 \\textbf");
+    assert_source(&mut cx, r"🦀 \textbf{}", r"🦀 \textbf{");
 }
 
 #[gpui::test]
@@ -313,33 +313,144 @@ fn latex_completion_refreshes_after_backspace_only_while_open(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-fn latex_completion_handles_environments_and_dismissal(cx: &mut TestAppContext) {
+fn latex_completion_inserts_environment_braces_and_block_with_undo(cx: &mut TestAppContext) {
     let data = tempfile::tempdir().unwrap();
     let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
     make_blank_project(&workspace, &mut cx);
     focus_body(&mut cx);
-    cx.simulate_input(r"\beg");
+    let assert_source =
+        |cx: &mut VisualTestContext, expected: &str, caret: &str, first_item: Option<&str>| {
+            cx.update(|_, cx| {
+                let view = workspace.read(cx);
+                let editor = view.source_editor().read(cx);
+                assert_eq!(editor.value().as_ref(), expected);
+                assert_eq!(
+                    view.history.document().section_source(None).as_deref(),
+                    Some(expected)
+                );
+                assert_eq!(editor.cursor(), caret.len());
+                let menu = editor.completion_menu_state();
+                assert_eq!(menu.open, first_item.is_some());
+                if let Some(first_item) = first_item {
+                    assert_eq!(menu.items[0].label, first_item);
+                }
+            });
+        };
+    cx.simulate_input(r"🦀 \beg");
     cx.run_until_parked();
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
-    cx.simulate_input("{al");
+    assert_source(&mut cx, r"🦀 \begin{}", r"🦀 \begin{", Some("equation"));
+
+    cx.simulate_input("al");
     cx.run_until_parked();
+    assert_source(&mut cx, r"🦀 \begin{al}", r"🦀 \begin{al", Some("align"));
+    cx.simulate_keystrokes("down tab");
+    cx.run_until_parked();
+    let block = "🦀 \\begin{align*}\n    \n\\end{align*}";
+    let body = "🦀 \\begin{align*}\n    ";
+    assert_source(&mut cx, block, body, None);
+
+    cx.simulate_keystrokes(&primary_key("z"));
+    assert_source(&mut cx, r"🦀 \begin{al}", r"🦀 \begin{al", None);
+    cx.simulate_keystrokes(redo_key());
+    assert_source(&mut cx, block, body, None);
+
+    cx.simulate_input(r"\fr");
+    assert_source(
+        &mut cx,
+        "🦀 \\begin{align*}\n    \\fr\n\\end{align*}",
+        "🦀 \\begin{align*}\n    \\fr",
+        Some(r"\frac"),
+    );
+    cx.simulate_keystrokes("escape");
+    assert_source(
+        &mut cx,
+        "🦀 \\begin{align*}\n    \\fr\n\\end{align*}",
+        "🦀 \\begin{align*}\n    \\fr",
+        None,
+    );
+}
+
+#[gpui::test]
+fn latex_completion_opens_environment_choices_for_end(app: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(app, px(1200.), data.path());
+    make_blank_project(&workspace, &mut cx);
+    focus_body(&mut cx);
+    cx.simulate_input(r"\en");
     cx.simulate_keystrokes("tab");
     cx.run_until_parked();
-    cx.simulate_input(r"\fr");
-    cx.run_until_parked();
     cx.update(|_, cx| {
         let editor = workspace.read(cx).source_editor().read(cx);
-        assert_eq!(editor.value().as_ref(), r"\begin{align}\fr");
+        assert_eq!(editor.value().as_ref(), r"\end{}");
+        assert_eq!(editor.cursor(), r"\end{".len());
         assert!(editor.completion_menu_state().open);
     });
-    cx.simulate_keystrokes("escape enter");
+    cx.simulate_input("eq");
+    cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     cx.update(|_, cx| {
         let editor = workspace.read(cx).source_editor().read(cx);
-        assert_eq!(editor.value().as_ref(), "\\begin{align}\\fr\n");
+        assert_eq!(editor.value().as_ref(), r"\end{equation}");
+        assert_eq!(editor.cursor(), r"\end{equation}".len());
         assert!(!editor.completion_menu_state().open);
     });
+}
+
+#[gpui::test]
+fn latex_completion_renames_an_existing_environment_in_one_undo_step(app: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(app, px(1200.), data.path());
+    for (before, body, after) in [
+        (
+            "\\begin{description}\n  \\begin{",
+            "}\n    % \\end{equation}\n    \\begin{aligned}x &= y\\end{aligned}\n  \\end{",
+            "}\n\\end{description}",
+        ),
+        ("🦀 \\begin{", "} 🧪 x = y \\end{", "} suffix"),
+    ] {
+        make_blank_project(&workspace, &mut cx);
+        focus_body(&mut cx);
+        let source = format!("{before}equation{body}equation{after}");
+        cx.update(|window, cx| {
+            let editor = workspace.read(cx).source_editor().clone();
+            editor.update(cx, |input, cx| {
+                input.replace_all(source, window, cx);
+                input.set_selected_range(before.len()..before.len() + "equation".len(), cx);
+            });
+        });
+        cx.simulate_keystrokes("backspace");
+        cx.simulate_input("des");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+
+        let assert_source = |cx: &mut VisualTestContext, expected: &str, caret: usize| {
+            cx.update(|_, cx| {
+                let view = workspace.read(cx);
+                let editor = view.source_editor().read(cx);
+                assert_eq!(editor.value().as_ref(), expected);
+                assert_eq!(
+                    view.history.document().section_source(None).as_deref(),
+                    Some(expected)
+                );
+                assert_eq!(editor.cursor(), caret);
+                assert!(!editor.completion_menu_state().open);
+            });
+        };
+        let renamed = format!("{before}description{body}description{after}");
+        let caret = before.len() + "description}".len();
+        assert_source(&mut cx, &renamed, caret);
+        cx.simulate_keystrokes(&primary_key("z"));
+        assert_source(
+            &mut cx,
+            &format!("{before}des{body}equation{after}"),
+            before.len() + 3,
+        );
+        cx.simulate_keystrokes(redo_key());
+        assert_source(&mut cx, &renamed, caret);
+    }
 }
 
 #[gpui::test]
@@ -374,7 +485,7 @@ fn latex_completion_tracks_preamble_and_other_sections_without_preview(app: &mut
         let view = workspace.read(cx);
         assert_eq!(
             view.source_editor().read(cx).value().as_ref(),
-            r"\myProjectFormat \begin{my-sample2}"
+            "\\myProjectFormat \\begin{my-sample2}\n    \n\\end{my-sample2}"
         );
         assert!(!view.trusted);
         assert!(view.flight.borrow().is_none());

@@ -1,5 +1,7 @@
-//! Best-effort declaration discovery for completion, not a TeX interpreter.
+//! Best-effort LaTeX source analysis for completion, not a TeX interpreter.
 //! Uses fixed token rules and does not resolve expansion, conditionals, or scope.
+
+use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SymbolKind {
@@ -233,6 +235,74 @@ pub(super) fn environment_letter(ch: char) -> bool {
     control_letter(ch) || ch.is_ascii_digit() || matches!(ch, '*' | '-' | '.' | '+')
 }
 
+/// Locate the closing name for the opener at `opening`, even while its name is being edited.
+pub(super) fn environment_end(source: &str, opening: usize) -> Option<Range<usize>> {
+    let mut cursor = Cursor { rest: source };
+    let mut ancestors = Vec::new();
+    while let Some(tag) = cursor.next_environment(source, Some(opening)) {
+        let name = &source[tag.name.clone()];
+        if tag.start >= opening {
+            if tag.start != opening || !tag.opening {
+                return None;
+            }
+            if literal_environment(name)
+                && let Some(after) = cursor.after_literal_end(name)
+            {
+                let end = source.len() - after.len() - 1;
+                return Some(end - name.len()..end);
+            }
+            let close = cursor.unmatched_environment_end(source)?;
+            let closing_name = &source[close.clone()];
+            // Don't take the enclosing block's only closer for an unpaired
+            // inner begin, even when both use the same name.
+            if ancestors.last() == Some(&closing_name) {
+                if cursor
+                    .unmatched_environment_end(source)
+                    .is_none_or(|outer| &source[outer] != closing_name)
+                {
+                    return None;
+                }
+            } else if closing_name != name && ancestors.contains(&closing_name) {
+                return None;
+            }
+            return Some(close);
+        }
+        if tag.opening {
+            if literal_environment(name) {
+                cursor.rest = cursor.after_literal_end(name).unwrap_or("");
+            } else {
+                ancestors.push(name);
+            }
+        } else if let Some(matching) = ancestors.iter().rposition(|open| *open == name) {
+            ancestors.truncate(matching);
+        }
+    }
+    None
+}
+
+fn literal_environment(name: &str) -> bool {
+    matches!(
+        name,
+        "verbatim"
+            | "verbatim*"
+            | "Verbatim"
+            | "BVerbatim"
+            | "LVerbatim"
+            | "SaveVerbatim"
+            | "lstlisting"
+            | "minted"
+            | "comment"
+            | "filecontents"
+            | "filecontents*"
+    )
+}
+
+struct EnvironmentTag {
+    start: usize,
+    opening: bool,
+    name: Range<usize>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Token<'a> {
     Control(&'a str),
@@ -438,33 +508,85 @@ impl<'a> Cursor<'a> {
     }
 
     fn skip_literal_environment(&mut self) {
-        let Some(name) = self.braced_literal(environment_letter) else {
-            return;
-        };
-        if matches!(
-            name,
-            "verbatim"
-                | "verbatim*"
-                | "Verbatim"
-                | "BVerbatim"
-                | "LVerbatim"
-                | "SaveVerbatim"
-                | "lstlisting"
-                | "minted"
-                | "comment"
-                | "filecontents"
-                | "filecontents*"
-        ) {
-            let end = self
-                .rest
-                .match_indices("\\end{")
-                .find_map(|(start, prefix)| {
-                    self.rest[start + prefix.len()..]
-                        .strip_prefix(name)?
-                        .strip_prefix('}')
-                });
-            self.rest = end.unwrap_or("");
+        if let Some(name) = self.braced_literal(environment_letter)
+            && literal_environment(name)
+        {
+            self.rest = self.after_literal_end(name).unwrap_or("");
         }
+    }
+
+    fn after_literal_end(&self, name: &str) -> Option<&'a str> {
+        self.rest
+            .match_indices(r"\end{")
+            .find_map(|(start, prefix)| {
+                self.rest[start + prefix.len()..]
+                    .strip_prefix(name)?
+                    .strip_prefix('}')
+            })
+    }
+
+    fn next_environment(
+        &mut self,
+        source: &'a str,
+        edited_opening: Option<usize>,
+    ) -> Option<EnvironmentTag> {
+        while let Some(index) = self.rest.find(['\\', '%']) {
+            self.rest = &self.rest[index..];
+            if self.rest.starts_with('%') {
+                self.skip_trivia();
+                continue;
+            }
+            let start = source.len() - self.rest.len();
+            match self.next()? {
+                Token::Control(control @ ("begin" | "end")) => {
+                    let mut argument = *self;
+                    if !argument.eat(Token::Char('{')) {
+                        continue;
+                    }
+                    argument.skip_trivia();
+                    let name_start = source.len() - argument.rest.len();
+                    let name = argument.take_while(environment_letter);
+                    let editing = Some(start) == edited_opening && control == "begin";
+                    if (!argument.eat(Token::Char('}')) || name.is_empty()) && !editing {
+                        continue;
+                    }
+                    *self = argument;
+                    return Some(EnvironmentTag {
+                        start,
+                        opening: control == "begin",
+                        name: name_start..name_start + name.len(),
+                    });
+                }
+                Token::Control("verb") => self.skip_verb(),
+                Token::Control("string" | "meaning") => {
+                    self.next();
+                }
+                Token::Control("detokenize") => self.groups(1),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn unmatched_environment_end(&mut self, source: &'a str) -> Option<Range<usize>> {
+        let mut nested = Vec::new();
+        while let Some(tag) = self.next_environment(source, None) {
+            let name = &source[tag.name.clone()];
+            if tag.opening {
+                if literal_environment(name) {
+                    self.rest = self.after_literal_end(name).unwrap_or("");
+                } else {
+                    nested.push(name);
+                }
+            } else if let Some(open) = nested.pop() {
+                if open != name {
+                    return None;
+                }
+            } else {
+                return Some(tag.name);
+            }
+        }
+        None
     }
 }
 

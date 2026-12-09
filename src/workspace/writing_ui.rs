@@ -27,7 +27,7 @@ use crate::document::{Block, BlockKind, Document, MAX_SOURCE_BYTES};
 use super::{
     EditTarget, Workspace,
     latex_catalog::{Catalog, InstalledCatalog, project_sources},
-    latex_completion::LatexCompletion,
+    latex_completion::{LatexCompletion, accepted_completion},
     sections::{child_insertion, section_branch, section_parent},
 };
 
@@ -398,7 +398,32 @@ impl Workspace {
             && event.edits().len() == 1
             && edit.start_byte < edit.old_end_byte
             && edit.start_byte == edit.new_end_byte;
-        let text = snapshot.to_string();
+        let (completed_snapshot, show_environments) = if event.edits().len() == 1 {
+            self.source_editor().update(cx, |editor, cx| {
+                let Some(completion) = accepted_completion(
+                    &editor.completion_menu_state().items,
+                    edit,
+                    snapshot,
+                    &self.writing.editors.source_text,
+                ) else {
+                    return (None, false);
+                };
+                if editor.cursor() != edit.new_end_byte || editor.text() != snapshot {
+                    return (None, false);
+                }
+                // Store both tags together. The queued edit event for the
+                // closer then sees the already-stored text and is a no-op.
+                let completed_snapshot = completion.closing_edit.map(|edit| {
+                    editor.apply_lsp_edits(&vec![edit], window, cx);
+                    editor.text().clone()
+                });
+                editor.set_selected_range(completion.caret..completion.caret, cx);
+                (completed_snapshot, completion.show_environments)
+            })
+        } else {
+            (None, false)
+        };
+        let text = completed_snapshot.as_ref().unwrap_or(snapshot).to_string();
         let typing = event.edits().len() == 1
             && edit.start_byte == edit.old_end_byte
             && text
@@ -411,10 +436,11 @@ impl Workspace {
             typing.then_some(edit.start_byte..edit.new_end_byte),
             window,
             cx,
-        ) && refresh_completion
+        ) && (refresh_completion || show_environments)
         {
             self.source_editor().update(cx, |editor, cx| {
-                if editor.cursor() == edit.start_byte && editor.focus_handle(cx).is_focused(window)
+                if (show_environments || editor.cursor() == edit.start_byte)
+                    && editor.focus_handle(cx).is_focused(window)
                 {
                     editor.show_completions(window, cx);
                 }

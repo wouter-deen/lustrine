@@ -2,6 +2,16 @@
 
 **Phase 3 / v0.2.0 is ready for operator review.** This is a working-tree build based on `825a736`, not a new commit or tag. Launch with `cargo run --locked` and follow the [v0.2.0 review walkthrough](development.md#v020-review-walkthrough). The v0.3.0 gate remains closed.
 
+## LaTeX argument and environment completion
+
+- Common commands with known required groups now insert braces and position the caret in the first group. `\end` opens environment choices without generating a block. Renaming a `\begin{…}` through completion updates the existing literal closer in the same section without rewriting the body; a new opener still gets a new block. Headless editor tests covered same-line and multiline renames, nested tags, caret placement, and undo/redo.
+- On Apple Silicon macOS, formatting, `git diff --check`, strict Clippy, editor diagnostics, the locked build, **126 standard tests**, the opt-in installed catalog test, and **10 opt-in real-engine/export tests** passed. An eight-second launch smoke test initialized isolated SQLite state. No manual visual walkthrough, other platforms, or timing benchmark were run.
+
+## LaTeX environment blocks
+
+- Accepting `\begin` inserts the argument braces and opens the environment menu inside them. Accepting an environment name inserts a matching `\end{…}` and puts the caret on the indented body line. Completing `\end{…}` remains a single-command edit. Headless editor tests covered keyboard acceptance, the caret, project-defined environment names, and undo/redo.
+- On Apple Silicon macOS, formatting, `git diff --check`, strict Clippy, editor diagnostics, the locked build, **120 standard tests**, the opt-in installed catalog test, and **10 opt-in real-engine/export tests** passed. An eight-second launch smoke test initialized isolated SQLite state. No manual visual walkthrough, other platforms, or timing benchmark were run.
+
 ## Sidebar section context menus
 
 - Right-click the document root to add a section, or right-click a section to add its next supported child level or remove it. Removal confirms before deleting the section, its source, and its descendants. It is a single undoable edit and opens the surviving parent (or document root) if the active section was removed. The existing Add button remains available.
