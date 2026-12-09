@@ -224,6 +224,72 @@ fn new_project_starts_preview_without_confirmation(app: &mut TestAppContext) {
     cx.simulate_click(button.center(), Modifiers::default());
 }
 
+#[gpui::test]
+#[ignore = "requires rtex 0.0.9 and provisioned TeX Live"]
+fn new_section_tracks_typing_in_its_first_paragraph(app: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(app, px(1200.), data.path());
+    cx.update(|window, cx| workspace.update(cx, |view, cx| view.new_project(window, cx)));
+    wait_for_file_idle(&workspace, &mut cx);
+    wait_for_frame(&workspace, &mut cx, 0);
+    let add = bounds(&mut cx, "add-section-child");
+    cx.simulate_click(add.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_input("New section");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let section_revision = cx.update(|_, cx| workspace.read(cx).source_revision);
+    wait_for_frame(&workspace, &mut cx, section_revision);
+    let prefix = "Now we're doing";
+    let sentence = "Now we're doing something that actually works.";
+    let started = Instant::now();
+    let mut first_live = None;
+    let mut latest_live = 0;
+    for (index, c) in sentence.chars().enumerate() {
+        cx.simulate_input(c.encode_utf8(&mut [0; 4]));
+        // Resume typing while a pass started during the pause can still be in flight.
+        let delay = if index + 1 == prefix.len() { 600 } else { 95 };
+        let deadline = Instant::now() + Duration::from_millis(delay);
+        while Instant::now() < deadline {
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                if let Some(frame) = workspace.read(cx).frame.as_ref()
+                    && frame.revision > section_revision
+                    && matches!(frame.timing, Timing::Paragraph { .. })
+                {
+                    first_live.get_or_insert((index + 1, started.elapsed()));
+                    latest_live = latest_live.max(frame.revision - section_revision);
+                }
+            });
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    eprintln!(
+        "section typing: first live at {first_live:?} (character, elapsed), live through {latest_live}/{} characters",
+        sentence.len()
+    );
+    assert!(
+        latest_live >= sentence.len() as u64 - 2,
+        "preview stopped following the sentence before typing finished"
+    );
+    wait_for_frame(
+        &workspace,
+        &mut cx,
+        section_revision + sentence.len() as u64,
+    );
+    cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        let text = view
+            .history
+            .document()
+            .section_source(view.selected_section())
+            .unwrap();
+        assert_eq!(text, sentence);
+    });
+    let button = bounds(&mut cx, "typeset-control");
+    cx.simulate_click(button.center(), Modifiers::default());
+}
+
 fn wait_for_frame(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, revision: u64) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
     loop {

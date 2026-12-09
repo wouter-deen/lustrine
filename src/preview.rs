@@ -43,6 +43,7 @@ pub(crate) enum Timing {
     },
     Paragraph {
         total_us: u64,
+        provisional: bool,
         #[cfg(test)]
         compose_us: u64,
     },
@@ -85,6 +86,12 @@ struct Patch {
     revision: u64,
     dl: Value,
     fragments: Vec<LiveFragment>,
+    provisional: bool,
+}
+
+struct StagedPatch {
+    pages: Vec<(usize, Page)>,
+    provisional: bool,
 }
 
 async fn compose(
@@ -173,16 +180,18 @@ async fn compose(
                 dl,
                 fragments,
                 total_us,
+                provisional,
                 #[cfg(test)]
                 decoded_at,
             } if revision == requested_revision
                 && revision > cache.base_revision
                 && cache.needs_layout_since.is_none() =>
             {
-                let patch = Patch {
+                let mut patch = Patch {
                     revision,
                     dl,
                     fragments,
+                    provisional,
                 };
                 if !cache.overlays.contains_key(&unit) && cache.overlays.len() >= MAX_OVERLAYS {
                     continue;
@@ -190,16 +199,18 @@ async fn compose(
                 let (mut pages, _) = cache.snapshot();
                 // Stage and publish the same row replacements. Replaying a just-accepted
                 // patch here would decode it twice before GPUI gets a frame.
-                let Some(staged) = patch.stage(&pages, &mut cache.fonts) else {
+                let Some(staged) = patch.stage(&pages, &mut cache.fonts, true) else {
                     continue;
                 };
-                apply_replacements(&mut pages, staged);
+                patch.provisional = staged.provisional;
+                apply_replacements(&mut pages, staged.pages);
                 cache.overlays.insert(unit, patch);
                 Update::Frame(Frame {
                     revision,
                     pages: pages.into(),
                     timing: Timing::Paragraph {
                         total_us,
+                        provisional: staged.provisional,
                         #[cfg(test)]
                         compose_us: decoded_at.elapsed().as_micros() as u64,
                     },
@@ -294,7 +305,9 @@ impl Cache {
         {
             self.needs_layout_since = None;
         }
-        self.overlays.retain(|_, patch| patch.revision > revision);
+        // A first-row anchor is not enough to rebase a provisional patch onto a new layout.
+        self.overlays
+            .retain(|_, patch| patch.revision > revision && !patch.provisional);
         Ok(())
     }
 
@@ -322,12 +335,12 @@ impl Cache {
         let mut pages = self.base.clone();
         let mut revision = None;
         self.overlays.retain(|_, patch| {
-            let Some(staged) = patch.stage(&pages, &mut self.fonts) else {
+            let Some(staged) = patch.stage(&pages, &mut self.fonts, patch.provisional) else {
                 return false;
             };
             revision =
                 Some(revision.map_or(patch.revision, |current: u64| current.max(patch.revision)));
-            apply_replacements(&mut pages, staged);
+            apply_replacements(&mut pages, staged.pages);
             true
         });
         (pages, revision)
@@ -341,7 +354,12 @@ fn apply_replacements(pages: &mut [PreparedPage], staged: Vec<(usize, Page)>) {
 }
 
 impl Patch {
-    fn stage(&self, pages: &[PreparedPage], fonts: &mut FontCache) -> Option<Vec<(usize, Page)>> {
+    fn stage(
+        &self,
+        pages: &[PreparedPage],
+        fonts: &mut FontCache,
+        allow_provisional: bool,
+    ) -> Option<StagedPatch> {
         let mut from_page = BTreeMap::<usize, Vec<RowPlacement>>::new();
         for fragment in &self.fragments {
             let index = fragment.page.checked_sub(1)?;
@@ -357,8 +375,46 @@ impl Patch {
                 });
             }
         }
+        if !self.provisional
+            && let Some(pages) = self.stage_exact(pages, &from_page, fonts)
+        {
+            return Some(StagedPatch {
+                pages,
+                provisional: false,
+            });
+        }
+        // A provisional patch may reflow one existing paragraph on one native page.
+        // Never guess where a new, split, or unanchored unit belongs.
+        if !allow_provisional || self.fragments.len() != 1 {
+            return None;
+        }
+        let (index, rows) = from_page.pop_first()?;
+        let Drawing::Native(page) = &pages.get(index)?.drawing else {
+            return None;
+        };
+        let unit = page.anchored_unit(rows.get(..1)?)?;
+        if pages.iter().enumerate().any(|(i, p)| {
+            index != i && matches!(&p.drawing, Drawing::Native(p) if p.contains_unit(unit))
+        }) {
+            return None;
+        }
+        let page = page
+            .replace_provisional_unit(unit, &self.dl, &rows, fonts)
+            .ok()?;
+        Some(StagedPatch {
+            pages: vec![(index, page)],
+            provisional: true,
+        })
+    }
+
+    fn stage_exact(
+        &self,
+        pages: &[PreparedPage],
+        from_page: &BTreeMap<usize, Vec<RowPlacement>>,
+        fonts: &mut FontCache,
+    ) -> Option<Vec<(usize, Page)>> {
         let mut unit = None;
-        for (&index, rows) in &from_page {
+        for (&index, rows) in from_page {
             let Drawing::Native(page) = &pages.get(index)?.drawing else {
                 return None;
             };
@@ -378,15 +434,14 @@ impl Patch {
             if let Drawing::Native(page) = &page.drawing
                 && page.contains_unit(unit)
             {
-                let rows = from_page.remove(&index)?;
+                let rows = from_page.get(&index)?;
                 staged.push((
                     index,
-                    page.replace_unit_cached(unit, &self.dl, &rows, fonts)
-                        .ok()?,
+                    page.replace_unit_cached(unit, &self.dl, rows, fonts).ok()?,
                 ));
             }
         }
-        (from_page.is_empty() && !staged.is_empty()).then_some(staged)
+        (staged.len() == from_page.len() && !staged.is_empty()).then_some(staged)
     }
 }
 
@@ -554,6 +609,90 @@ mod tests {
                 )
         })
         .await;
+        drop(source);
+        worker.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires rtex 0.0.9 and TeX Live with the new-project default packages"]
+    async fn real_pipeline_previews_taller_and_wrapped_text_before_full_layout() {
+        use crate::document::{BlockKind, Document};
+
+        let mut document = Document::new();
+        let body =
+            "Here is a plain paragraph with enough ordinary words to fill most of the first line.";
+        let following = "\n\nThis paragraph should follow the first one.";
+        document.blocks[0].kind = BlockKind::RawLatex;
+        document.blocks[0].text = format!("{body}{following}");
+        let (source, input) = watch::channel(Source {
+            revision: 1,
+            text: document.generate().source,
+        });
+        let (output, mut rx) = mpsc::channel(8);
+        let worker = tokio::spawn(run(input, output));
+        let converged = |f: &Frame| {
+            matches!(
+                f.timing,
+                Timing::Layout {
+                    converged: true,
+                    ..
+                }
+            )
+        };
+        let initial = frame(&mut rx, converged).await;
+        assert_eq!(initial.pages.len(), 1);
+        assert!(matches!(initial.pages[0].drawing, Drawing::Native(_)));
+
+        let typing = " A few more letters now make it wrap onto the next line.";
+        let mut before = initial;
+        let mut latency = Vec::new();
+        for (index, suffix) in (2..=typing.len())
+            .map(|len| &typing[..len])
+            .chain(std::iter::once(" A"))
+            .enumerate()
+        {
+            let revision = index as u64 + 2;
+            document.blocks[0].text = format!("{body}{suffix}{following}");
+            let started = tokio::time::Instant::now();
+            source.send_replace(Source {
+                revision,
+                text: document.generate().source,
+            });
+            let live = frame(&mut rx, |f| f.revision == revision).await;
+            latency.push(started.elapsed().as_secs_f64() * 1000.);
+            assert!(
+                matches!(
+                    live.timing,
+                    Timing::Paragraph {
+                        provisional: true,
+                        ..
+                    }
+                ),
+                "expected revision {revision} to appear provisionally before the full layout"
+            );
+            let (Drawing::Native(old), Drawing::Native(new)) =
+                (&before.pages[0].drawing, &live.pages[0].drawing)
+            else {
+                panic!("expected a native frame before and after the edit");
+            };
+            assert!(!Arc::ptr_eq(old, new));
+            before = live;
+            tokio::time::sleep_until(started + Duration::from_millis(75)).await;
+        }
+        latency.sort_by(f64::total_cmp);
+        eprintln!(
+            "{} provisional edits: submission to prepared frame median {:.2} ms, p95 {:.2} ms",
+            latency.len(),
+            latency[latency.len() / 2],
+            latency[(latency.len() * 95).div_ceil(100) - 1],
+        );
+        let final_frame = frame(&mut rx, |f| f.revision == before.revision && converged(f)).await;
+        let (Drawing::Native(live), Drawing::Native(final_page)) =
+            (&before.pages[0].drawing, &final_frame.pages[0].drawing)
+        else {
+            panic!("expected a native provisional and final frame");
+        };
+        assert!(!Arc::ptr_eq(live, final_page));
         drop(source);
         worker.await.unwrap().unwrap();
     }

@@ -43,6 +43,8 @@ pub(crate) enum LiveEvent {
         unit: i64,
         dl: Value,
         fragments: Vec<LiveFragment>,
+        /// Placement needs a renderer-side anchor check until pagination catches up.
+        provisional: bool,
         total_us: u64,
         #[cfg(test)]
         decoded_at: std::time::Instant,
@@ -143,7 +145,9 @@ struct Dialogue<'a> {
     revisions: BTreeMap<u64, u64>,
     server_revision: u64,
     last_client_update: u64,
+    last_layout_revision: u64,
     submitted_edit: bool,
+    waiting_for_context: bool,
     layout_deadline: Option<Instant>,
     deltas: PageDeltas,
     patch_base: Option<(u64, u64)>,
@@ -157,7 +161,9 @@ impl<'a> Dialogue<'a> {
             revisions: BTreeMap::from([(1, revision)]),
             server_revision: 1,
             last_client_update: revision,
+            last_layout_revision: revision,
             submitted_edit: false,
+            waiting_for_context: false,
             layout_deadline: Some(Instant::now() + SESSION_TIMEOUT),
             deltas: PageDeltas::default(),
             patch_base: None,
@@ -178,7 +184,7 @@ impl<'a> Dialogue<'a> {
                 () = layout_timeout(self.layout_deadline) => {
                     return Err(format!("No completed layout within {} seconds.", SESSION_TIMEOUT.as_secs()));
                 }
-                changed = updates.changed() => {
+                changed = updates.changed(), if !self.waiting_for_context => {
                     if changed.is_err() { return Ok(()); }
                     let (revision, text) = {
                         let source = updates.borrow_and_update();
@@ -204,6 +210,12 @@ impl<'a> Dialogue<'a> {
                         return Err("rtex moved its source revision backwards.".into());
                     }
                     let unchanged = result.source_revision == self.server_revision;
+                    // rtex debounces each background edit. For a new unit with no context,
+                    // leave the first revision in place until the pass creates a live anchor.
+                    // The watch channel retains the newest text to send as soon as it finishes.
+                    self.waiting_for_context = !unchanged
+                        && result.routed == "background"
+                        && result.reasons == ["NoContext"];
                     self.server_revision = result.source_revision;
                     self.revisions.insert(result.source_revision, revision);
                     if self.revisions.len() > MAX_RECENT_REVISIONS {
@@ -216,6 +228,7 @@ impl<'a> Dialogue<'a> {
                     request_layout_at = (unchanged || result.routed == "fast")
                         .then(|| Instant::now() + LAYOUT_QUIET_PERIOD);
                     if let Some(outcome) = result.outcome {
+
                         let structural = outcome.preamble_changed || !outcome.removed.is_empty()
                             || !outcome.added.is_empty() || outcome.touched.len() > 1;
                         emit(self.events, LiveEvent::Edit { revision, touched: outcome.touched, structural }).await?;
@@ -269,6 +282,7 @@ impl<'a> Dialogue<'a> {
                     return Ok(());
                 }
                 let revision = self.revisions[&self.server_revision];
+
                 if update.status == "error" {
                     Some(status(
                         revision,
@@ -294,14 +308,23 @@ impl<'a> Dialogue<'a> {
                 wall_ms,
                 ..
             } => {
-                let revision = self.revisions.get(&versions.source_revision).copied();
-                let diagnostics = std::mem::take(&mut self.background_diagnostics);
                 let stale = matches!(convergence, Convergence::Stale { .. });
-                if !stale
-                    && versions.source_revision == self.server_revision
-                    && !another_pass(&convergence)
-                {
-                    self.layout_deadline = None;
+                // v0.0.9 installs the capture even when it's stale and uses that layout for
+                // later fast patches. In this case source_revision can name a newer edit;
+                // pending_since is the compiled snapshot's revision plus one.
+                let snapshot = match convergence {
+                    Convergence::Stale { pending_since } => pending_since
+                        .checked_sub(1)
+                        .filter(|rev| *rev <= versions.source_revision),
+                    _ => Some(versions.source_revision),
+                };
+                let revision = snapshot.and_then(|rev| self.revisions.get(&rev).copied());
+                let diagnostics = std::mem::take(&mut self.background_diagnostics);
+                if !stale && versions.source_revision == self.server_revision {
+                    self.waiting_for_context = false;
+                    if !another_pass(&convergence) {
+                        self.layout_deadline = None;
+                    }
                 }
                 let (pdf, pdf_problem) = match wire_event.pdf {
                     Some(Ok(pdf)) => (Some(pdf), None),
@@ -313,9 +336,10 @@ impl<'a> Dialogue<'a> {
                 if let Some(problem) = pdf_problem {
                     diagnostics.push(problem);
                 }
-                let publish = revision.is_some() && !stale && rejected.is_none();
-                // CompiledWithErrors and Stale can still install pages upstream. Failed has no
-                // installed layout, so its zero page count must not reset the delta base.
+                let publish = revision.is_some_and(|rev| rev >= self.last_layout_revision)
+                    && rejected.is_none();
+                // Rejected passes can still install pages upstream. Failed has no installed
+                // layout, so its zero page count must not reset the delta base.
                 self.patch_base = None;
                 let pages = if matches!(compile, CompileStatus::Failed) {
                     if !pages_changed.is_empty() {
@@ -326,6 +350,7 @@ impl<'a> Dialogue<'a> {
                     self.deltas.apply(pages_total, pages_changed, publish)?
                 };
                 if let Some(revision) = revision.filter(|_| publish) {
+                    self.last_layout_revision = revision;
                     self.patch_base = Some((versions.context_revision, versions.layout_version));
                     emit(
                         self.events,
@@ -339,7 +364,8 @@ impl<'a> Dialogue<'a> {
                         },
                     )
                     .await?;
-                    (!diagnostics.is_empty()).then(|| status(revision, diagnostics.join("\n")))
+                    (!stale && !diagnostics.is_empty())
+                        .then(|| status(revision, diagnostics.join("\n")))
                 } else if let Some(revision) = revision.filter(|_| !stale) {
                     rejected.map(|problem| status(revision, with_summaries(problem, &diagnostics)))
                 } else {
@@ -446,42 +472,48 @@ impl ParagraphUpdate {
     fn into_patch(self, revision: u64, page_count: usize) -> Option<LiveEvent> {
         if self.status != "ok"
             || self.context_stale
-            || self.pagination_stale
             || self.fragments.is_empty()
             || self.dl["kind"].as_str() != Some("paragraph")
             || self.dl["unit"].as_str() != Some("sp")
         {
             return None;
         }
+        let provisional = self.pagination_stale || self.fragments.iter().any(|f| f.approximate);
+        if provisional && self.fragments.len() != 1 {
+            return None;
+        }
         let lines = self.dl["lines"].as_array()?.len();
-        let fragments = self
-            .fragments
-            .into_iter()
-            .map(|f| {
-                if f.approximate
-                    || f.page == 0
-                    || f.page > page_count
-                    || f.first_line < 1
-                    || f.last_line < f.first_line
-                    || f.last_line as usize > lines
-                    || f.xs.len() != (f.last_line - f.first_line + 1) as usize
-                    || f.xs.len() != f.baselines.len()
-                {
-                    return None;
-                }
-                Some(LiveFragment {
-                    page: f.page,
-                    first_line: f.first_line,
-                    xs: narrow_coordinates(f.xs)?,
-                    baselines: narrow_coordinates(f.baselines)?,
-                })
-            })
-            .collect::<Option<_>>()?;
+        let mut covered = 0;
+        let mut fragments = Vec::with_capacity(self.fragments.len());
+        for f in self.fragments {
+            if f.page == 0
+                || f.page > page_count
+                || f.first_line < 1
+                || f.first_line as usize != covered + 1
+                || f.last_line < f.first_line
+                || f.last_line as usize > lines
+                || f.xs.len() != (f.last_line - f.first_line + 1) as usize
+                || f.xs.len() != f.baselines.len()
+            {
+                return None;
+            }
+            covered = f.last_line as usize;
+            fragments.push(LiveFragment {
+                page: f.page,
+                first_line: f.first_line,
+                xs: narrow_coordinates(f.xs)?,
+                baselines: narrow_coordinates(f.baselines)?,
+            });
+        }
+        if covered != lines {
+            return None;
+        }
         Some(LiveEvent::Paragraph {
             revision,
             unit: self.par_id,
             dl: self.dl,
             fragments,
+            provisional,
             total_us: self.timing.total_us,
             #[cfg(test)]
             decoded_at: std::time::Instant::now(),
@@ -505,6 +537,8 @@ enum Reply {
 struct EditResult {
     source_revision: u64,
     routed: String,
+    #[serde(default)]
+    reasons: Vec<String>,
     outcome: Option<EditOutcome>,
 }
 

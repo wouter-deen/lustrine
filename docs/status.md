@@ -2,6 +2,30 @@
 
 **Phase 3 / v0.2.0 is ready for operator review.** This is a working-tree build based on `825a736`, not a new commit or tag. Launch with `cargo run --locked` and follow the [v0.2.0 review walkthrough](development.md#v020-review-walkthrough). The v0.3.0 gate remains closed.
 
+## First paragraph in a new section
+
+- rtex can return `NoContext` when the first body paragraph has no captured layout or neighboring paragraph to borrow from. Instead of repeatedly resetting the pass timer, live preview lets the first capture finish and then submits the newest queued revision. A clean superseded capture is used as the new live-patch base under the revision it actually compiled, not the latest source revision. An older frame cannot roll back a newer visible frame.
+- The headless GPUI regression creates a new project and section and types `Now we're doing something that actually works.` at 95 ms intervals with a 600 ms pause after `doing`. Before the fix a continuously typed first paragraph waited for a pause; with only the first-capture fix, resuming after the pause reproduced a freeze on the old text because subsequent patches referenced a discarded layout. With both fixes the first live frame arrived at about **1.43 s**, and the final character appeared in a live frame before waiting for a full layout. This is a workspace-frame observation, not a screen-presentation measurement.
+- On Apple M3 Pro/macOS 27.2.1 with rtex 0.0.9 and TeX Live 2022, formatting, `git diff --check`, strict Clippy, editor diagnostics, the locked build, **168 standard tests**, **17 opt-in TeX/preview/export tests**, and an eight-second launch smoke passed. No manual visual walkthrough, catalog test, or other platform check was run.
+
+## Provisional live paragraph preview
+
+- The preview now keeps an existing, anchored paragraph on one native page responsive when glyph height or line wrapping changes. The footer marks the result provisional until the full layout arrives; stale ink under the new rows is covered in the interim. Exact patches, background pagination, and PDF export are unchanged. Structural edits, stale context, split or off-page placement, and unsupported graphics still require full layout.
+- The real-engine regression on Apple M3 Pro/macOS 27.2.1, rtex 0.0.9 and TeX Live 2022 prepared provisional frames for **56/56** edits at about 75 ms intervals, including typing through the wrap and deleting back to one line, with the default packages enabled. Submission to prepared frame was **3.65 ms median / 5.80 ms p95**. The unchanged word-swap benchmark reported **6.17 ms median / 9.51 ms p95**, with 156 of 157 paragraph frames counted during the burst. Neither test timed screen presentation.
+- Formatting, `git diff --check`, strict Clippy, editor diagnostics, the locked build, **166 standard tests**, and **16 opt-in TeX/preview/export tests** passed. An eight-second launch smoke observed the rtex child and isolated SQLite initialization. No manual visual walkthrough, catalog test, or other platform check was run.
+
+## Preview timing investigation
+
+- The footer displays rtex’s timing for the current frame: `ParagraphUpdate.timing.total_us` for an accepted live patch, or `LayoutUpdate.wall_ms` for a full layout. The latter replaces the former once the layout arrives; neither number measures keystroke-to-screen latency. No production preview behavior changed.
+- The typing benchmark now retains the last converged frame received during the burst, so it no longer waits for that frame a second time at slow edit intervals. It reports rtex’s first and final layout timings separately from submission-to-frame latency.
+- On Apple M3 Pro/macOS 27.2.1, rtex 0.0.9 and TeX Live 2022, the two-page Basic-shaping fixture reported **1070 ms** for the initial rtex layout. At 75 ms between edits, **156/156** edits produced a live paragraph frame; median rtex time was **2.21 ms**, and median submission-to-prepared-frame time was **6.12 ms** (p95 **9.70 ms**). The final layout settled **589 ms** after submission, with **179 ms** reported by rtex. At 1000 ms between edits, **12/12** produced a live paragraph frame and a full layout followed each. Median rtex paragraph time was **0.49 ms**.
+- Formatting, `git diff --check`, strict Clippy, editor diagnostics, the locked build, **162 standard tests**, and **15 opt-in TeX/preview/export tests** passed on macOS. No keystroke-to-screen measurement, manual visual walkthrough, catalog test, or other platform check was run.
+
+## Character-by-character preview follow-up
+
+- A temporary headless probe appended ` A few more letters now make it wrap onto the next line.` (one character every 75 ms) to `Here is a plain paragraph with enough ordinary words to fill most of the first line.` in a new project with a second paragraph below. On Apple M3 Pro/macOS 27.2.1, rtex 0.0.9 and TeX Live 2022, the space got a live frame, but the following `A` increased the first row's height by about 0.12 pt without changing its baseline or line count. rtex returned a successful live update, which the renderer rejected because its row extents no longer exactly matched the current layout. After wrapping, rtex marked the two-row updates as pagination-stale with approximate placement; the protocol adapter rejected those too.
+- The converged preview frame arrived **1.51 s** after the last character with default packages. Removing only `biblatex` in the same probe reduced the wait to **0.56 s**, but the live-patch rejections remained. These are prepared-frame measurements, not screen-presentation timings. The temporary probe and tracing were removed; no runtime behavior changed. The user's project and other platforms were not tested. Formatting, strict Clippy, editor diagnostics, and 162 standard tests passed after the probe was removed.
+
 ## Default quotation package
 
 - New blank projects enable `csquotes` and load it before the managed `biblatex` entry. Existing projects keep their package selections, and a literal custom-preamble load still takes precedence.

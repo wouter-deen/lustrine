@@ -856,10 +856,21 @@ impl Workspace {
             return "Updating · Last rendered preview".into();
         }
         match frame.timing {
-            Timing::Paragraph { total_us, .. } => format!(
-                "Live paragraph · rtex {:.1} ms · Layout pending",
-                total_us as f64 / 1000.
-            ),
+            Timing::Paragraph {
+                total_us,
+                provisional,
+                ..
+            } => {
+                let state = if provisional {
+                    "Provisional paragraph"
+                } else {
+                    "Live paragraph"
+                };
+                format!(
+                    "{state} · rtex {:.1} ms · Layout pending",
+                    total_us as f64 / 1000.
+                )
+            }
             Timing::Layout { wall_ms, converged } => {
                 let state = if converged {
                     ""

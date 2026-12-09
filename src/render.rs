@@ -53,6 +53,15 @@ impl RowGeometry {
     fn extent(self) -> (i32, i32, i32) {
         (self.w, self.h, self.d)
     }
+
+    fn bounds_at(self, x: i32, baseline: i32) -> Rect {
+        Rect {
+            x: sp(x),
+            y: sp(f64::from(baseline) - f64::from(self.h)),
+            w: sp(self.w),
+            h: sp(f64::from(self.h) + f64::from(self.d)),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -79,6 +88,13 @@ pub(crate) struct Page {
     other: Marks,
     rows: Vec<PageRow>,
     images: Arc<[Arc<RenderImage>]>,
+    provisional: Vec<Arc<Provisional>>,
+}
+
+struct Provisional {
+    unit: i64,
+    area: Rect,
+    rows: Vec<Marks>,
 }
 
 #[derive(Clone)]
@@ -104,6 +120,26 @@ struct Rect {
     y: f32,
     w: f32,
     h: f32,
+}
+
+impl Rect {
+    fn union(self, other: Self) -> Self {
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        Self {
+            x,
+            y,
+            w: (self.x + self.w).max(other.x + other.w) - x,
+            h: (self.y + self.h).max(other.y + other.h) - y,
+        }
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        self.x < other.x + other.w
+            && other.x < self.x + self.w
+            && self.y < other.y + other.h
+            && other.y < self.y + self.h
+    }
 }
 
 struct GlyphSpace {
@@ -226,6 +262,7 @@ impl Page {
             other,
             rows,
             images,
+            provisional: Vec::new(),
         })
     }
 
@@ -285,7 +322,11 @@ impl Page {
     ) -> Result<Self, String> {
         const GEOMETRY: &str =
             "Live update changed the unit's anchored row geometry; waiting for a full layout.";
-        if unit <= 0 || rows.is_empty() || rows.len() > self.rows.len() {
+        if unit <= 0
+            || rows.is_empty()
+            || rows.len() > self.rows.len()
+            || self.provisional.iter().any(|p| p.unit == unit)
+        {
             return Err(GEOMETRY.into());
         }
         let mut placements = HashMap::with_capacity(rows.len());
@@ -295,27 +336,17 @@ impl Page {
             }
         }
         let dl = DisplayList::parse(dl, "paragraph")?;
-        // Binary paragraph lists only put the optional initial stack-0 color in
-        // `other` for the supported live path. It must not supply unanchored ink.
-        if dl.other.len() > 1
-            || dl.other.iter().any(|item| {
-                let record = ColorRecord::deserialize(item);
-                !matches!(record, Ok(("c", 0, Some(0), _)))
-            })
-        {
-            return Err(
-                "Live update has unanchored drawing or color state; waiting for a full layout."
-                    .into(),
-            );
-        }
-        let mut decoder = Decoder::new(&dl, fonts);
-        decoder.marks(&dl.other, (0., 0.))?;
+        let mut decoder = Decoder::paragraph(&dl, fonts)?;
         let mut replacements = HashMap::with_capacity(rows.len());
         for old in self.rows.iter().filter(|row| row.unit == unit) {
             let placement = placements.remove(&old.row).ok_or(GEOMETRY)?;
             let line = dl.lines.get(placement.row as usize - 1).ok_or(GEOMETRY)?;
             if (placement.x, placement.baseline) != (old.geometry.x, old.geometry.y)
                 || line.geometry.extent() != old.geometry.extent()
+                || self.provisional.iter().any(|p| {
+                    p.area
+                        .overlaps(old.geometry.bounds_at(placement.x, placement.baseline))
+                })
             {
                 return Err(GEOMETRY.into());
             }
@@ -387,18 +418,119 @@ impl Page {
                 Ok(row)
             })
             .collect::<Result<_, String>>()?;
-        check_complexity(
-            self.other.records
-                + page_rows.len()
-                + page_rows.iter().map(|r| r.marks.records).sum::<usize>(),
-            self.other.segments + page_rows.iter().map(|r| r.marks.segments).sum::<usize>(),
-        )?;
+        self.with_patches(page_rows, self.provisional.clone())
+    }
+
+    /// Display a complete, single-page paragraph at its verified first-row anchor.
+    /// Keep the captured rows for future anchoring; only the painted snapshot is provisional.
+    pub(crate) fn replace_provisional_unit(
+        &self,
+        unit: i64,
+        dl: &Value,
+        placements: &[RowPlacement],
+        fonts: &mut FontCache,
+    ) -> Result<Self, String> {
+        const UNSAFE: &str = "Cannot place the provisional paragraph on the current page.";
+        let first = placements.first().filter(|p| p.row == 1).ok_or(UNSAFE)?;
+        if self.anchored_unit(std::slice::from_ref(first)) != Some(unit) {
+            return Err(UNSAFE.into());
+        }
+        let dl = DisplayList::parse(dl, "paragraph")?;
+        if dl.lines.len() != placements.len() {
+            return Err(UNSAFE.into());
+        }
+        let mut decoder = Decoder::paragraph(&dl, fonts)?;
+        let mut old = self.rows.iter().skip_while(|r| r.unit != unit);
+        let mut last_baseline = None;
+        for (index, row) in old.by_ref().take_while(|r| r.unit == unit).enumerate() {
+            if i32::try_from(index + 1).ok() != Some(row.row)
+                || last_baseline.is_some_and(|y| y >= row.geometry.y)
+                || !row.patchable
+                || row.ink != decoder.graphics.ink
+            {
+                return Err(UNSAFE.into());
+            }
+            last_baseline = Some(row.geometry.y);
+        }
+        if old.any(|r| r.unit == unit) {
+            return Err(UNSAFE.into());
+        }
+
+        let offset = |p: &RowPlacement, g: RowGeometry| {
+            (
+                f64::from(p.x) - f64::from(g.x),
+                f64::from(p.baseline) - f64::from(g.y),
+            )
+        };
+        let delta = offset(first, dl.lines[0].geometry);
+        let mut last_baseline = None;
+        let mut area: Option<Rect> = None;
+        let mut rows = Vec::with_capacity(dl.lines.len());
+        for (index, (line, placement)) in dl.lines.iter().zip(placements).enumerate() {
+            let geometry = line.geometry;
+            if i32::try_from(index + 1).ok() != Some(placement.row)
+                || last_baseline.is_some_and(|y| y >= placement.baseline)
+                || offset(placement, geometry) != delta
+                || line.unit != 0
+                || line.row != 0
+                || line.items.iter().any(|item| {
+                    !matches!(item.get(0).and_then(Value::as_str), Some("g" | "r" | "m"))
+                })
+                || geometry.w <= 0
+                || geometry.h < 0
+                || geometry.d < 0
+            {
+                return Err(UNSAFE.into());
+            }
+            let bounds = geometry.bounds_at(placement.x, placement.baseline);
+            if bounds.x < 0.
+                || bounds.y < 0.
+                || bounds.x + bounds.w > self.width
+                || bounds.y + bounds.h > self.height
+            {
+                return Err(UNSAFE.into());
+            }
+            area = Some(area.map_or(bounds, |area| area.union(bounds)));
+            last_baseline = Some(placement.baseline);
+            rows.push(decoder.marks(&line.items, delta)?);
+        }
+        decoder.graphics.finish()?;
+        let area = area.ok_or(UNSAFE)?;
+        if self
+            .provisional
+            .iter()
+            .any(|p| p.unit == unit || p.area.overlaps(area))
+        {
+            return Err(UNSAFE.into());
+        }
+        let mut provisional = self.provisional.clone();
+        provisional.push(Arc::new(Provisional { unit, area, rows }));
+        self.with_patches(self.rows.clone(), provisional)
+    }
+
+    fn with_patches(
+        &self,
+        rows: Vec<PageRow>,
+        provisional: Vec<Arc<Provisional>>,
+    ) -> Result<Self, String> {
+        let (records, segments) = rows
+            .iter()
+            .map(|r| &r.marks)
+            .chain(provisional.iter().flat_map(|p| &p.rows))
+            .fold(
+                (self.other.records, self.other.segments),
+                |(records, segments), marks| {
+                    (records + 1 + marks.records, segments + marks.segments)
+                },
+            );
+        check_complexity(records, segments)?;
         Ok(Self {
             width: self.width,
             height: self.height,
             other: self.other.clone(),
-            rows: page_rows,
+            rows,
             images: self.images.clone(),
+            provisional,
         })
     }
 
@@ -434,12 +566,12 @@ impl Page {
             let at = |x: f32, y: f32| paper.origin + point(px(x * scale), px(y * scale));
             let rectangle =
                 |r: &Rect| Bounds::new(at(r.x, r.y), size(px(r.w * scale), px(r.h * scale)));
-            let color = |&Ink(r, g, b)| Rgba { r, g, b, a: 1. };
-            for marks in std::iter::once(&self.other).chain(self.rows.iter().map(|r| &r.marks)) {
+            let color = |Ink(r, g, b)| Rgba { r, g, b, a: 1. };
+            let paint_marks = |marks: &Marks, window: &mut Window| {
                 for mark in marks.list.iter() {
                     match mark {
                         Mark::Rule { rect, ink } => {
-                            window.paint_quad(fill(rectangle(rect), color(ink)))
+                            window.paint_quad(fill(rectangle(rect), color(*ink)))
                         }
                         Mark::Glyph {
                             space,
@@ -450,7 +582,7 @@ impl Page {
                                 let (x, y) = space.at(x, y);
                                 at(x, y)
                             }) {
-                                window.paint_path(path, color(ink));
+                                window.paint_path(path, color(*ink));
                             }
                         }
                         Mark::Image { rect, image } => {
@@ -467,6 +599,19 @@ impl Page {
                             }
                         }
                     }
+                }
+            };
+            paint_marks(&self.other, window);
+            for row in &self.rows {
+                if !self.provisional.iter().any(|p| p.unit == row.unit) {
+                    paint_marks(&row.marks, window);
+                }
+            }
+            for paragraph in &self.provisional {
+                // Until pagination catches up, obscure stale ink where new rows would overlap it.
+                window.paint_quad(fill(rectangle(&paragraph.area), rgb(0xffffff)));
+                for row in &paragraph.rows {
+                    paint_marks(row, window);
                 }
             }
         });
@@ -488,6 +633,24 @@ impl<'list, 'cache> Decoder<'list, 'cache> {
             graphics: Graphics::default(),
             segments: 0,
         }
+    }
+
+    fn paragraph(dl: &'list DisplayList, fonts: &'cache mut FontCache) -> Result<Self, String> {
+        // Binary paragraph lists may initialize stack-0 color but must not supply unanchored ink.
+        if dl.other.len() > 1
+            || dl.other.iter().any(|item| {
+                let record = ColorRecord::deserialize(item);
+                !matches!(record, Ok(("c", 0, Some(0), _)))
+            })
+        {
+            return Err(
+                "Live update has unanchored drawing or color state; waiting for a full layout."
+                    .into(),
+            );
+        }
+        let mut decoder = Self::new(dl, fonts);
+        decoder.marks(&dl.other, (0., 0.))?;
+        Ok(decoder)
     }
 
     fn marks(&mut self, items: &[Value], (dx, dy): (f64, f64)) -> Result<Marks, String> {

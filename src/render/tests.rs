@@ -146,6 +146,91 @@ fn rejects_partial_duplicate_shifted_or_changed_geometry() {
 }
 
 #[test]
+fn provisional_rows_replace_grown_or_shrunken_text_without_moving_anchors() {
+    let old = old_page();
+    let third = RowPlacement {
+        row: 3,
+        x: 500,
+        baseline: 6000,
+    };
+    let mut growing = edited_paragraph();
+    growing["lines"][0]["h"] = json!(700);
+    growing["lines"].as_array_mut().unwrap().push(row(
+        0,
+        0,
+        0,
+        3600,
+        json!([["r", 25, 3581, 30, 8]]),
+    ));
+    let provisional = old
+        .replace_provisional_unit(
+            17,
+            &growing,
+            &[FIRST, SECOND, third],
+            &mut FontCache::default(),
+        )
+        .unwrap();
+    let [overlay] = provisional.provisional.as_slice() else {
+        panic!("expected one overlay")
+    };
+    assert_eq!(overlay.unit, 17);
+    assert_eq!(overlay.rows.len(), 3);
+    assert_eq!(overlay.area.y, sp(2300));
+    let (rect, _) = rule(&overlay.rows[2].list[0]);
+    assert_eq!(rect.y, sp(5981));
+    assert!(overlay.area.overlaps(Rect {
+        x: sp(505),
+        y: sp(5900),
+        w: sp(200),
+        h: sp(8)
+    }));
+    assert_eq!(provisional.anchored_unit(&[FIRST, SECOND]), Some(17));
+    assert!(Arc::ptr_eq(
+        &old.rows[2].marks.list,
+        &provisional.rows[2].marks.list
+    ));
+    assert!(old.provisional.is_empty());
+
+    let mut shrinking = growing;
+    shrinking["lines"].as_array_mut().unwrap().truncate(1);
+    let shrink = old
+        .replace_provisional_unit(17, &shrinking, &[FIRST], &mut FontCache::default())
+        .unwrap();
+    assert_eq!(shrink.provisional[0].rows.len(), 1);
+    assert_eq!(shrink.rows.len(), old.rows.len());
+}
+
+#[test]
+fn provisional_rows_require_complete_locally_anchored_geometry_and_safe_ink() {
+    let old = old_page();
+    let dl = edited_paragraph();
+    let stage = |dl: &Value, rows: &[RowPlacement]| {
+        old.replace_provisional_unit(17, dl, rows, &mut FontCache::default())
+    };
+    assert!(stage(&dl, &[FIRST, SECOND]).is_ok());
+    for invalid in [
+        vec![FIRST],
+        vec![SECOND, FIRST],
+        vec![
+            FIRST,
+            RowPlacement {
+                baseline: 4201,
+                ..SECOND
+            },
+        ],
+        vec![RowPlacement { x: 501, ..FIRST }, SECOND],
+    ] {
+        assert!(stage(&dl, &invalid).is_err());
+    }
+    let mut off_page = dl.clone();
+    off_page["lines"][0]["h"] = json!(3001);
+    assert!(stage(&off_page, &[FIRST, SECOND]).is_err());
+    let mut colored = dl;
+    colored["lines"][0]["items"] = json!([["c", 0, 0, "1 0 0 rg"]]);
+    assert!(stage(&colored, &[FIRST, SECOND]).is_err());
+}
+
+#[test]
 fn replaces_only_this_pages_rows_of_a_split_unit() {
     let old = Page::decode(page(
         json!([

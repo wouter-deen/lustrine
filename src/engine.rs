@@ -589,8 +589,7 @@ enum Convergence {
         reasons: Vec<String>,
     },
     Stale {
-        #[serde(rename = "pending_since")]
-        _pending_since: u64,
+        pending_since: u64,
     },
 }
 

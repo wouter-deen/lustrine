@@ -2,6 +2,9 @@
 
 ## 0.2.0 — Writing Experience
 
+- Keep eligible paragraphs in the native preview responsive when a typed glyph changes line height or the paragraph wraps. The footer marks approximate placement until the full layout arrives.
+- Let the first layout for a new paragraph finish during typing, and keep live updates working when a background layout finishes after typing resumes.
+
 - Replaced the block-card writing surface with one native GPUI Kit code editor with line numbers. The editor shows the immediate body of the selected section as LaTeX; the section title, children, and siblings are not part of that source. The root source is the leading document content before the first section.
 - Added nested sidebar actions for sections, subsections, and subsubsections. A new item opens a separate one-line section-name field; Enter focuses its source. An always-visible icon rail switches between the section tree, document settings, and the Package Store. New/Open are in the File menu. Project history in the title bar provides recents and recovery when entries exist; Details remains available for the author and custom preamble.
 - Added the Package Store for searching and installing TeX Live packages. When the configured mirror is too new, the store tries the verified archive for the installed release. **Settings → Enabled packages** shows the built-in `geometry` package and per-document choices, which are undoable and saved in the project. **Manage installed…** offers one scrollable list of local packages without pagination. Settings offers visual options for supported packages.

@@ -38,6 +38,13 @@ async fn real_rtex_typing_pipeline() {
     })
     .await;
     let initial_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let Timing::Layout {
+        wall_ms: initial_rtex_layout_ms,
+        ..
+    } = initial.timing
+    else {
+        unreachable!()
+    };
     assert!(
         initial
             .pages
@@ -60,6 +67,7 @@ async fn real_rtex_typing_pipeline() {
     let mut compose_us = Vec::<u64>::new();
     let mut pipeline_us = Vec::<u64>::new();
     let mut layouts = 0usize;
+    let mut latest_converged = None;
     let deadline = Instant::now() + BURST;
     let mut next_send = Instant::now();
     let mut last_send = next_send;
@@ -79,14 +87,19 @@ async fn real_rtex_typing_pipeline() {
             }
             update = frames.recv() => match update.expect("preview worker output closed") {
                 Update::Frame(frame) => match frame.timing {
-                    Timing::Paragraph { total_us, compose_us: elapsed } => {
+                    Timing::Paragraph { total_us, compose_us: elapsed, .. } => {
                         if let Some(sent_at) = submitted.remove(&frame.revision) {
                             pipeline_us.push(sent_at.elapsed().as_micros() as u64);
                             engine_us.push(total_us);
                             compose_us.push(elapsed);
                         }
                     }
-                    Timing::Layout { .. } => layouts += 1,
+                    Timing::Layout { converged, .. } => {
+                        layouts += 1;
+                        if converged && frame.revision == revision {
+                            latest_converged = Some((frame, Instant::now()));
+                        }
+                    }
                 },
                 Update::Status { message, .. } => eprintln!("benchmark status: {message}"),
                 Update::Stopped(result) => panic!("preview stopped: {result:?}"),
@@ -95,17 +108,31 @@ async fn real_rtex_typing_pipeline() {
     }
 
     let final_revision = revision;
-    let final_frame = next_frame(&mut frames, |f| {
-        f.revision == final_revision
-            && matches!(
-                f.timing,
-                Timing::Layout {
-                    converged: true,
-                    ..
-                }
-            )
-    })
-    .await;
+    // At slower cadences the last edit can settle before the burst ends.
+    let (final_frame, settled_at) = match latest_converged {
+        Some((frame, at)) if frame.revision == final_revision => (frame, at),
+        _ => {
+            let frame = next_frame(&mut frames, |f| {
+                f.revision == final_revision
+                    && matches!(
+                        f.timing,
+                        Timing::Layout {
+                            converged: true,
+                            ..
+                        }
+                    )
+            })
+            .await;
+            (frame, Instant::now())
+        }
+    };
+    let Timing::Layout {
+        wall_ms: final_rtex_layout_ms,
+        ..
+    } = final_frame.timing
+    else {
+        unreachable!()
+    };
 
     assert!(
         final_frame
@@ -115,7 +142,7 @@ async fn real_rtex_typing_pipeline() {
         "final frame was not native"
     );
     let missing = submitted.len();
-    let settle_ms = last_send.elapsed().as_secs_f64() * 1000.0;
+    let settle_ms = settled_at.duration_since(last_send).as_secs_f64() * 1000.0;
     pipeline_us.sort_unstable();
     engine_us.sort_unstable();
     compose_us.sort_unstable();
@@ -125,7 +152,7 @@ async fn real_rtex_typing_pipeline() {
             .copied()
     };
     eprintln!(
-        "rtex pipeline: interval_ms={interval_ms} basic_fonts={use_basic} burst_s={} sent={sent} fast_frames={} missing_during_burst={missing} full_layout_frames={layouts} initial_layout_ms={initial_ms:.1} pipeline_us_median={:?} p95={:?} rtex_us_median={:?} p95={:?} post_decode_us_median={:?} p95={:?} settle_ms={settle_ms:.1} final_revision={} final_native_pages={} host={}-{}",
+        "rtex pipeline: interval_ms={interval_ms} basic_fonts={use_basic} burst_s={} sent={sent} fast_frames={} missing_during_burst={missing} full_layout_frames={layouts} initial_layout_ms={initial_ms:.1} initial_rtex_layout_ms={initial_rtex_layout_ms} pipeline_us_median={:?} p95={:?} rtex_us_median={:?} p95={:?} post_decode_us_median={:?} p95={:?} settle_ms={settle_ms:.1} final_rtex_layout_ms={final_rtex_layout_ms} final_revision={} final_native_pages={} host={}-{}",
         BURST.as_secs(),
         pipeline_us.len(),
         percentile(&pipeline_us, 50),

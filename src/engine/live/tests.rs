@@ -26,9 +26,16 @@ fn paragraph(server: u64, version: u64) -> Value {
         "event": "ParagraphUpdate", "par_id": 4, "edit_id": 1,
         "versions": {"source_revision": server, "context_revision": version, "engine_generation": 0, "layout_version": version},
         "status": "ok", "reasons": [], "diagnostics": [], "context_stale": false, "pagination_stale": false,
-        "fragments": [{"page": 1, "first_line": 1, "last_line": 1, "x": 410, "xs": [410], "baselines": [560], "approximate": false}],
+        "fragments": [paragraph_fragment(1, 1, &[560], false)],
         "dl": {"kind": "paragraph", "unit": "sp", "lines": [{}]},
         "timing": {"total_us": 27, "tex_us": 6, "traverse_us": 17, "pack_us": 4}
+    })
+}
+
+fn paragraph_fragment(page: usize, first_line: i32, baselines: &[i32], approximate: bool) -> Value {
+    json!({
+        "page": page, "first_line": first_line, "last_line": first_line + baselines.len() as i32 - 1,
+        "x": 410, "xs": vec![410; baselines.len()], "baselines": baselines, "approximate": approximate
     })
 }
 
@@ -164,7 +171,161 @@ fn maps_events_before_reply_and_coalesces_while_waiting() {
 }
 
 #[test]
-fn error_and_stale_passes_repair_the_next_delta_without_replacing_preview() {
+fn no_context_waits_for_a_layout_then_submits_only_latest_text() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let (host, child) = tokio::io::duplex(8192);
+        let (host_in, host_out) = tokio::io::split(host);
+        let (child_in, mut child_out) = tokio::io::split(child);
+        let mut commands = BufReader::new(child_in);
+        let (updates, mut incoming) = watch::channel(Source {
+            revision: 10,
+            text: "heading".into(),
+        });
+        let (events, mut outgoing) = mpsc::channel(8);
+        let mut wire = Wire::new(BufReader::new(host_in), host_out, root.path(), root.path());
+        let mut dialogue = Dialogue::new(10, &events);
+        let mut fault_revision = 10;
+        let driver = async {
+            send_line(&mut child_out, converged(1, 1, vec![page(1, true)])).await;
+            assert!(matches!(
+                outgoing.recv().await.unwrap(),
+                LiveEvent::Layout { revision: 10, .. }
+            ));
+            updates.send_replace(Source {
+                revision: 11,
+                text: "N".into(),
+            });
+            assert_eq!(
+                command(&mut commands).await["text"],
+                format!("{PAGE_ORIGIN_GUARD}N")
+            );
+            send_line(
+                &mut child_out,
+                json!({"reply": "set_document", "result": {
+                    "source_revision": 2, "routed": "background", "reasons": ["NoContext"]
+                }}),
+            )
+            .await;
+            updates.send_replace(Source {
+                revision: 12,
+                text: "No".into(),
+            });
+            updates.send_replace(Source {
+                revision: 13,
+                text: "Now".into(),
+            });
+            send_line(
+                &mut child_out,
+                layout(
+                    2,
+                    2,
+                    1,
+                    vec![],
+                    json!({"state": "Stale", "pending_since": 2}),
+                ),
+            )
+            .await;
+            assert!(matches!(
+                outgoing.recv().await.unwrap(),
+                LiveEvent::Layout {
+                    revision: 10,
+                    converged: false,
+                    ..
+                }
+            ));
+            assert!(
+                timeout(Duration::from_millis(45), commands.fill_buf())
+                    .await
+                    .is_err(),
+                "a stale layout must not release the pending no-context edit"
+            );
+            send_line(&mut child_out, converged(2, 3, vec![])).await;
+            assert!(matches!(
+                outgoing.recv().await.unwrap(),
+                LiveEvent::Layout { revision: 11, .. }
+            ));
+            assert_eq!(
+                command(&mut commands).await["text"],
+                format!("{PAGE_ORIGIN_GUARD}Now")
+            );
+            send_line(&mut child_out, json!({"reply": "set_document", "result": {"source_revision": 3, "routed": "fast"}})).await;
+            send_line(&mut child_out, paragraph(3, 3)).await;
+            assert!(matches!(
+                outgoing.recv().await.unwrap(),
+                LiveEvent::Paragraph { revision: 13, .. }
+            ));
+            drop(updates);
+        };
+        let (result, ()) = timeout(Duration::from_secs(8), async {
+            tokio::join!(
+                dialogue.run(&mut wire, &mut incoming, &mut fault_revision),
+                driver
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, Ok(()));
+    });
+}
+
+#[test]
+fn stale_capture_uses_snapshot_revision_and_anchors_current_paragraphs() {
+    run(async {
+        let (events, mut output) = mpsc::channel(8);
+        let mut dialogue = Dialogue::new(19, &events);
+        event(&mut dialogue, converged(1, 1, vec![page(1, true)])).await;
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            LiveEvent::Layout { revision: 19, .. }
+        ));
+        dialogue.server_revision = 6;
+        dialogue.revisions.extend([(5, 25), (6, 40)]);
+        let mut changed = page(1, true);
+        changed["dl"]["glyphs"] = json!(7);
+        event(
+            &mut dialogue,
+            layout(
+                6,
+                2,
+                1,
+                vec![changed],
+                json!({"state": "Stale", "pending_since": 6}),
+            ),
+        )
+        .await;
+        assert!(matches!(output.try_recv().unwrap(),
+            LiveEvent::Layout { revision: 25, converged: false, pages, .. } if pages[0].dl["glyphs"] == 7));
+        event(&mut dialogue, paragraph(6, 1)).await;
+        assert!(
+            output.try_recv().is_err(),
+            "previous anchors must not be used"
+        );
+        event(&mut dialogue, paragraph(6, 2)).await;
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            LiveEvent::Paragraph { revision: 40, .. }
+        ));
+        event(
+            &mut dialogue,
+            layout(
+                6,
+                3,
+                1,
+                vec![],
+                json!({"state": "Stale", "pending_since": 2}),
+            ),
+        )
+        .await;
+        assert!(
+            output.try_recv().is_err(),
+            "a backing layout must not go backwards"
+        );
+    });
+}
+
+#[test]
+fn error_and_unmapped_passes_repair_the_next_delta_without_replacing_preview() {
     run(async {
         let (events, mut output) = mpsc::channel(10);
         let mut dialogue = Dialogue::new(19, &events);
@@ -196,7 +357,7 @@ fn error_and_stale_passes_repair_the_next_delta_without_replacing_preview() {
             2,
             1,
             vec![first],
-            json!({"state": "Stale", "pending_since": 2}),
+            json!({"state": "Stale", "pending_since": 0}),
         );
         event(&mut dialogue, stale).await;
         assert!(output.try_recv().is_err());
@@ -292,23 +453,25 @@ fn error_and_stale_passes_repair_the_next_delta_without_replacing_preview() {
     });
 }
 
-#[test]
-fn accepts_only_exact_safe_paragraph_placements() {
-    let make = |value| {
-        let Event::ParagraphUpdate(update) = serde_json::from_value(value).unwrap() else {
-            unreachable!()
-        };
-        update.into_patch(40, 1)
+fn paragraph_patch(value: Value) -> Option<LiveEvent> {
+    let Event::ParagraphUpdate(update) = serde_json::from_value(value).unwrap() else {
+        unreachable!()
     };
+    update.into_patch(40, 2)
+}
+
+#[test]
+fn validates_paragraph_status_context_and_bounds() {
     let original = paragraph(2, 1);
     let LiveEvent::Paragraph {
         revision: 40,
         unit: 4,
         fragments,
+        provisional: false,
         total_us: 27,
         dl,
         ..
-    } = make(original.clone()).unwrap()
+    } = paragraph_patch(original.clone()).unwrap()
     else {
         panic!("expected a paragraph")
     };
@@ -321,15 +484,116 @@ fn accepts_only_exact_safe_paragraph_placements() {
         ("/status", json!("ok_degraded")),
         ("/status", json!("removed")),
         ("/context_stale", json!(true)),
-        ("/pagination_stale", json!(true)),
-        ("/fragments/0/approximate", json!(true)),
-        ("/fragments/0/page", json!(2)),
+        ("/fragments/0/page", json!(0)),
+        ("/fragments/0/page", json!(3)),
+        ("/fragments/0/first_line", json!(0)),
         ("/fragments/0/last_line", json!(2)),
+        ("/fragments/0/xs", json!([])),
+        ("/fragments/0/baselines", json!([])),
         ("/fragments/0/xs/0", json!(i64::MAX)),
+        ("/fragments/0/baselines/0", json!(i64::MIN)),
     ] {
-        let mut altered = original.clone();
-        *altered.pointer_mut(pointer).unwrap() = value;
-        assert!(make(altered).is_none(), "accepted {pointer}");
+        for provisional in [false, true] {
+            let mut altered = original.clone();
+            altered["pagination_stale"] = json!(provisional);
+            *altered.pointer_mut(pointer).unwrap() = value.clone();
+            assert!(
+                paragraph_patch(altered).is_none(),
+                "accepted {pointer} with provisional={provisional}"
+            );
+        }
+    }
+}
+
+#[test]
+fn forwards_growing_and_shrinking_provisional_paragraphs_at_the_current_versions() {
+    run(async {
+        let (events, mut output) = mpsc::channel(4);
+        let mut dialogue = Dialogue::new(10, &events);
+        event(&mut dialogue, converged(1, 1, vec![page(1, true)])).await;
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            LiveEvent::Layout { .. }
+        ));
+        dialogue.server_revision = 2;
+        dialogue.revisions.insert(2, 40);
+        let mut grown = paragraph(2, 1);
+        grown["pagination_stale"] = json!(true);
+        grown["dl"]["lines"] = json!([{}, {}]);
+        grown["fragments"] = json!([paragraph_fragment(1, 1, &[560, 600], true)]);
+        for (field, wrong) in [
+            ("source_revision", 1),
+            ("context_revision", 2),
+            ("layout_version", 2),
+        ] {
+            let mut stale = grown.clone();
+            stale["versions"][field] = json!(wrong);
+            event(&mut dialogue, stale).await;
+            assert!(output.try_recv().is_err(), "accepted mismatched {field}");
+        }
+        event(&mut dialogue, grown.clone()).await;
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            LiveEvent::Paragraph { revision: 40, unit: 4, provisional: true, fragments, .. }
+                if fragments.len() == 1 && fragments[0].baselines == [560, 600]
+        ));
+
+        // An approximate fragment must never escape the provisional path, even if the flag pair is inconsistent.
+        grown["pagination_stale"] = json!(false);
+        assert!(matches!(
+            paragraph_patch(grown),
+            Some(LiveEvent::Paragraph {
+                provisional: true,
+                ..
+            })
+        ));
+
+        dialogue.server_revision = 3;
+        dialogue.revisions.insert(3, 50);
+        let mut shrunk = paragraph(3, 1);
+        shrunk["pagination_stale"] = json!(true);
+        event(&mut dialogue, shrunk).await;
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            LiveEvent::Paragraph { revision: 50, unit: 4, provisional: true, fragments, .. }
+                if fragments.len() == 1 && fragments[0].baselines == [560]
+        ));
+    });
+}
+
+#[test]
+fn requires_complete_ordered_coverage_and_one_fragment_when_provisional() {
+    let mut update = paragraph(2, 1);
+    update["dl"]["lines"] = json!([{}, {}, {}]);
+    let first = paragraph_fragment(1, 1, &[560], false);
+    let rest = paragraph_fragment(2, 2, &[100, 140], false);
+    update["fragments"] = json!([first.clone(), rest.clone()]);
+    assert!(matches!(
+        paragraph_patch(update.clone()),
+        Some(LiveEvent::Paragraph { provisional: false, fragments, .. })
+            if fragments.len() == 2 && fragments[1].page == 2 && fragments[1].first_line == 2
+    ));
+
+    for fragments in [
+        json!([]),
+        json!([rest.clone()]),
+        json!([first.clone()]),
+        json!([first.clone(), paragraph_fragment(2, 3, &[140], false)]),
+        json!([paragraph_fragment(1, 1, &[560, 600], false), rest.clone()]),
+        json!([rest, first.clone()]),
+    ] {
+        update["fragments"] = fragments;
+        assert!(paragraph_patch(update.clone()).is_none());
+    }
+
+    update["pagination_stale"] = json!(true);
+    for fragments in [
+        json!([first.clone()]),
+        json!([paragraph_fragment(1, 2, &[600, 640], true)]),
+        json!([first, paragraph_fragment(1, 2, &[600, 640], true)]),
+    ] {
+        update["fragments"] = fragments;
+        assert!(paragraph_patch(update.clone()).is_none());
     }
 }
 
@@ -541,6 +805,7 @@ async fn settle(
                 LiveEvent::Paragraph {
                     revision,
                     fragments,
+                    provisional: false,
                     ..
                 } if revision == wanted => {
                     assert!(!fragments.is_empty());
