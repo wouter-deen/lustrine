@@ -18,7 +18,8 @@ use gpui_kit::{
 use super::Workspace;
 use crate::document::{FontSize, Length, Orientation, PageMargins, PaperSize, Settings, Template};
 
-const PRESETS: [(Template, &str); 3] = [
+const PRESETS: [(Template, &str); 4] = [
+    (Template::A4, "A4"),
     (Template::Letter, "Letter"),
     (Template::Article, "Letter (1 in)"),
     (Template::Compact, "Compact"),

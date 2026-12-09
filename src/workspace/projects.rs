@@ -15,7 +15,7 @@ use uuid::Uuid;
 use super::Workspace;
 use crate::{
     document::Document,
-    export,
+    export, latex_project,
     storage::{self, Recent, Recovery, RecoveryStore, Store},
 };
 
@@ -210,7 +210,11 @@ impl Workspace {
     }
 
     pub(crate) fn open_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.switch_project(Switch::Pick, window, cx);
+        self.switch_project(Switch::Pick { import: false }, window, cx);
+    }
+
+    pub(crate) fn import_latex_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_project(Switch::Pick { import: true }, window, cx);
     }
 
     pub(crate) fn open_recent(
@@ -246,18 +250,28 @@ impl Workspace {
             return;
         }
         let worker = self.projects.worker.clone();
-        let picker = matches!(target, Switch::Pick).then(|| {
-            cx.prompt_for_paths(PathPromptOptions {
-                files: true,
-                directories: false,
-                multiple: false,
-                prompt: Some("Open Lustrine Project".into()),
-            })
-        });
+        let picker = if let Switch::Pick { import } = target {
+            let prompt = if import {
+                "Import LaTeX Folder or ZIP"
+            } else {
+                "Open Lustrine Project"
+            };
+            Some((
+                import,
+                cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: import,
+                    multiple: false,
+                    prompt: Some(prompt.into()),
+                }),
+            ))
+        } else {
+            None
+        };
         cx.spawn_in(window, async move |view, cx| {
             let mut submitted = false;
             let result = async {
-                let target = if let Some(picker) = picker {
+                let target = if let Some((import, picker)) = picker {
                     let paths = picker
                         .await
                         .map_err(|_| "The open dialog stopped responding.".to_string())?
@@ -265,7 +279,11 @@ impl Workspace {
                     let Some(path) = paths.and_then(|paths| paths.into_iter().next()) else {
                         return Ok(None);
                     };
-                    Switch::Open(path)
+                    if import {
+                        Switch::Import(path)
+                    } else {
+                        Switch::Open(path)
+                    }
                 } else {
                     target
                 };
@@ -288,23 +306,31 @@ impl Workspace {
                     }
                     Ok(Some(Switched::Document {
                         document,
-                        path,
-                        recovered,
+                        origin,
                         notice,
                     })) => {
                         let document = *document;
-                        let opened_existing = path.is_some() || recovered;
-                        this.projects.path = path;
-                        this.projects.baseline = (!recovered).then(|| document.clone());
-                        this.projects.edited = recovered;
+                        let blank = matches!(origin, Origin::New);
+                        let imported = matches!(origin, Origin::Import);
+                        let needs_save = matches!(origin, Origin::Recovery | Origin::Import);
+                        this.projects.path = if let Origin::Open(path) = origin {
+                            Some(path)
+                        } else {
+                            None
+                        };
+                        this.projects.baseline = (!needs_save).then(|| document.clone());
+                        this.projects.edited = needs_save;
                         this.projects.recovery_current = false;
                         this.projects.recovery_slot = RecoverySlot::default();
                         this.projects.notice = notice;
                         this.replace_document(document, window, cx);
                         this.track_recovery_draft();
+                        if imported {
+                            this.schedule_autosave(cx);
+                        }
                         this.projects.refresh_lists(cx);
                         // Only the app-generated blank project is trusted on creation.
-                        this.trusted = !opened_existing;
+                        this.trusted = blank;
                         this.request_live_preview(window, cx);
                     }
                     Ok(None) => (),
@@ -334,7 +360,13 @@ impl Workspace {
         let known_path = (!save_as).then(|| self.projects.path.clone()).flatten();
         let replace = known_path.is_some();
         let picker = known_path.is_none().then(|| {
-            let suggested_name = format!("Untitled.{PROJECT_EXTENSION}");
+            let document = self.history.document();
+            let name = if document.latex_project.is_some() {
+                document.title.as_str()
+            } else {
+                "Untitled"
+            };
+            let suggested_name = format!("{name}.{PROJECT_EXTENSION}");
             cx.prompt_for_new_path(
                 picker_directory(self.projects.path.as_deref()),
                 Some(&suggested_name),
@@ -486,7 +518,13 @@ impl Workspace {
                 cx,
             )
         });
-        let extension = if pdf { "pdf" } else { "tex" };
+        let extension = if pdf {
+            "pdf"
+        } else if document.latex_project.is_some() {
+            "zip"
+        } else {
+            "tex"
+        };
         cx.spawn_in(window, async move |view, cx| {
             let selection = async {
                 if let Some(trust) = trust
@@ -529,7 +567,11 @@ impl Workspace {
                 worker
                     .run(move |_| {
                         let source = document.generate().source;
-                        export::latex(&source, &path, false)?;
+                        if let Some(bundle) = &document.latex_project {
+                            export::latex_zip(&source, bundle, &path)?;
+                        } else {
+                            export::latex(&source, &path, false)?;
+                        }
                         Ok(path)
                     })
                     .await
@@ -778,17 +820,24 @@ impl Draft {
 
 enum Switch {
     New,
-    Pick,
+    Pick { import: bool },
     Open(PathBuf),
+    Import(PathBuf),
     Recover(Uuid),
     Close,
+}
+
+enum Origin {
+    New,
+    Open(PathBuf),
+    Import,
+    Recovery,
 }
 
 enum Switched {
     Document {
         document: Box<Document>,
-        path: Option<PathBuf>,
-        recovered: bool,
+        origin: Origin,
         notice: Option<String>,
     },
     Close,
@@ -796,8 +845,8 @@ enum Switched {
 
 impl Switch {
     fn apply(self, io: &mut ProjectIo<'_>, draft: &Draft) -> Result<Switched, String> {
-        let (document, path, recovered) = match self {
-            Self::New => (Document::new(), None, false),
+        let (document, origin) = match self {
+            Self::New => (Document::new(), Origin::New),
             Self::Open(path) => {
                 let path = absolute_entry(path)?;
                 let metadata = fs::metadata(&path)
@@ -805,34 +854,38 @@ impl Switch {
                 if !metadata.is_file() {
                     return Err(format!("{} is not a regular project file.", path.display()));
                 }
-                (storage::load_project(&path)?, Some(path), false)
+                (storage::load_project(&path)?, Origin::Open(path))
             }
+            Self::Import(path) => (latex_project::import(&path)?, Origin::Import),
             Self::Recover(id) => {
                 let (mut document, _) = io.recovery()?.load_recovery(id)?;
                 document.id = Uuid::new_v4();
-                (document, None, true)
+                (document, Origin::Recovery)
             }
             Self::Close => {
                 preserve(io, draft)?;
                 return Ok(Switched::Close);
             }
-            Self::Pick => unreachable!("resolve the picker before switching projects"),
+            Self::Pick { .. } => unreachable!("resolve the picker before switching projects"),
         };
         preserve(io, draft)?;
-        let notice = if let Some(path) = &path {
-            io.store()
+        let notice = match &origin {
+            Origin::Open(path) => io
+                .store()
                 .and_then(|store| store.record_recent(path, &document))
                 .err()
-                .map(|error| format!("Opened the project, but could not update recents: {error}"))
-        } else if recovered {
-            Some("Opened an unsaved recovery copy. Save it as a new project to keep it.".into())
-        } else {
-            None
+                .map(|error| format!("Opened the project, but could not update recents: {error}")),
+            Origin::Recovery => {
+                Some("Opened an unsaved recovery copy. Save it as a new project to keep it.".into())
+            }
+            Origin::Import => {
+                Some("Imported an unsaved LaTeX project. Choose Save to create a .lus file.".into())
+            }
+            Origin::New => None,
         };
         Ok(Switched::Document {
             document: Box::new(document),
-            path,
-            recovered,
+            origin,
             notice,
         })
     }
@@ -938,7 +991,10 @@ async fn run_pdf(document: Document, path: PathBuf) -> Result<PathBuf, String> {
         .name("lustrine-export-pdf".into())
         .spawn(move || {
             let source = document.generate().source;
-            let _ = reply.send(export::pdf(&source, &path, false).map(|()| path));
+            let _ = reply.send(
+                export::pdf(&source, document.latex_project.as_deref(), &path, false)
+                    .map(|()| path),
+            );
         })
         .map_err(|error| format!("Could not start PDF export: {error}"))?;
     result
@@ -1226,14 +1282,12 @@ mod tests {
         second.revision += 1;
         let Switched::Document {
             document,
-            path,
-            recovered,
+            origin: Origin::Recovery,
             ..
         } = Switch::Recover(first_id).apply(&mut io, &second).unwrap()
         else {
             panic!("expected a recovered copy")
         };
-        assert!(recovered && path.is_none());
         assert_eq!(document.title, "First session");
         assert_ne!(document.id, first_id);
         assert_ne!(document.id, first.document.id);

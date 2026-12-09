@@ -293,6 +293,9 @@ impl Workspace {
         self.trusted = false;
         self.trust_pending = false;
         self.settings_panel = SettingsPanel::new(document.settings, window, cx);
+        if document.latex_project.is_some() && self.sidebar_panel == SidebarPanel::Settings {
+            self.sidebar_panel = SidebarPanel::Outline;
+        }
         self.history = History::new(document);
         self.package_document_replaced(cx);
         self.sections = SectionTree::new(self.history.document(), window, cx);
@@ -378,6 +381,7 @@ impl Workspace {
         self.message = None;
         let session = self.session;
         let (source, input) = watch::channel(self.source());
+        let bundle = self.history.document().latex_project.clone();
         let (complete, done) = oneshot::channel();
         let (output, mut rx) = mpsc::channel(8);
         let started = thread::Builder::new()
@@ -387,7 +391,13 @@ impl Workspace {
                     .enable_all()
                     .build()
                     .map_err(|e| format!("Cannot start the typesetting worker: {e}"))
-                    .and_then(|runtime| runtime.block_on(preview::run(input, output.clone())));
+                    .and_then(|runtime| {
+                        runtime.block_on(preview::run_project(
+                            input,
+                            output.clone(),
+                            bundle.as_deref(),
+                        ))
+                    });
                 let _ = output.blocking_send(Update::Stopped(result));
                 let _ = complete.send(());
             });

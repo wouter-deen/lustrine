@@ -1895,7 +1895,7 @@ fn document_settings_controls_change_generated_source_and_support_undo(cx: &mut 
         cx.simulate_click(center, Modifiers::default());
     };
     for (selector, keys) in [
-        ("page-preset", "down enter"),
+        ("page-preset", "down down enter"),
         ("paper-size", "down down enter"),
         ("page-orientation", "down down enter"),
     ] {
@@ -2332,6 +2332,76 @@ fn structured_changes_undo_redo_and_reopen_from_a_named_project(app: &mut TestAp
     let button = bounds(&mut cx, "typeset-control");
     cx.simulate_click(button.center(), Modifiers::default());
     decline_preview(app, &reopened, &mut cx);
+}
+
+#[gpui::test]
+fn imported_latex_is_untrusted_and_first_save_prompts_for_a_lus_copy(app: &mut TestAppContext) {
+    let input = tempfile::tempdir().unwrap();
+    let source = r"\documentclass{article}\begin{document}\input{part}\end{document}";
+    let entry = input.path().join("paper.tex");
+    std::fs::write(&entry, source).unwrap();
+    std::fs::write(input.path().join("part.tex"), "Companion text.").unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(app, px(1200.), data.path());
+    cx.update(|window, cx| {
+        cx.set_global(crate::WorkspaceWindow(
+            window.window_handle(),
+            workspace.downgrade(),
+        ));
+        crate::configure_menus(cx);
+        window.activate_window();
+    });
+    app.update(|cx| cx.dispatch_action(&crate::ImportLatexProject));
+    assert!(app.did_prompt_for_paths());
+    app.simulate_path_prompt_response(|options| {
+        assert!(options.files && options.directories && !options.multiple);
+        Some(vec![input.path().to_path_buf()])
+    });
+    wait_for_file_idle(&workspace, &mut cx);
+    decline_preview(app, &workspace, &mut cx);
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            assert!(view.projects.path.is_none());
+            assert!(view.projects.is_dirty(view.history.document()));
+            assert_eq!(view.history.document().generate().source, source);
+            view.save_document(false, window, cx);
+        });
+    });
+    assert!(app.did_prompt_for_new_path());
+    app.simulate_new_path_selection(|_| None);
+    wait_for_file_idle(&workspace, &mut cx);
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            assert!(view.projects.path.is_none());
+            assert!(view.projects.is_dirty(view.history.document()));
+            view.save_document(false, window, cx);
+        });
+    });
+    app.simulate_new_path_selection(|_| Some(data.path().join("Paper")));
+    wait_for_file_idle(&workspace, &mut cx);
+    let saved = data.path().join("Paper.lus");
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            assert_eq!(view.projects.path.as_deref(), Some(saved.as_path()));
+            assert!(!view.projects.is_dirty(view.history.document()));
+            assert!(view.edit(
+                |document| {
+                    document.replace_section_source(None, source.replace("article", "report"));
+                },
+                cx
+            ));
+            view.save_document(false, window, cx);
+        });
+    });
+    assert!(!app.did_prompt_for_new_path());
+    wait_for_file_idle(&workspace, &mut cx);
+    let reopened = storage::load_project(&saved).unwrap();
+    assert_eq!(reopened.latex_project.as_ref().unwrap().main(), "paper.tex");
+    assert_eq!(
+        reopened.generate().source,
+        source.replace("article", "report")
+    );
+    assert_eq!(std::fs::read_to_string(entry).unwrap(), source);
 }
 
 #[gpui::test]

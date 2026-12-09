@@ -686,7 +686,7 @@ fn a_closed_watch_does_not_start_rtex_even_with_an_unseen_update() {
             .unwrap();
         drop(updates);
         let (events, mut output) = mpsc::channel(1);
-        assert_eq!(run_live(incoming, events).await, Ok(()));
+        assert_eq!(run_live(incoming, events, None).await, Ok(()));
         assert!(output.recv().await.is_none());
     });
 }
@@ -709,7 +709,7 @@ fn real_rtex_edits_repairs_and_snapshots_in_one_session() {
             text: DOCUMENT.into(),
         });
         let (events, mut outgoing) = mpsc::channel(16);
-        let session = tokio::spawn(run_live(incoming, events));
+        let session = tokio::spawn(run_live(incoming, events, None));
         let mut pages = BTreeMap::new();
         let initial_pdf = settle(&mut outgoing, &mut pages, 10, false).await;
         assert!(initial_pdf.is_none());

@@ -3,6 +3,7 @@ mod dock_icon;
 mod document;
 mod engine;
 mod export;
+mod latex_project;
 mod package_options;
 mod pdf;
 mod preview;
@@ -26,6 +27,7 @@ actions!(
     [
         NewProject,
         OpenProject,
+        ImportLatexProject,
         SaveProject,
         SaveProjectAs,
         ExportLatex,
@@ -78,6 +80,7 @@ fn configure_menus(cx: &mut App) {
     on_workspace_action::<CloseWindow>(cx, Workspace::close_project_window);
     on_workspace_action::<NewProject>(cx, Workspace::new_project);
     on_workspace_action::<OpenProject>(cx, Workspace::open_project);
+    on_workspace_action::<ImportLatexProject>(cx, Workspace::import_latex_project);
     on_workspace_action::<SaveProject>(cx, |view, window, cx| {
         view.save_document(false, window, cx)
     });
@@ -125,6 +128,7 @@ fn configure_menus(cx: &mut App) {
         Menu::new("File").items([
             MenuItem::action("New Project", NewProject),
             MenuItem::action("Open Project…", OpenProject),
+            MenuItem::action("Import LaTeX Project…", ImportLatexProject),
             MenuItem::action("Save", SaveProject),
             MenuItem::action("Save As…", SaveProjectAs),
             MenuItem::separator(),

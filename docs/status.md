@@ -2,6 +2,17 @@
 
 **Phase 3 / v0.2.0 is ready for operator review.** This is a working-tree build based on `825a736`, not a new commit or tag. Launch with `cargo run --locked` and follow the [v0.2.0 review walkthrough](development.md#v020-review-walkthrough). The v0.3.0 gate remains closed.
 
+## A4 default for new projects
+
+- New blank projects use the **A4** preset with the same margins as the previous **Letter** default. Saved Letter projects retain their geometry, and both Letter presets remain available.
+- On Apple Silicon macOS 27.2.1 with rtex 0.0.9 and TeX Live 2022, formatting, `git diff --check`, strict Clippy, editor diagnostics, the locked build, **176 standard tests**, **21 opt-in TeX/preview/export tests**, and the installed completion catalog test passed. The blank first frame took 12.07 s with `biblatex` and 1.12–1.13 s without it; the typing benchmark produced 157/157 fast frames at 3.30 ms median pipeline latency. The eight-second launch smoke observed isolated SQLite state and an rtex child. No manual walkthrough, network catalog test, or other platform check was run.
+
+## Import LaTeX projects
+
+- **File → Import LaTeX Project…** opens a folder or ZIP as an unsaved project. The entry file is editable, and unchanged companion files travel with the schema-v2 `.lus`. First Save prompts for a destination without changing the imported files. Imported projects retain the preview and PDF export trust prompts and export their LaTeX as a ZIP. See the [import walkthrough](development.md#importing-a-latex-project) for entry selection and limits. Older builds that predate import reject the new optional bundle field rather than drop its contents.
+- On Apple Silicon macOS 27.2.1 with rtex 0.0.9 and TeX Live 2022, formatting, `git diff --check`, strict Clippy, editor diagnostics, the locked build, **176 standard tests**, **21 opt-in TeX/preview/export tests**, and the installed completion catalog test passed. The import regressions exercised folder and ZIP round-trips, unsafe path rejection, the simulated picker/trust/Save flow, live preview with an included file, and PDF export with chapter auxiliary files. The first full run missed the `project-history` render bounds in an existing sidebar test; it passed in isolation and in subsequent full runs.
+- Both timing benchmarks passed: the blank first frame took 11.91–12.06 s with `biblatex` and 1.11 s without it; the typing benchmark produced 157/157 fast frames at 6.37 ms median pipeline latency. The eight-second `cargo run --locked` smoke observed isolated SQLite state and an rtex child. No manual picker walkthrough, network catalog test, or other platform check was run.
+
 ## Fine-grained document settings
 
 - **Page layout** separates paper size, orientation, and four margins from the preset. Margins can be linked; **Advanced…** edits margin-note width. Presets can be restored without changing **Body size**, which now accepts 6–36 pt in a native number input. Invalid numeric edits leave the document unchanged. Committed settings are undoable and travel in `.lus` files and recovery. Untouched presets retain their previous generated source.

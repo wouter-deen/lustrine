@@ -3,12 +3,15 @@ use std::collections::{BTreeMap, HashSet, VecDeque, btree_map::Entry};
 use std::fmt::{self, Write as _};
 use std::mem;
 use std::ops::Range;
+use std::sync::Arc;
 
 use serde::{
     Deserialize, Serialize,
     de::{self, DeserializeSeed, MapAccess, Visitor},
 };
 use uuid::Uuid;
+
+use crate::latex_project::Bundle;
 
 mod layout;
 pub(crate) use layout::{
@@ -38,6 +41,8 @@ pub(crate) struct Document {
     /// Trusted LaTeX inserted after the managed preamble.
     pub preamble: String,
     pub blocks: Vec<Block>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latex_project: Option<Arc<Bundle>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -313,6 +318,7 @@ impl Document {
             ]),
             preamble: String::new(),
             blocks: vec![Block::new(BlockKind::Paragraph)],
+            latex_project: None,
         }
     }
 
@@ -330,6 +336,7 @@ impl Document {
             },
             packages: BTreeMap::new(),
             preamble: String::new(),
+            latex_project: None,
             blocks: [
                 (
                     Paragraph,
@@ -376,6 +383,18 @@ impl Document {
             return Err(format!(
                 "The title and author may each have at most {MAX_METADATA_BYTES} UTF-8 bytes."
             ));
+        }
+
+        if self.latex_project.is_some()
+            && !matches!(
+                self.blocks.as_slice(),
+                [Block {
+                    kind: BlockKind::RawLatex,
+                    ..
+                }]
+            )
+        {
+            return Err("An imported LaTeX project must have one editable entry file.".into());
         }
 
         let mut bytes = 0usize;
@@ -472,8 +491,7 @@ impl Document {
             .any(|block| matches!(block.kind, BlockKind::Equation | BlockKind::RawLatex))
     }
 
-    /// Generates a single LuaLaTeX source file (the engine's `main.tex`). No
-    /// paths or generated text are derived from document or block IDs.
+    /// Generates the entry file; imported LaTeX keeps its own class and preamble.
     pub(crate) fn generate(&self) -> Generated {
         let mut source = String::new();
         let mut blocks = Vec::with_capacity(self.blocks.len());
@@ -491,8 +509,15 @@ impl Document {
     fn write_source(
         &self,
         out: &mut Output<'_>,
-        map: impl FnMut(Uuid, Range<usize>),
+        mut map: impl FnMut(Uuid, Range<usize>),
     ) -> fmt::Result {
+        if self.latex_project.is_some() {
+            if let Some(block) = self.blocks.first() {
+                out.write_str(&block.text)?;
+                map(block.id, 0..block.text.len());
+            }
+            return Ok(());
+        }
         let size = self.settings.font_size.class_option();
         writeln!(out, r"\documentclass[{size}]{{article}}")?;
         self.settings.write_geometry(out)?;
@@ -575,6 +600,50 @@ impl Document {
 
 fn is_built_in_package(name: &str, amsmath: bool) -> bool {
     matches!(name, "geometry" | "fontspec" | "unicode-math") || (amsmath && name == "amsmath")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum LatexEntry {
+    DocumentBody,
+    ClassOnly,
+}
+
+// A document can input its class and preamble, or declare the class here and
+// input its body. Prefer a literal body when both split files are candidates.
+pub(crate) fn latex_entry(mut source: &str) -> Option<LatexEntry> {
+    let mut entry = None;
+    while let Some(index) = source.find(['\\', '%']) {
+        let (token, rest) = source[index..].split_at(1);
+        source = rest;
+        if token == "%" {
+            source = after_tex_comment(source);
+            continue;
+        }
+        match take_tex_command(&mut source) {
+            "begin" => {
+                skip_tex_argument_space(&mut source);
+                if take_tex_argument(&mut source, '{', '}')
+                    .is_some_and(|name| strip_tex_comments(name).trim() == "document")
+                {
+                    return Some(LatexEntry::DocumentBody);
+                }
+            }
+            "documentclass" => {
+                skip_tex_argument_space(&mut source);
+                if source.starts_with('[') {
+                    take_tex_argument(&mut source, '[', ']')?;
+                    skip_tex_argument_space(&mut source);
+                }
+                if take_tex_argument(&mut source, '{', '}')
+                    .is_some_and(|class| !strip_tex_comments(class).trim().is_empty())
+                {
+                    entry = Some(LatexEntry::ClassOnly);
+                }
+            }
+            _ => (),
+        }
+    }
+    entry
 }
 
 // A lexical scan under ordinary LaTeX catcodes, not macro expansion: only
@@ -1193,7 +1262,7 @@ mod tests {
         assert_eq!(
             loads,
             [
-                r"\usepackage[letterpaper,top=2cm,bottom=2cm,left=3cm,right=3cm,marginparwidth=1.75cm]{geometry}",
+                r"\usepackage[a4paper,top=2cm,bottom=2cm,left=3cm,right=3cm,marginparwidth=1.75cm]{geometry}",
                 r"\usepackage{fontspec}",
                 r"\usepackage{amsmath}",
                 r"\usepackage{unicode-math}",

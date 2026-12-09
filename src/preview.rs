@@ -7,6 +7,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::{
     engine::{self, LiveEvent, LiveFragment, LivePage, Source},
+    latex_project::Bundle,
     pdf,
     render::{FontCache, Page, RowPlacement},
 };
@@ -55,9 +56,15 @@ pub(crate) enum Update {
     Stopped(Result<(), String>),
 }
 
-pub(crate) async fn run(
+#[cfg(test)]
+async fn run(updates: watch::Receiver<Source>, output: mpsc::Sender<Update>) -> Result<(), String> {
+    run_project(updates, output, None).await
+}
+
+pub(crate) async fn run_project(
     updates: watch::Receiver<Source>,
     output: mpsc::Sender<Update>,
+    bundle: Option<&Bundle>,
 ) -> Result<(), String> {
     let (events, rx) = mpsc::channel(8);
     let mut stop = updates.clone();
@@ -66,10 +73,11 @@ pub(crate) async fn run(
             biased;
             _ = async { while stop.changed().await.is_ok() {} } => Ok(()),
             _ = output.closed() => Ok(()),
-            result = compose(rx, updates.clone(), output.clone()) => result,
+            result = compose(rx, updates.clone(), output.clone(), bundle) => result,
         }
     };
-    let (engine, preview) = tokio::join!(engine::run_live(updates.clone(), events), compose);
+    let (engine, preview) =
+        tokio::join!(engine::run_live(updates.clone(), events, bundle), compose);
     preview.and(engine)
 }
 
@@ -98,6 +106,7 @@ async fn compose(
     mut events: mpsc::Receiver<LiveEvent>,
     latest: watch::Receiver<Source>,
     output: mpsc::Sender<Update>,
+    bundle: Option<&Bundle>,
 ) -> Result<(), String> {
     let mut cache = Cache::default();
     let mut pdf_attempt = None;
@@ -153,7 +162,7 @@ async fn compose(
                         let rasterizer = pdf::find_ghostscript();
                         let fallback = async {
                             rasterizer?;
-                            engine::fallback_pdf(&text).await
+                            engine::fallback_pdf(&text, bundle).await
                         };
                         tokio::select! {
                             biased;
@@ -508,6 +517,51 @@ mod tests {
         })
         .await
         .expect("timed out waiting for the target frame")
+    }
+
+    #[tokio::test]
+    #[ignore = "requires rtex 0.0.9 and TeX Live"]
+    async fn real_pipeline_previews_imported_entry_and_companion_file() {
+        let input_dir = tempfile::tempdir().unwrap();
+        let root = input_dir.path();
+        let text = r"\documentclass{article}
+\begin{document}
+\input{parts/text}
+\end{document}";
+        std::fs::create_dir(root.join("parts")).unwrap();
+        std::fs::write(root.join("parts/text.tex"), "Text from a companion file.").unwrap();
+        std::fs::write(root.join("paper.tex"), text).unwrap();
+        let doc = crate::latex_project::import(root).unwrap();
+        drop(input_dir);
+        let (source, input) = watch::channel(Source {
+            revision: 1,
+            text: doc.generate().source,
+        });
+        let (output, mut rx) = mpsc::channel(8);
+        let worker =
+            tokio::spawn(
+                async move { run_project(input, output, doc.latex_project.as_deref()).await },
+            );
+        let laid_out = |update: &Frame| {
+            matches!(
+                update.timing,
+                Timing::Layout {
+                    converged: true,
+                    ..
+                }
+            )
+        };
+        let before = frame(&mut rx, laid_out).await;
+        assert_eq!(before.pages.len(), 1);
+        assert!(matches!(before.pages[0].drawing, Drawing::Native(_)));
+        source.send_replace(Source {
+            revision: 2,
+            text: text.replace(r"\end{document}", r"\newpage A new page.\end{document}"),
+        });
+        let after = frame(&mut rx, |update| update.revision == 2 && laid_out(update)).await;
+        assert_eq!(after.pages.len(), 2);
+        drop(source);
+        worker.await.unwrap().unwrap();
     }
 
     #[tokio::test]

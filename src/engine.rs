@@ -4,6 +4,7 @@
 mod live;
 pub(crate) use live::{LiveEvent, LiveFragment, LivePage, Source, run_live};
 
+use crate::latex_project::Bundle;
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::Value;
 use std::{
@@ -77,8 +78,11 @@ pub(crate) async fn typeset(source: String) -> Result<Layout, String> {
 
 /// Some exact lists still contain operations our renderer cannot interpret. Ask the pinned
 /// engine for a converged PDF of the same snapshot only when it didn't attach one to the layout.
-pub(crate) async fn fallback_pdf(source: &str) -> Result<std::sync::Arc<[u8]>, String> {
-    let project = TempProject::prepare_guarded(guarded_source(source)?)?;
+pub(crate) async fn fallback_pdf(
+    source: &str,
+    bundle: Option<&Bundle>,
+) -> Result<std::sync::Arc<[u8]>, String> {
+    let project = TempProject::prepare_guarded(guarded_source(source)?, bundle)?;
     check_version(project.config.command(&project.root, &project.project)).await?;
     let output = project.root.join("preview.pdf");
     let mut command = project.config.command(&project.root, &project.project);
@@ -86,6 +90,7 @@ pub(crate) async fn fallback_pdf(source: &str) -> Result<std::sync::Arc<[u8]>, S
         .arg("export")
         .arg("--project")
         .arg(&project.project)
+        .arg(format!("--main={}", project.main))
         .arg("--out")
         .arg(&output);
     let (mut child, group) = spawn(&mut command)?;
@@ -131,15 +136,16 @@ struct TempProject {
     _temp: tempfile::TempDir,
     root: PathBuf,
     project: PathBuf,
+    main: String,
 }
 
 impl TempProject {
     #[cfg(test)]
     fn prepare(source: &str) -> Result<Self, String> {
-        Self::prepare_guarded(guarded_source(source)?)
+        Self::prepare_guarded(guarded_source(source)?, None)
     }
 
-    fn prepare_guarded(source: String) -> Result<Self, String> {
+    fn prepare_guarded(source: String, bundle: Option<&Bundle>) -> Result<Self, String> {
         let config = Config::load()?;
         let temp = tempfile::Builder::new()
             .prefix("lustrine-")
@@ -159,13 +165,22 @@ impl TempProject {
             fs::create_dir(dir)
                 .map_err(|e| format!("Cannot prepare the temporary TeX project: {e}"))?;
         }
-        fs::write(project.join("main.tex"), source)
-            .map_err(|e| format!("Cannot write temporary main.tex: {e}"))?;
+        let main = if let Some(bundle) = bundle {
+            bundle
+                .stage(&project, &source)
+                .map_err(|error| format!("Cannot stage the imported LaTeX project: {error}"))?;
+            bundle.main().to_owned()
+        } else {
+            fs::write(project.join("main.tex"), source)
+                .map_err(|e| format!("Cannot write temporary main.tex: {e}"))?;
+            "main.tex".into()
+        };
         Ok(Self {
             config,
             _temp: temp,
             root,
             project,
+            main,
         })
     }
 
@@ -177,6 +192,7 @@ impl TempProject {
             .arg("serve")
             .arg("--project")
             .arg(&self.project)
+            .arg(format!("--main={}", self.main))
             .args([
                 "--pass-timeout-ms",
                 PASS_TIMEOUT_MS,

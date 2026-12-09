@@ -4,6 +4,7 @@
 use crate::{
     document::MAX_SOURCE_BYTES,
     engine::{is_executable, spawn_grouped},
+    latex_project::Bundle,
 };
 use std::{
     env,
@@ -34,10 +35,20 @@ pub(crate) fn latex(source: &str, path: &Path, replace: bool) -> Result<(), Stri
     publish(path, replace, |output| output.write_all(source.as_bytes()))
 }
 
+pub(crate) fn latex_zip(source: &str, bundle: &Bundle, path: &Path) -> Result<(), String> {
+    check_source(source)?;
+    publish(path, false, |output| bundle.write_zip(output, source))
+}
+
 /// Compile only source the caller has marked as trusted. Shell escape is disabled, but LuaLaTeX
 /// is not sandboxed and can still access files as the current user. As with [`latex`], leave
 /// `replace` false unless replacement of this exact path was confirmed.
-pub(crate) fn pdf(source: &str, path: &Path, replace: bool) -> Result<(), String> {
+pub(crate) fn pdf(
+    source: &str,
+    bundle: Option<&Bundle>,
+    path: &Path,
+    replace: bool,
+) -> Result<(), String> {
     check_source(source)?;
     if !cfg!(unix) {
         return Err("LuaLaTeX PDF export currently requires a Unix host.".into());
@@ -61,15 +72,30 @@ pub(crate) fn pdf(source: &str, path: &Path, replace: bool) -> Result<(), String
         fs::create_dir(root.join(name))
             .map_err(|e| format!("Cannot prepare the TeX export directory: {e}"))?;
     }
-    fs::write(root.join("main.tex"), source)
-        .map_err(|e| format!("Cannot write temporary main.tex: {e}"))?;
+    let (project, main, output) = if let Some(bundle) = bundle {
+        let project = root.join("project");
+        let output = root.join("output");
+        fs::create_dir(&project)
+            .and_then(|()| bundle.stage(&project, source))
+            .and_then(|()| bundle.stage_output_dirs(&output))
+            .map_err(|error| {
+                format!("Cannot prepare the imported project for PDF export: {error}")
+            })?;
+        (project, bundle.main(), output)
+    } else {
+        fs::write(root.join("main.tex"), source)
+            .map_err(|e| format!("Cannot write temporary main.tex: {e}"))?;
+        (root.clone(), "main.tex", root.clone())
+    };
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
         .build()
         .map_err(|e| format!("Cannot initialize the PDF export worker: {e}"))?;
-    let compiled = root.join("main.pdf");
+    let main_file = Path::new(main).file_name().expect("validated entry path");
+    let compiled = output.join(main_file).with_extension("pdf");
+    let entry = Path::new(".").join(main);
     runtime.block_on(async {
         let deadline = Instant::now() + COMPILE_TIMEOUT;
         for pass in 1..=PASSES {
@@ -85,7 +111,12 @@ pub(crate) fn pdf(source: &str, path: &Path, replace: bool) -> Result<(), String
                     }
                 }
             }
-            compile_pass(&mut tex.command(&root), pass, deadline).await?;
+            compile_pass(
+                &mut tex.command(&root, &project, &output, entry.as_os_str()),
+                pass,
+                deadline,
+            )
+            .await?;
         }
         Ok(())
     })?;
@@ -213,8 +244,10 @@ impl Tex {
             .ok_or_else(|| "LuaLaTeX was not found. Install TeX Live (MacTeX on macOS) or set RTEX_TEXLIVE_BIN to its binary directory.".into())
     }
 
-    fn command(&self, root: &Path) -> Command {
+    fn command(&self, root: &Path, project: &Path, output: &Path, main: &OsStr) -> Command {
         let mut command = Command::new("/bin/sh");
+        let mut output_arg = OsString::from("-output-directory=");
+        output_arg.push(output);
         // Install a hard per-file limit before exec. The shell sees only fixed code; the binary
         // path and arguments are separate words. sh implementations use 512- or 1024-byte blocks.
         command
@@ -230,9 +263,10 @@ impl Tex {
                 "-halt-on-error",
                 "-file-line-error",
                 "-output-format=pdf",
-                "main.tex",
             ])
-            .current_dir(root)
+            .arg(output_arg)
+            .arg(main)
+            .current_dir(project)
             .env_clear()
             .env("PATH", &self.path)
             .env("shell_escape", "f")
@@ -242,7 +276,7 @@ impl Tex {
             .env("TEXMFVAR", root.join("texmf-var"))
             .env("TEXMFCACHE", root.join("texmf-cache"))
             .env("TEXMFCONFIG", root.join("texmf-config"))
-            .env("TEXMFOUTPUT", root)
+            .env("TEXMFOUTPUT", output)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -441,7 +475,7 @@ mod tests {
         let path = temp.path().join("main.pdf");
         let source = "é".repeat(MAX_SOURCE_BYTES / 2 + 1);
         assert!(
-            pdf(&source, &path, false)
+            pdf(&source, None, &path, false)
                 .unwrap_err()
                 .contains("source exceeds")
         );
@@ -501,7 +535,12 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             compile_pass(
-                &mut tex.command(temp.path()),
+                &mut tex.command(
+                    temp.path(),
+                    temp.path(),
+                    temp.path(),
+                    OsStr::new("main.tex"),
+                ),
                 1,
                 Instant::now() + COMPILE_TIMEOUT,
             )
@@ -563,7 +602,7 @@ mod tests {
         assert!(source.find("{xcolor}").unwrap() < source.find("{hyperref}").unwrap());
         let temp = tempfile::tempdir().unwrap();
         let dest = temp.path().join("packages.pdf");
-        pdf(&source, &dest, false).unwrap();
+        pdf(&source, None, &dest, false).unwrap();
         assert!(fs::read(dest).unwrap().starts_with(b"%PDF-"));
     }
 
@@ -595,7 +634,7 @@ Custom layout and body size."#
             .into();
         let temp = tempfile::tempdir().unwrap();
         let dest = temp.path().join("layout.pdf");
-        pdf(&document.generate().source, &dest, false).unwrap();
+        pdf(&document.generate().source, None, &dest, false).unwrap();
         assert!(fs::read(dest).unwrap().starts_with(b"%PDF-"));
     }
 
@@ -616,7 +655,7 @@ Custom layout and body size."#
 See section \ref{sec:target}.
 \section{Target}\label{sec:target}
 \end{document}"#;
-        pdf(source, &path, false).unwrap();
+        pdf(source, None, &path, false).unwrap();
         let good = fs::read(&path).unwrap();
         assert!(good.starts_with(b"%PDF-"));
         assert!(good.ends_with(b"%%EOF\n"));
@@ -630,7 +669,7 @@ See section \ref{sec:target}.
             "\\pdfextension literal direct {/LustrineRefResolved BMC EMC}",
             "\\LustrineTestUndefined",
         );
-        let error = pdf(&invalid, &path, true).unwrap_err();
+        let error = pdf(&invalid, None, &path, true).unwrap_err();
         assert!(
             error.contains("pass 2/2")
                 && error.contains("main.tex:")

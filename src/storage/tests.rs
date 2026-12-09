@@ -41,6 +41,7 @@ fn old_document() -> Document {
         packages: Default::default(),
         preamble: r"\newcommand{\old}{yes}".into(),
         blocks: vec![block],
+        latex_project: None,
     }
 }
 
@@ -112,16 +113,22 @@ fn portable_project_reads_v0_v1_and_package_free_v2_and_writes_v2() {
 fn existing_letter_projects_keep_their_original_margins_and_packages() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("legacy-letter.lus");
-    let document = OLD_DOCUMENT_JSON.replace(r#""template":"compact""#, r#""template":"article""#);
-    fs::write(&path, format!(r#"{{"version":2,"document":{document}}}"#)).unwrap();
-    let loaded = load_project(&path).unwrap();
-    assert!(loaded.packages.is_empty());
-    assert!(
-        loaded
-            .generate()
-            .source
-            .contains(r"\usepackage[letterpaper,margin=1in]{geometry}")
-    );
+    for (template, geometry) in [
+        ("article", r"\usepackage[letterpaper,margin=1in]{geometry}"),
+        (
+            "letter",
+            r"\usepackage[letterpaper,top=2cm,bottom=2cm,left=3cm,right=3cm,marginparwidth=1.75cm]{geometry}",
+        ),
+    ] {
+        let document = OLD_DOCUMENT_JSON.replace(
+            r#""template":"compact""#,
+            &format!(r#""template":"{template}""#),
+        );
+        fs::write(&path, format!(r#"{{"version":2,"document":{document}}}"#)).unwrap();
+        let loaded = load_project(&path).unwrap();
+        assert!(loaded.packages.is_empty());
+        assert!(loaded.generate().source.contains(geometry), "{template}");
+    }
 }
 
 #[test]

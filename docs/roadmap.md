@@ -12,6 +12,8 @@ The operator also approved the **Package Store** and document package settings a
 
 The operator approved **fine-grained page layout and numeric body size** as another scoped follow-up: presets, independent paper size and orientation, individual or linked margins, and an advanced margin-note width. This does not open the broader v0.3.0 styling work. See [Document settings](development.md#document-settings).
 
+**LaTeX project import** is another scoped v0.2.0 follow-up. Import a folder or ZIP as an unsaved project with the original entry source and bundled companion files. Save prompts for a `.lus` destination, and preview and PDF export retain trust prompts. See the [import walkthrough](development.md#importing-a-latex-project).
+
 ### v0.2.0 exit criteria
 
 - One native GPUI Kit code editor with line numbers shows only the selected section's immediate body as LaTeX; root selection shows leading content before the first section.

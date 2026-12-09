@@ -898,6 +898,7 @@ impl Workspace {
     pub(super) fn writing_surface(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let readonly = self.projects.edits_blocked();
         let details = self.target != EditTarget::Body;
+        let imported = self.history.document().latex_project.as_deref();
         let name = if self.selected_section().is_some() {
             "Section name"
         } else {
@@ -920,36 +921,41 @@ impl Workspace {
                 view.history_step(true, window, cx);
                 cx.stop_propagation();
             }))
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .items_center()
-                    .child(div().flex_1().min_w_0().when(!details, |header| {
-                        header.child(Label::new(name)).child(
-                            div().debug_selector(|| "section-name".into()).child(
-                                Input::new(self.section_name_input())
-                                    .readonly(readonly)
-                                    .aria_label(name),
-                            ),
-                        )
-                    }))
-                    .child(
-                        Button::new("section-details")
-                            .ghost()
-                            .small()
-                            .label(if details { "Back to source" } else { "Details" })
-                            .disabled(readonly)
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                let target = if view.target == EditTarget::Body {
-                                    EditTarget::Author
-                                } else {
-                                    EditTarget::Body
-                                };
-                                view.set_target(target, true, window, cx);
-                            })),
-                    ),
-            )
+            .when_some(imported, |pane, bundle| {
+                pane.child(Label::new(bundle.main().to_owned()))
+            })
+            .when(imported.is_none(), |pane| {
+                pane.child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .items_center()
+                        .child(div().flex_1().min_w_0().when(!details, |header| {
+                            header.child(Label::new(name)).child(
+                                div().debug_selector(|| "section-name".into()).child(
+                                    Input::new(self.section_name_input())
+                                        .readonly(readonly)
+                                        .aria_label(name),
+                                ),
+                            )
+                        }))
+                        .child(
+                            Button::new("section-details")
+                                .ghost()
+                                .small()
+                                .label(if details { "Back to source" } else { "Details" })
+                                .disabled(readonly)
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    let target = if view.target == EditTarget::Body {
+                                        EditTarget::Author
+                                    } else {
+                                        EditTarget::Body
+                                    };
+                                    view.set_target(target, true, window, cx);
+                                })),
+                        ),
+                )
+            })
             .when(!details, |pane| {
                 pane.child(
                     div()

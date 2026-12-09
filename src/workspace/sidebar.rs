@@ -4,6 +4,7 @@ use gpui_kit::{
     component::{
         ActiveTheme as _, Placement, Selectable as _,
         button::{Button, ButtonVariants as _},
+        label::Label,
     },
     div,
     prelude::FluentBuilder as _,
@@ -44,6 +45,7 @@ const RAIL_BUTTONS: [(SidebarPanel, &str, &str, IconName); 3] = [
 
 impl Workspace {
     pub(super) fn sidebar_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let imported = self.history.document().latex_project.is_some();
         div()
             .debug_selector(|| "sidebar-rail".into())
             .w(RAIL_WIDTH)
@@ -57,29 +59,38 @@ impl Workspace {
             .bg(cx.theme().sidebar)
             .border_r_1()
             .border_color(cx.theme().sidebar_border)
-            .children(RAIL_BUTTONS.map(|(panel, id, label, icon)| {
-                let selected = self.sidebar_open && self.sidebar_panel == panel;
-                Button::new(id)
-                    .debug_selector(move || id.into())
-                    .ghost()
-                    .icon(icon)
-                    .accessibility_label(label)
-                    .tooltip(label)
-                    .tooltip_placement(Placement::Right)
-                    .selected(selected)
-                    .when(selected, |button| button.bg(cx.theme().list_active))
-                    .toggled(selected)
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.sidebar_open = !view.sidebar_open || view.sidebar_panel != panel;
-                        view.sidebar_panel = panel;
-                        if view.sidebar_open
-                            && matches!(panel, SidebarPanel::Settings | SidebarPanel::PackageStore)
-                        {
-                            view.ensure_package_scan(cx);
-                        }
-                        cx.notify();
-                    }))
-            }))
+            .children(
+                RAIL_BUTTONS
+                    .into_iter()
+                    .filter(|(panel, ..)| !imported || *panel != SidebarPanel::Settings)
+                    .map(|(panel, id, label, icon)| {
+                        let selected = self.sidebar_open && self.sidebar_panel == panel;
+                        Button::new(id)
+                            .debug_selector(move || id.into())
+                            .ghost()
+                            .icon(icon)
+                            .accessibility_label(label)
+                            .tooltip(label)
+                            .tooltip_placement(Placement::Right)
+                            .selected(selected)
+                            .when(selected, |button| button.bg(cx.theme().list_active))
+                            .toggled(selected)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.sidebar_open =
+                                    !view.sidebar_open || view.sidebar_panel != panel;
+                                view.sidebar_panel = panel;
+                                if view.sidebar_open
+                                    && matches!(
+                                        panel,
+                                        SidebarPanel::Settings | SidebarPanel::PackageStore
+                                    )
+                                {
+                                    view.ensure_package_scan(cx);
+                                }
+                                cx.notify();
+                            }))
+                    }),
+            )
     }
 
     pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -91,6 +102,11 @@ impl Workspace {
             .flex_col()
             .bg(cx.theme().sidebar);
         match self.sidebar_panel {
+            SidebarPanel::Outline if self.history.document().latex_project.is_some() => pane.child(
+                div().p_3().flex().flex_col().gap_2()
+                    .child(Label::new("Imported LaTeX project"))
+                    .child(Label::new("Edit the entry file directly. Companion files are kept unchanged. Set layout and packages in the LaTeX source.")),
+            ),
             SidebarPanel::Outline => pane.child(self.sections.render(
                 self.history.document(),
                 self.selected_section(),

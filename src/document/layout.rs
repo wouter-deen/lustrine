@@ -23,33 +23,31 @@ impl Settings {
     pub(super) fn write_geometry(self, out: &mut impl fmt::Write) -> fmt::Result {
         out.write_str(r"\usepackage[")?;
         let layout = self.page_layout();
-        if layout == self.template.layout() {
-            out.write_str(match self.template {
-                Template::Letter => {
-                    "letterpaper,top=2cm,bottom=2cm,left=3cm,right=3cm,marginparwidth=1.75cm"
+        match (self.template, layout == self.template.layout()) {
+            (Template::Article, true) => out.write_str("letterpaper,margin=1in")?,
+            (Template::Compact, true) => {
+                out.write_str("paperwidth=4.5in,paperheight=5in,margin=0.48in")?;
+            }
+            _ => {
+                out.write_str(match layout.paper {
+                    PaperSize::Letter => "letterpaper",
+                    PaperSize::A4 => "a4paper",
+                    PaperSize::Compact => "paperwidth=4.5in,paperheight=5in",
+                })?;
+                if layout.orientation == Orientation::Landscape {
+                    out.write_str(",landscape")?;
                 }
-                Template::Article => "letterpaper,margin=1in",
-                Template::Compact => "paperwidth=4.5in,paperheight=5in,margin=0.48in",
-            })?;
-        } else {
-            out.write_str(match layout.paper {
-                PaperSize::Letter => "letterpaper",
-                PaperSize::A4 => "a4paper",
-                PaperSize::Compact => "paperwidth=4.5in,paperheight=5in",
-            })?;
-            if layout.orientation == Orientation::Landscape {
-                out.write_str(",landscape")?;
-            }
-            for (name, value) in [
-                ("top", layout.margins.top),
-                ("bottom", layout.margins.bottom),
-                ("left", layout.margins.left),
-                ("right", layout.margins.right),
-            ] {
-                write!(out, ",{name}={}cm", value.in_cm())?;
-            }
-            if let Some(width) = layout.margin_note_width {
-                write!(out, ",marginparwidth={}cm", width.in_cm())?;
+                for (name, value) in [
+                    ("top", layout.margins.top),
+                    ("bottom", layout.margins.bottom),
+                    ("left", layout.margins.left),
+                    ("right", layout.margins.right),
+                ] {
+                    write!(out, ",{name}={}cm", value.in_cm())?;
+                }
+                if let Some(width) = layout.margin_note_width {
+                    write!(out, ",marginparwidth={}cm", width.in_cm())?;
+                }
             }
         }
         writeln!(out, "]{{geometry}}")
@@ -60,6 +58,7 @@ impl Settings {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Template {
     #[default]
+    A4,
     Letter,
     Article,
     Compact,
@@ -68,8 +67,12 @@ pub(crate) enum Template {
 impl Template {
     fn layout(self) -> PageLayout {
         let (paper, margins, margin_note_width) = match self {
-            Self::Letter => (
-                PaperSize::Letter,
+            Self::A4 | Self::Letter => (
+                if self == Self::A4 {
+                    PaperSize::A4
+                } else {
+                    PaperSize::Letter
+                },
                 PageMargins {
                     top: Length(20_000),
                     bottom: Length(20_000),

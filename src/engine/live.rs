@@ -75,6 +75,7 @@ pub(crate) struct LiveFragment {
 pub(crate) async fn run_live(
     mut updates: watch::Receiver<Source>,
     events: mpsc::Sender<LiveEvent>,
+    bundle: Option<&Bundle>,
 ) -> Result<(), String> {
     let mut stop_updates = updates.clone();
     let (initial_revision, initial_text) = {
@@ -91,7 +92,7 @@ pub(crate) async fn run_live(
         () = events.closed() => Ok(()),
         result = async {
             emit(&events, status(initial_revision, "Starting rtex…".into())).await?;
-            let project = project.insert(TempProject::prepare_guarded(initial_text?)?);
+            let project = project.insert(TempProject::prepare_guarded(initial_text?, bundle)?);
             let (child, group) = project.start().await?;
             let (child, _) = server.insert((child, group));
             let mut wire = Wire::new(
@@ -100,8 +101,9 @@ pub(crate) async fn run_live(
                 &project.root,
                 &project.project,
             );
-            let result = Dialogue::new(initial_revision, &events)
-                .run(&mut wire, &mut updates, &mut failure_revision).await;
+            let mut dialogue = Dialogue::new(initial_revision, &events);
+            dialogue.main = &project.main;
+            let result = dialogue.run(&mut wire, &mut updates, &mut failure_revision).await;
             child.stdin = Some(wire.writer);
             result
         } => result,
@@ -142,6 +144,7 @@ fn status(revision: u64, message: String) -> LiveEvent {
 
 struct Dialogue<'a> {
     events: &'a mpsc::Sender<LiveEvent>,
+    main: &'a str,
     revisions: BTreeMap<u64, u64>,
     server_revision: u64,
     last_client_update: u64,
@@ -158,6 +161,7 @@ impl<'a> Dialogue<'a> {
     fn new(revision: u64, events: &'a mpsc::Sender<LiveEvent>) -> Self {
         Self {
             events,
+            main: "main.tex",
             revisions: BTreeMap::from([(1, revision)]),
             server_revision: 1,
             last_client_update: revision,
@@ -201,7 +205,7 @@ impl<'a> Dialogue<'a> {
                     };
                     *failure_revision = revision;
                     self.submitted_edit = true;
-                    let command = serde_json::json!({"cmd": "set_document", "path": "main.tex", "text": text});
+                    let command = serde_json::json!({"cmd": "set_document", "path": self.main, "text": text});
                     let mut line = serde_json::to_vec(&command).map_err(|e| e.to_string())?;
                     line.push(b'\n');
                     let (reply, deferred) = wire.exchange(&line, "set_document").await?;

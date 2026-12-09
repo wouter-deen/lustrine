@@ -15,9 +15,8 @@ use uuid::Uuid;
 
 use crate::document::{Block, Document, MAX_BLOCKS, MAX_SOURCE_BYTES, Mark, Settings};
 
-// Empty managed package maps retain the earlier v2 wire shape. Earlier v2
-// builds deny unknown Document fields, so they reject package-bearing projects
-// and recovery payloads instead of loading and silently stripping the map.
+// Optional fields are omitted for older document shapes. Earlier v2 builds
+// reject unknown fields rather than opening a project while dropping data.
 const PROJECT_VERSION: u64 = 2;
 const RECOVERY_VERSION: u64 = 2;
 const LEGACY_PROJECT_VERSION: u64 = 1;
@@ -264,6 +263,7 @@ impl From<LegacyProject> for Document {
             packages: Default::default(),
             preamble: legacy.preamble,
             blocks: legacy.blocks,
+            latex_project: None,
         }
     }
 }
