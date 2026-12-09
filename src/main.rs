@@ -141,6 +141,7 @@ fn main() {
         dock_icon::set_unbundled_icon();
 
         gpui_kit::init(cx);
+        Workspace::bind_section_history_keys(cx);
 
         cx.set_quit_mode(QuitMode::LastWindowClosed);
         configure_menus(cx);

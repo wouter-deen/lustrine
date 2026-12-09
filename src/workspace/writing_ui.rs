@@ -28,7 +28,7 @@ use super::{
     EditTarget, Workspace,
     latex_catalog::{Catalog, InstalledCatalog, project_sources},
     latex_completion::{LatexCompletion, accepted_completion},
-    sections::{child_insertion, section_branch, section_parent},
+    sections::{SectionDrop, SectionMove, child_insertion, section_branch, section_parent},
 };
 
 const UNDO_GROUP: Duration = Duration::from_millis(750);
@@ -666,6 +666,27 @@ impl Workspace {
             let after = self.name_bookmark(cx);
             self.apply_section_selection(&after, true, window, cx);
             self.record_after(after);
+        }
+    }
+
+    pub(super) fn move_section(
+        &mut self,
+        section: Uuid,
+        target: SectionDrop,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.projects.edits_blocked() || !self.flush_section_edits(window, cx) {
+            return;
+        }
+        // Publishing queued source edits may change the block indices.
+        let Some(plan) = SectionMove::plan(self.history.document(), section, target) else {
+            return;
+        };
+        let before = self.focused_bookmark(window, cx);
+        if self.commit_edit(|document| plan.apply(document), before, false, cx) {
+            self.sections
+                .reveal_moved(section, self.selected_section(), cx);
         }
     }
 

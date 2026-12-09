@@ -1,12 +1,18 @@
 use std::{collections::HashMap, mem, ops::Range};
 
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, PromptLevel, ScrollStrategy, Styled as _, Subscription, Window,
+    App, AppContext as _, Background, Context, Entity, EntityId, InteractiveElement as _,
+    IntoElement, KeyBinding, ParentElement as _, Pixels, Point, PromptLevel, Render,
+    ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    WeakEntity, Window,
     assets::IconName,
-    base::{actions::Confirm, tree_key_context},
+    base::{
+        actions::Confirm,
+        input::{Redo, Undo},
+        tree_key_context,
+    },
     component::{
-        Disableable as _, Icon, Sizable as _,
+        ActiveTheme as _, Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         list::ListItem,
         menu::PopupMenuItem,
@@ -14,7 +20,7 @@ use gpui_kit::{
     },
     div,
     prelude::FluentBuilder as _,
-    px,
+    px, relative,
 };
 use uuid::Uuid;
 
@@ -23,6 +29,7 @@ use crate::document::{BlockKind, Document};
 use super::{Workspace, document_title, short_label};
 
 const INDENT: f32 = 12.0;
+const DROP_EDGE_FRACTION: f32 = 0.25;
 
 pub(super) struct SectionTree {
     state: Entity<TreeState>,
@@ -116,6 +123,7 @@ impl SectionTree {
         let heading_kinds = self.heading_kinds.clone();
         let menu_workspace = workspace.clone();
         let tree_state = self.state.downgrade();
+        let tree_id = self.state.entity_id();
         let active_id =
             active_section.map_or_else(|| document_root_id(document.id), |id| id.to_string());
         let visible_active = gpui_kit::SharedString::from(active_id.clone());
@@ -148,6 +156,15 @@ impl SectionTree {
                 .debug_selector(move || selector.clone())
                 .accessibility_label(label.clone())
                 .disabled(busy)
+                .when(!busy, |row| {
+                    draggable_row(
+                        row,
+                        tree_id,
+                        section_id,
+                        label.clone(),
+                        jump_workspace.clone(),
+                    )
+                })
                 .pl(px(INDENT * (depth as f32 + 1.0)))
                 .child(
                     div()
@@ -290,16 +307,23 @@ impl SectionTree {
             .flex_col()
             .capture_action(cx.listener(move |this, _: &Confirm, window, cx| {
                 // Popup menus live inside the tree and also use Confirm.
-                if busy
-                    || !window
-                        .context_stack()
-                        .last()
-                        .is_some_and(|context| context.contains(tree_key_context()))
-                {
+                if busy || !tree_has_focus(window) {
                     return;
                 }
                 if let Some(section) = selected_section(state.read(cx)) {
                     this.jump_to_section(section, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &Undo, window, cx| {
+                if tree_has_focus(window) {
+                    this.history_step(false, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &Redo, window, cx| {
+                if tree_has_focus(window) {
+                    this.history_step(true, window, cx);
                     cx.stop_propagation();
                 }
             }))
@@ -315,6 +339,16 @@ impl SectionTree {
                 this.child(div().flex_shrink_0().child(action))
             })
             .child(tree)
+    }
+
+    pub(super) fn reveal_moved(&self, moved: Uuid, active: Option<Uuid>, cx: &mut App) {
+        let active = active
+            .map_or_else(|| document_root_id(self.document_id), |id| id.to_string())
+            .into();
+        self.state.update(cx, |state, cx| {
+            state.reveal_item(&moved.to_string().into(), ScrollStrategy::Nearest, cx);
+            state.set_selected_index(state.index_of(&active), cx);
+        });
     }
 
     pub(super) fn show(&self, section: Option<Uuid>, cx: &mut App) {
@@ -333,7 +367,162 @@ impl SectionTree {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SectionDrag {
+    tree_id: EntityId,
+    section: Uuid,
+}
+
+struct SectionDragPreview {
+    label: SharedString,
+    grab_offset: Point<Pixels>,
+}
+
+impl Render for SectionDragPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // GPUI places the preview origin at cursor - grab_offset. Offset a
+        // fixed-width guide back to the cursor so the label's size is stable.
+        let max_width = px(220.);
+        div().size_0().child(
+            div()
+                .absolute()
+                .left(self.grab_offset.x)
+                .top(self.grab_offset.y)
+                .w(max_width)
+                .h_0()
+                .flex()
+                .items_start()
+                .child(
+                    div()
+                        .debug_selector(|| "section-drag-preview".into())
+                        .max_w(max_width)
+                        .truncate()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().background)
+                        .text_color(cx.theme().foreground)
+                        .px_3()
+                        .py_1()
+                        .child(self.label.clone()),
+                ),
+        )
+    }
+}
+
+fn draggable_row(
+    row: ListItem,
+    tree_id: EntityId,
+    section: Option<Uuid>,
+    label: SharedString,
+    workspace: WeakEntity<Workspace>,
+) -> ListItem {
+    row.when_some(section, |row, section| {
+        row.on_drag(
+            SectionDrag { tree_id, section },
+            move |_, grab_offset, _, cx| {
+                cx.new(|_| SectionDragPreview {
+                    label: label.clone(),
+                    grab_offset,
+                })
+            },
+        )
+    })
+    .suffix(move |_, cx| {
+        // The suffix is laid out against the full ListItem, not its indented label.
+        let zones = div().absolute().inset_0();
+        let highlight = cx.theme().tokens.drop_target.into();
+        let edge = relative(DROP_EDGE_FRACTION);
+        let drop_zone = |target| section_drop_zone(target, workspace.clone(), highlight);
+        match section {
+            Some(section) => zones
+                .child(drop_zone(SectionDrop::Before(section)).top_0().h(edge))
+                .child(
+                    drop_zone(SectionDrop::Into(Some(section)))
+                        .top(edge)
+                        .bottom(edge),
+                )
+                .child(drop_zone(SectionDrop::After(section)).bottom_0().h(edge)),
+            None => zones.child(drop_zone(SectionDrop::Into(None)).inset_0()),
+        }
+    })
+}
+
+fn section_drop_zone(
+    target: SectionDrop,
+    workspace: WeakEntity<Workspace>,
+    highlight: Background,
+) -> gpui_kit::Div {
+    let hover_workspace = workspace.clone();
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .when(matches!(target, SectionDrop::Into(Some(_))), |zone| {
+            // Percentages are relative to the center zone. Extend only the
+            // highlight into the two edge zones, not the drop hitbox.
+            let overlap = relative(-DROP_EDGE_FRACTION / (1. - 2. * DROP_EDGE_FRACTION));
+            zone.opacity(0.).child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(overlap)
+                    .bottom(overlap)
+                    .bg(highlight),
+            )
+        })
+        .drag_over::<SectionDrag>(move |style, drag, _, cx| {
+            let valid = hover_workspace
+                .upgrade()
+                .is_some_and(|view| view.read(cx).section_drop_plan(drag, target).is_some());
+            if !valid {
+                return style;
+            }
+            match target {
+                SectionDrop::Before(_) => style.border_t_2().border_color(cx.theme().drag_border),
+                SectionDrop::Into(Some(_)) => style.opacity(1.),
+                SectionDrop::Into(None) => style.bg(highlight),
+                SectionDrop::After(_) => style.border_b_2().border_color(cx.theme().drag_border),
+            }
+        })
+        .on_drop(move |drag: &SectionDrag, window, cx| {
+            let _ = workspace.update(cx, |this, cx| {
+                if this.section_drop_plan(drag, target).is_some() {
+                    this.move_section(drag.section, target, window, cx);
+                }
+            });
+        })
+}
+
+fn tree_has_focus(window: &Window) -> bool {
+    window
+        .context_stack()
+        .last()
+        .is_some_and(|context| context.contains(tree_key_context()))
+}
+
 impl Workspace {
+    pub(crate) fn bind_section_history_keys(cx: &mut App) {
+        let [undo, redo] = if cfg!(target_os = "macos") {
+            ["cmd-z", "cmd-shift-z"]
+        } else {
+            ["ctrl-z", "ctrl-y"]
+        };
+        let context = Some(tree_key_context());
+        cx.bind_keys([
+            KeyBinding::new(undo, Undo, context),
+            KeyBinding::new(redo, Redo, context),
+        ]);
+    }
+
+    fn section_drop_plan(&self, drag: &SectionDrag, target: SectionDrop) -> Option<SectionMove> {
+        if self.sections.state.entity_id() != drag.tree_id || self.projects.edits_blocked() {
+            return None;
+        }
+        SectionMove::plan(self.history.document(), drag.section, target)
+    }
+
     fn confirm_remove_section(
         &mut self,
         section: Uuid,
@@ -515,12 +704,90 @@ fn document_root_id(id: Uuid) -> String {
     format!("document:{id}")
 }
 
+const HEADING_KINDS: [BlockKind; 3] = [
+    BlockKind::Heading,
+    BlockKind::Subheading,
+    BlockKind::Subsubheading,
+];
+
 fn heading_level(kind: BlockKind) -> Option<usize> {
-    match kind {
-        BlockKind::Heading => Some(0),
-        BlockKind::Subheading => Some(1),
-        BlockKind::Subsubheading => Some(2),
-        _ => None,
+    HEADING_KINDS.iter().position(|&heading| heading == kind)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum SectionDrop {
+    Before(Uuid),
+    Into(Option<Uuid>),
+    After(Uuid),
+}
+
+pub(super) struct SectionMove {
+    branch: Range<usize>,
+    insertion: usize,
+    source_level: usize,
+    target_level: usize,
+}
+
+impl SectionMove {
+    pub(super) fn plan(document: &Document, section: Uuid, drop: SectionDrop) -> Option<Self> {
+        let branch = section_branch(document, section)?;
+        let source_level = heading_level(document.blocks[branch.start].kind)?;
+        let (insertion, target_level) = match drop {
+            SectionDrop::Into(None) => (document.blocks.len(), 0),
+            SectionDrop::Before(target)
+            | SectionDrop::After(target)
+            | SectionDrop::Into(Some(target)) => {
+                let target = section_branch(document, target)?;
+                if branch.contains(&target.start) {
+                    return None;
+                }
+                let level = heading_level(document.blocks[target.start].kind)?;
+                match drop {
+                    SectionDrop::Before(_) => (target.start, level),
+                    SectionDrop::After(_) => (target.end, level),
+                    SectionDrop::Into(_) => (target.end, level + 1),
+                }
+            }
+        };
+        if (branch.start..=branch.end).contains(&insertion) && source_level == target_level {
+            return None;
+        }
+        if document.blocks[branch.clone()]
+            .iter()
+            .filter_map(|block| heading_level(block.kind))
+            .any(|level| level - source_level + target_level >= HEADING_KINDS.len())
+        {
+            return None;
+        }
+        Some(Self {
+            branch,
+            insertion,
+            source_level,
+            target_level,
+        })
+    }
+
+    pub(super) fn apply(self, document: &mut Document) {
+        let Self {
+            branch,
+            insertion,
+            source_level,
+            target_level,
+        } = self;
+        let count = branch.len();
+        if source_level != target_level {
+            for block in &mut document.blocks[branch.clone()] {
+                if let Some(level) = heading_level(block.kind) {
+                    block.kind = HEADING_KINDS[level - source_level + target_level];
+                }
+            }
+        }
+        // Insertion is measured before removal. Rotate only the affected interval.
+        if insertion < branch.start {
+            document.blocks[insertion..branch.end].rotate_right(count);
+        } else if insertion > branch.end {
+            document.blocks[branch.start..insertion].rotate_left(count);
+        }
     }
 }
 

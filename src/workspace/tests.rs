@@ -25,6 +25,7 @@ fn open_workspace(
     cx.background_executor.allow_parking();
     let (window, workspace) = cx.update(|cx| {
         gpui_kit::init(cx);
+        Workspace::bind_section_history_keys(cx);
 
         gpui_kit::open_window(
             WindowOptions {
@@ -885,6 +886,253 @@ fn sidebar_context_menu_removes_a_branch_after_confirmation_and_supports_undo(
         assert_eq!(view.history.document().blocks, original[..1]);
         assert_eq!(view.selected_section(), None);
         assert_eq!(view.source_editor().read(cx).value(), "Front matter");
+    });
+}
+
+fn start_section_drag(cx: &mut VisualTestContext, source: &'static str) {
+    let start = bounds(cx, source).center();
+    let modifiers = Modifiers::default();
+    cx.simulate_mouse_down(start, MouseButton::Left, modifiers);
+    cx.simulate_mouse_move(start + point(px(8.), px(0.)), MouseButton::Left, modifiers);
+    cx.update(|_, cx| assert_eq!(cx.has_active_drag(), source != "current-document"));
+}
+
+fn drop_on_row(cx: &mut VisualTestContext, target: &'static str, y: f32) {
+    let target = bounds(cx, target);
+    let end = point(target.center().x, target.origin.y + target.size.height * y);
+    let modifiers = Modifiers::default();
+    cx.simulate_mouse_move(end, MouseButton::Left, modifiers);
+    cx.simulate_mouse_up(end, MouseButton::Left, modifiers);
+    cx.run_until_parked();
+}
+
+fn drag_section_row(
+    cx: &mut VisualTestContext,
+    source: &'static str,
+    target: &'static str,
+    y: f32,
+) {
+    start_section_drag(cx, source);
+    drop_on_row(cx, target, y);
+}
+
+#[gpui::test]
+fn sidebar_drag_reorders_and_reparents_whole_branches(app: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(app, px(1200.), data.path());
+    let mut document = Document::new();
+    document.blocks = [
+        (BlockKind::Paragraph, "Front matter"),
+        (BlockKind::Heading, "Methods"),
+        (BlockKind::Paragraph, "Parent body"),
+        (BlockKind::Subheading, "Procedure"),
+        (BlockKind::RawLatex, "Procedure body"),
+        (BlockKind::Subsubheading, "Details"),
+        (BlockKind::RawLatex, "Nested body"),
+        (BlockKind::Heading, "Results"),
+        (BlockKind::Paragraph, "Results body"),
+        (BlockKind::Subheading, "Existing child"),
+    ]
+    .map(|(kind, text)| Block {
+        text: text.into(),
+        ..Block::new(kind)
+    })
+    .into();
+    document.blocks[2].marks = vec![Mark {
+        range: 0..6,
+        style: TextStyle::Bold,
+    }];
+    let original = document.blocks.clone();
+    let active = original[5].id;
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| view.replace_document(document, window, cx));
+    });
+    let details = bounds(&mut cx, "outline-heading-5");
+    cx.simulate_click(details.center(), Modifiers::default());
+    let editor = cx.update(|_, cx| workspace.read(cx).source_editor().clone());
+
+    for (from, to, y) in [
+        ("current-document", "outline-heading-7", 0.5),
+        ("outline-heading-1", "outline-heading-3", 0.5),
+        ("outline-heading-1", "outline-heading-7", 0.5),
+        ("outline-heading-3", "outline-heading-3", 0.1),
+        ("outline-heading-1", "outline-heading-7", 0.1),
+    ] {
+        drag_section_row(&mut cx, from, to, y);
+        cx.update(|_, cx| {
+            let view = workspace.read(cx);
+            assert_eq!(view.history.document().blocks, original);
+            assert_eq!(view.source_revision, 0);
+            assert_eq!(view.selected_section(), Some(active));
+        });
+    }
+
+    drag_section_row(&mut cx, "outline-heading-1", "outline-heading-7", 0.9);
+    cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        assert_eq!(
+            view.history.document().blocks,
+            [&original[..1], &original[7..], &original[1..7]].concat()
+        );
+        assert_eq!(view.source_revision, 1);
+        assert_eq!(view.source_editor(), &editor);
+        assert_eq!(view.selected_section(), Some(active));
+    });
+    drag_section_row(&mut cx, "outline-heading-4", "outline-heading-1", 0.1);
+    cx.update(|_, cx| assert_eq!(workspace.read(cx).history.document().blocks, original));
+
+    let disclosure = bounds(&mut cx, "section-disclosure-4");
+    cx.simulate_click(disclosure.center(), Modifiers::default());
+    assert!(cx.debug_bounds("outline-heading-9").is_none());
+    drag_section_row(&mut cx, "outline-heading-3", "outline-heading-7", 0.5);
+    let reparented = [&original[..3], &original[7..], &original[3..7]].concat();
+    cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        assert_eq!(view.history.document().blocks, reparented);
+        assert_eq!(view.source_editor(), &editor);
+        assert_eq!(view.source_editor().read(cx).value(), "Nested body");
+        assert_eq!(view.selected_section(), Some(active));
+    });
+    assert!(
+        cx.debug_bounds("outline-heading-6").is_some(),
+        "drop reveals the branch"
+    );
+
+    drag_section_row(&mut cx, "outline-heading-6", "current-document", 0.5);
+    let mut promoted = reparented.clone();
+    promoted[6].kind = BlockKind::Heading;
+    promoted[8].kind = BlockKind::Subheading;
+    cx.update(|_, cx| assert_eq!(workspace.read(cx).history.document().blocks, promoted));
+    let undo = primary_key("z");
+    for (key, expected) in [
+        (undo.as_str(), &reparented),
+        (undo.as_str(), &original),
+        (redo_key(), &reparented),
+        (redo_key(), &promoted),
+    ] {
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let view = workspace.read(cx);
+            assert_eq!(&view.history.document().blocks, expected);
+            assert_eq!(view.selected_section(), Some(active));
+        });
+    }
+}
+
+#[gpui::test]
+fn sidebar_drag_highlights_the_full_row_for_a_valid_center_drop(app: &mut TestAppContext) {
+    use gpui_kit::component::ActiveTheme as _;
+
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(app, px(1200.), data.path());
+    let mut document = Document::new();
+    document.blocks = ["Methods", "Results"]
+        .map(|text| Block {
+            text: text.into(),
+            ..Block::new(BlockKind::Heading)
+        })
+        .into();
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| view.replace_document(document, window, cx));
+    });
+
+    let source = bounds(&mut cx, "outline-heading-0");
+    let target = bounds(&mut cx, "outline-heading-1");
+    let modifiers = Modifiers::default();
+    start_section_drag(&mut cx, "outline-heading-0");
+    for (row, y, highlight) in [
+        (source, 0.5, false),
+        (target, 0.5, true),
+        (target, 0.9, false),
+    ] {
+        let cursor = point(row.center().x, row.origin.y + row.size.height * y);
+        cx.simulate_mouse_move(cursor, MouseButton::Left, modifiers);
+        cx.update(|window, cx| {
+            let tint = gpui::Background::from(cx.theme().tokens.drop_target);
+            let painted: Vec<_> = window
+                .painted_quads()
+                .into_iter()
+                .filter(|quad| quad.background == tint)
+                .map(|quad| quad.bounds)
+                .collect();
+            if highlight {
+                assert_eq!(painted, [row.scale(window.scale_factor())]);
+            } else {
+                assert!(painted.is_empty());
+            }
+        });
+    }
+    cx.simulate_mouse_up(source.center(), MouseButton::Left, modifiers);
+}
+
+#[gpui::test]
+fn sidebar_drag_preview_keeps_its_top_left_at_the_cursor(app: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(app, px(1200.), data.path());
+    let mut document = Document::new();
+    document.blocks = [
+        "Methods",
+        "A longer section title to exercise preview truncation",
+    ]
+    .map(|text| Block {
+        text: text.into(),
+        ..Block::new(BlockKind::Heading)
+    })
+    .into();
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| view.replace_document(document, window, cx));
+    });
+
+    let viewport = cx.update(|window, _| window.viewport_size());
+    let near_edge = point(viewport.width - px(12.), viewport.height - px(12.));
+    let modifiers = Modifiers::default();
+    for row in ["outline-heading-0", "outline-heading-1"] {
+        let mut size = None;
+        for (x, y) in [(0.15, 0.2), (0.8, 0.8)] {
+            let row = bounds(&mut cx, row);
+            let start = row.origin + point(row.size.width * x, row.size.height * y);
+            cx.simulate_mouse_down(start, MouseButton::Left, modifiers);
+            cx.simulate_mouse_move(start + point(px(8.), px(0.)), MouseButton::Left, modifiers);
+            for cursor in [point(px(300.), px(220.)), near_edge] {
+                cx.simulate_mouse_move(cursor, MouseButton::Left, modifiers);
+                let preview = bounds(&mut cx, "section-drag-preview");
+                assert_eq!(preview.origin, cursor);
+                assert!(preview.size.width > px(0.) && preview.size.height > px(0.));
+                assert_eq!(preview.size, *size.get_or_insert(preview.size));
+            }
+            cx.simulate_mouse_up(near_edge, MouseButton::Left, modifiers);
+        }
+    }
+}
+
+#[gpui::test]
+fn sidebar_drag_cannot_edit_a_reopened_document(app: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(app, px(1200.), data.path());
+    let mut document = Document::new();
+    document.blocks = ["Methods", "Results"]
+        .map(|text| Block {
+            text: text.into(),
+            ..Block::new(BlockKind::Heading)
+        })
+        .into();
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            view.replace_document(document.clone(), window, cx)
+        });
+    });
+    start_section_drag(&mut cx, "outline-heading-0");
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            view.replace_document(document.clone(), window, cx)
+        });
+    });
+    drop_on_row(&mut cx, "outline-heading-1", 0.9);
+    cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        assert_eq!(view.history.document().blocks, document.blocks);
+        assert!(!view.history.can_undo());
     });
 }
 

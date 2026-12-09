@@ -2,6 +2,13 @@
 
 **Phase 3 / v0.2.0 is ready for operator review.** This is a working-tree build based on `825a736`, not a new commit or tag. Launch with `cargo run --locked` and follow the [v0.2.0 review walkthrough](development.md#v020-review-walkthrough). The v0.3.0 gate remains closed.
 
+## Sidebar section drag and drop
+
+- GPUI Kit tree rows accept drops before, inside, or after a section; the document root accepts new top-level children. Moves keep source, descendants, and block IDs together, update heading levels as needed, and are a single undoable edit. Invalid and no-op drops leave the document unchanged.
+- The drag preview stays below and to the right of the cursor, with its top-left corner at the pointer regardless of where the row was grabbed.
+- A valid nesting drop highlights the whole row without enlarging the center drop zone. Edge drops still use insertion lines.
+- On Apple Silicon macOS, formatting, `git diff --check`, strict Clippy, editor diagnostics, the locked build, **130 standard tests**, the opt-in installed catalog test, and **10 opt-in real-engine/export tests** passed. Headless GPUI tests covered the painted full-row highlight, preview geometry across grab points and title lengths, edge drops, nesting into a collapsed destination, root promotion, invalid drops, stale drags after reopening, and keyboard undo/redo. An eight-second launch smoke test initialized isolated SQLite state. No manual visual walkthrough, other platforms, or timing benchmark were run.
+
 ## LaTeX argument and environment completion
 
 - Common commands with known required groups now insert braces and position the caret in the first group. `\end` opens environment choices without generating a block. Renaming a `\begin{…}` through completion updates the existing literal closer in the same section without rewriting the body; a new opener still gets a new block. Headless editor tests covered same-line and multiline renames, nested tags, caret placement, and undo/redo.
