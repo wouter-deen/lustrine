@@ -302,9 +302,9 @@ impl Workspace {
                         this.replace_document(document, window, cx);
                         this.track_recovery_draft();
                         this.projects.refresh_lists(cx);
-                        if opened_existing {
-                            this.request_live_preview(window, cx);
-                        }
+                        // Only the app-generated blank project is trusted on creation.
+                        this.trusted = !opened_existing;
+                        this.request_live_preview(window, cx);
                     }
                     Ok(None) => (),
                     Err(error) => {

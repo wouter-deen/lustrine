@@ -326,6 +326,7 @@ impl Document {
                     "biblatex".into(),
                     BTreeMap::from([("sorting".into(), "none".into())]),
                 ),
+                ("csquotes".into(), BTreeMap::new()),
                 ("graphicx".into(), BTreeMap::new()),
                 (
                     "hyperref".into(),
@@ -548,11 +549,26 @@ impl Document {
             "\\setlength{\\emergencystretch}{1em}\n",
         ))?;
         if let Some(sources) = sources {
-            // Load hyperref after the other managed packages so it can patch them.
+            // Keep the existing order except for placing csquotes before BibLaTeX
+            // when both are managed, and hyperref after the other packages.
+            let early_csquotes = self
+                .packages
+                .get_key_value("csquotes")
+                .filter(|_| self.packages.contains_key("biblatex"));
             for (name, options) in self
                 .packages
                 .iter()
-                .filter(|(name, _)| !matches!(name.as_str(), "amsmath" | "hyperref"))
+                .filter(|(name, _)| match name.as_str() {
+                    "amsmath" | "hyperref" => false,
+                    "csquotes" => early_csquotes.is_none(),
+                    _ => true,
+                })
+                .flat_map(|entry| {
+                    early_csquotes
+                        .filter(|_| entry.0 == "biblatex")
+                        .into_iter()
+                        .chain([entry])
+                })
                 .chain(self.packages.get_key_value("hyperref"))
             {
                 if sources.get(name).is_some() {
@@ -1193,7 +1209,7 @@ mod tests {
         assert_ne!(first.id, second.id);
         assert!(first.title.is_empty() && first.author.is_empty() && first.preamble.is_empty());
         assert_eq!(first.settings, Settings::default());
-        assert_eq!(first.packages.len(), 5);
+        assert_eq!(first.packages.len(), 6);
         assert_eq!(first.packages, second.packages);
         assert_eq!(first.blocks.len(), 1);
         assert_ne!(first.blocks[0].id, second.blocks[0].id);
@@ -1213,6 +1229,7 @@ mod tests {
                 r"\usepackage{amsmath}",
                 r"\usepackage{unicode-math}",
                 r"\usepackage[english]{babel}",
+                r"\usepackage{csquotes}",
                 r"\usepackage[sorting=none]{biblatex}",
                 r"\usepackage{graphicx}",
                 r"\usepackage[colorlinks=true,allcolors=blue]{hyperref}",
@@ -1222,11 +1239,16 @@ mod tests {
     }
 
     #[test]
-    fn a_custom_biblatex_load_overrides_the_new_project_default() {
+    fn custom_csquotes_and_biblatex_loads_override_new_project_defaults() {
         let mut document = Document::new();
-        document.preamble = r"\usepackage[sorting=nyt]{biblatex}".into();
+        document.preamble = concat!(
+            "\\usepackage[autostyle]{csquotes}\n",
+            "\\usepackage[sorting=nyt]{biblatex}",
+        )
+        .into();
         let source = document.generate().source;
         assert!(source.contains(&document.preamble));
+        assert_eq!(source.matches("{csquotes}").count(), 1);
         assert_eq!(source.matches("{biblatex}").count(), 1);
     }
 
@@ -1856,6 +1878,8 @@ mod tests {
     #[test]
     fn validation_bounds_input_and_exact_generated_size() {
         let mut document = Document::new();
+        // Test the generated size independently of the managed-package memory budget.
+        document.packages.clear();
         document.blocks[0].kind = BlockKind::RawLatex;
         document.blocks[0].text = "x".into();
         let overhead = document.generate().source.len() - 1;

@@ -181,7 +181,8 @@ fn managed_packages_round_trip_through_v2_project_and_recovery() {
     assert_eq!(
         project["document"]["packages"],
         serde_json::json!({
-            "amsmath": {}, "babel": {"language": "english"}, "biblatex": {"sorting": "none"}, "booktabs": {}, "graphicx": {},
+            "amsmath": {}, "babel": {"language": "english"}, "biblatex": {"sorting": "none"},
+            "booktabs": {}, "csquotes": {}, "graphicx": {},
             "hyperref": {"allcolors": "blue", "colorlinks": "true"}, "xcolor": {"dvipsnames": "true"}
         })
     );

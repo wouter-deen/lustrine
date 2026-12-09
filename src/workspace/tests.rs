@@ -192,6 +192,38 @@ fn opening_a_recent_project_renders_after_confirmation(app: &mut TestAppContext)
     cx.simulate_click(button.center(), Modifiers::default());
 }
 
+#[gpui::test]
+#[ignore = "requires rtex 0.0.9 and provisioned TeX Live"]
+fn new_project_starts_preview_without_confirmation(app: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(app, px(1200.), data.path());
+    let old_id = cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            let id = view.history.document().id;
+            view.new_project(window, cx);
+            id
+        })
+    });
+    wait_for_file_idle(&workspace, &mut cx);
+    assert!(!app.has_pending_prompt());
+    wait_for_frame(&workspace, &mut cx, 0);
+    cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        assert_ne!(view.history.document().id, old_id);
+        assert_eq!(
+            view.history.document().section_source(None).as_deref(),
+            Some("")
+        );
+        assert!(view.trusted);
+        assert_eq!(view.frame.as_ref().unwrap().pages.len(), 1);
+    });
+    focus_body(&mut cx);
+    cx.simulate_input("First line of the new project.");
+    wait_for_frame(&workspace, &mut cx, 1);
+    let button = bounds(&mut cx, "typeset-control");
+    cx.simulate_click(button.center(), Modifiers::default());
+}
+
 fn wait_for_frame(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, revision: u64) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
     loop {
@@ -227,9 +259,11 @@ fn bounds(cx: &mut VisualTestContext, selector: &'static str) -> Bounds<Pixels> 
 
 fn make_blank_project(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
     cx.update(|window, cx| {
-        workspace.update(cx, |view, cx| view.new_project(window, cx));
+        workspace.update(cx, |view, cx| {
+            // Supply a blank editor fixture without spawning a real engine worker.
+            view.replace_document(Document::new(), window, cx);
+        });
     });
-    wait_for_file_idle(workspace, cx);
     cx.update(|_, cx| {
         let document = workspace.read(cx).history.document();
         assert!(document.title.is_empty());

@@ -2,6 +2,16 @@
 
 **Phase 3 / v0.2.0 is ready for operator review.** This is a working-tree build based on `825a736`, not a new commit or tag. Launch with `cargo run --locked` and follow the [v0.2.0 review walkthrough](development.md#v020-review-walkthrough). The v0.3.0 gate remains closed.
 
+## Default quotation package
+
+- New blank projects enable `csquotes` and load it before the managed `biblatex` entry. Existing projects keep their package selections, and a literal custom-preamble load still takes precedence.
+- On Apple Silicon macOS, formatting, `git diff --check`, strict Clippy, editor diagnostics, the locked build, **162 standard tests**, **15 opt-in TeX/preview/export tests**, the installed completion catalog test, and an eight-second launch smoke test passed. The PDF test compiled `\enquote` using the default package. A project-history UI timing assertion failed on the first standard run and passed on rerun. No manual visual walkthrough, network catalog test, or other platform check was run.
+
+## Installed package scrolling and new-project preview
+
+- **Manage installed…** uses one scrollable list with search and no page controls. **Enabled packages** shows `geometry` as a built-in package for every project; the selected page preset still controls it. **New Project** starts live preview automatically. Opened and recovered projects still require preview trust, and PDF export still asks independently.
+- On Apple Silicon macOS, formatting, `git diff --check`, strict Clippy, editor diagnostics, the locked build, **162 standard tests**, **15 opt-in TeX/preview/export tests**, and the installed completion catalog test passed. The GPUI regression scrolled past the previous 20-item limit, checked the locked `geometry` entry, and enabled a filtered package. The real-engine regression rendered a new blank project without a prompt and followed an edit. An eight-second launch smoke observed the rtex child and isolated SQLite initialization. No manual visual walkthrough, network catalog test, or other platform check was run.
+
 ## Live preview at launch
 
 - The trusted **Editing in place** sample now starts live preview automatically at application launch. File opens and recovery still ask for trust, and new blank projects still use **Start live**.

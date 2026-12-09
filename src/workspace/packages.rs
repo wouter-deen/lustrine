@@ -2,8 +2,8 @@ use std::{cell::Cell, collections::BTreeSet};
 
 use gpui_kit::{
     App, AppContext as _, Context, Div, Entity, Focusable as _, InteractiveElement as _,
-    IntoElement, ParentElement as _, PromptLevel, Render, Stateful, Styled as _, Subscription,
-    WeakEntity, Window,
+    IntoElement, ParentElement as _, PromptLevel, Render, ScrollStrategy, Stateful, Styled as _,
+    Subscription, UniformListScrollHandle, WeakEntity, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
@@ -13,10 +13,11 @@ use gpui_kit::{
         input::{Input, InputEvent, InputState},
         label::Label,
         menu::{DropdownMenu as _, PopupMenuItem},
-        scroll::ScrollableElement as _,
+        scroll::{ScrollableElement as _, ScrollbarAxis},
     },
     div,
     prelude::FluentBuilder as _,
+    uniform_list,
 };
 
 use super::{
@@ -69,7 +70,6 @@ enum List {
 
 struct Search {
     input: Entity<InputState>,
-    page: usize,
     _events: Subscription,
 }
 
@@ -79,7 +79,14 @@ impl Search {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(prompt));
         let events = cx.subscribe(&input, move |view, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
-                view.packages.set_page(list, 0);
+                match list {
+                    List::Installed => view
+                        .packages
+                        .installed_scroll
+                        .scroll_to_item_strict(0, ScrollStrategy::Top),
+                    List::Repository => view.packages.repository_page = 0,
+                    List::Enabled => (),
+                }
                 cx.notify();
             }
             if matches!(list, List::Repository)
@@ -93,7 +100,6 @@ impl Search {
         });
         Self {
             input,
-            page: 0,
             _events: events,
         }
     }
@@ -125,7 +131,9 @@ pub(super) struct Packages {
     install: Install,
     enabled_page: usize,
     installed_search: Search,
+    installed_scroll: UniformListScrollHandle,
     repository_search: Search,
+    repository_page: usize,
     document_generation: u64,
 }
 
@@ -139,16 +147,10 @@ impl Packages {
             install: Install::Idle,
             enabled_page: 0,
             installed_search: Search::new(List::Installed, window, cx),
+            installed_scroll: UniformListScrollHandle::new(),
             repository_search: Search::new(List::Repository, window, cx),
+            repository_page: 0,
             document_generation: 0,
-        }
-    }
-
-    fn set_page(&mut self, list: List, page: usize) {
-        match list {
-            List::Enabled => self.enabled_page = page,
-            List::Installed => self.installed_search.page = page,
-            List::Repository => self.repository_search.page = page,
         }
     }
 
@@ -293,6 +295,7 @@ impl Workspace {
     }
 
     fn open_installed_packages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.packages.installed_scroll = UniformListScrollHandle::new();
         self.ensure_package_scan(cx);
         let workspace = cx.entity();
         let dialog = cx.new(|cx| InstalledPackagesDialog {
@@ -324,7 +327,6 @@ impl Workspace {
     pub(super) fn package_document_replaced(&mut self, cx: &mut Context<Self>) {
         self.packages.document_generation += 1;
         self.packages.enabled_page = 0;
-        self.packages.installed_search.page = 0;
         if !self.history.document().packages.is_empty() {
             self.ensure_package_scan(cx);
         }
@@ -382,7 +384,6 @@ impl Workspace {
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.sidebar_open = true;
                             view.sidebar_panel = SidebarPanel::Settings;
-                            view.packages.installed_search.page = 0;
                             cx.notify();
                         })),
                 ),
@@ -426,7 +427,7 @@ impl Workspace {
         }
         self.packages.repository = Load::Loading;
         self.packages.install = Install::Idle;
-        self.packages.repository_search.page = 0;
+        self.packages.repository_page = 0;
         cx.notify();
         let load = self.packages.load_repository;
         let work = cx.background_spawn(async move { load() });
@@ -593,7 +594,11 @@ impl Workspace {
     ) -> impl IntoElement + use<> {
         let document = self.history.document();
         let sources = document.package_sources();
-        let page = page(document.packages.keys(), self.packages.enabled_page);
+        // Geometry is always loaded for page layout, not stored as a managed choice.
+        let names = std::iter::once("geometry")
+            .filter(|name| !document.packages.contains_key(*name))
+            .chain(document.packages.keys().map(String::as_str));
+        let page = page(names, self.packages.enabled_page);
         let workspace = cx.entity().downgrade();
         div()
             .id(List::Enabled.id())
@@ -615,10 +620,9 @@ impl Workspace {
                         cx.listener(|view, _, window, cx| view.open_installed_packages(window, cx)),
                     ),
             )
-            .when(page.items.is_empty(), |list| {
-                list.child(small_label("No packages enabled for this document.", cx))
-            })
-            .children(pager(List::Enabled, &page, &workspace, cx))
+            .children(pager(List::Enabled, &page, &workspace, cx, |packages| {
+                &mut packages.enabled_page
+            }))
             .children(page.items.into_iter().map(|name| {
                 self.local_package_row(List::Enabled, name, sources.get(name), &workspace, cx)
             }))
@@ -631,7 +635,7 @@ impl Workspace {
         cx: &App,
     ) -> impl IntoElement + use<> {
         let refresh = workspace.clone();
-        let mut panel = div()
+        let panel = div()
             .id("installed-package-picker")
             .debug_selector(|| "installed-package-picker".into())
             .flex()
@@ -668,12 +672,9 @@ impl Workspace {
                     ),
             );
         let results = div()
-            .id("installed-package-results")
+            .debug_selector(|| "installed-package-results".into())
             .h(window.viewport_size().height * 0.46)
-            .flex()
-            .flex_col()
-            .gap_1()
-            .overflow_y_scrollbar();
+            .overflow_hidden();
         let names = match &self.packages.installed {
             Load::Idle | Load::Loading => {
                 return panel
@@ -685,29 +686,48 @@ impl Workspace {
             Load::Ready(names) => names,
         };
         let query = search_query(&self.packages.installed_search.input.read(cx).value());
-        let page = page(
-            names
-                .iter()
-                .filter(|name| matches_query(name, &query, true)),
-            self.packages.installed_search.page,
-        );
+        let names: Vec<_> = names
+            .iter()
+            .filter(|name| matches_query(name, &query, true))
+            .cloned()
+            .collect();
+        if names.is_empty() {
+            let message = if query.is_empty() {
+                "No installed packages found."
+            } else {
+                "No matching packages."
+            };
+            return panel.child(results.child(small_label(message, cx)));
+        }
+
         let sources = self.history.document().package_sources();
-        panel = panel.children(pager(List::Installed, &page, workspace, cx));
+        let workspace = workspace.clone();
+        let scroll = &self.packages.installed_scroll;
         panel.child(
             results
-                .when(page.items.is_empty(), |list| {
-                    list.child(small_label(
-                        if query.is_empty() {
-                            "No installed packages found."
-                        } else {
-                            "No matching packages."
-                        },
-                        cx,
-                    ))
-                })
-                .children(page.items.into_iter().map(|name| {
-                    self.local_package_row(List::Installed, name, sources.get(name), workspace, cx)
-                })),
+                .child(
+                    uniform_list(List::Installed.id(), names.len(), move |range, _, cx| {
+                        let Some(entity) = workspace.upgrade() else {
+                            return Vec::new();
+                        };
+                        let view = entity.read(cx);
+                        names[range]
+                            .iter()
+                            .map(|name| {
+                                view.local_package_row(
+                                    List::Installed,
+                                    name,
+                                    sources.get(name),
+                                    &workspace,
+                                    cx,
+                                )
+                            })
+                            .collect()
+                    })
+                    .size_full()
+                    .track_scroll(scroll),
+                )
+                .scrollbar(scroll, ScrollbarAxis::Vertical),
         )
     }
 
@@ -785,7 +805,7 @@ impl Workspace {
                     .filter(|_| show_card)
                     .map(|status| small_label(status, cx)),
             )
-            .when(show_card && enabled && installed == Some(false), |row| {
+            .when(show_card && installed == Some(false), |row| {
                 row.child(small_label("Missing from this TeX installation", cx))
             })
             .when(show_card, |row| {
@@ -884,14 +904,20 @@ impl Workspace {
                     matches_query(&entry.name, &query, false)
                         || matches_query(&entry.description, &query, false)
                 });
-                let page = page(matches, packages.repository_search.page);
+                let page = page(matches, packages.repository_page);
                 panel.child(
                     div()
                         .id(List::Repository.id())
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .children(pager(List::Repository, &page, &cx.entity().downgrade(), cx))
+                        .children(pager(
+                            List::Repository,
+                            &page,
+                            &cx.entity().downgrade(),
+                            cx,
+                            |packages| &mut packages.repository_page,
+                        ))
                         .when(page.items.is_empty(), |list| {
                             list.child(small_label("No matching distribution packages.", cx))
                         })
@@ -1014,6 +1040,7 @@ fn pager<T>(
     page: &Page<T>,
     workspace: &WeakEntity<Workspace>,
     cx: &App,
+    selected_page: fn(&mut Packages) -> &mut usize,
 ) -> Option<impl IntoElement + use<T>> {
     if page.count < 2 {
         return None;
@@ -1035,7 +1062,7 @@ fn pager<T>(
                     .disabled(index == 0)
                     .on_click(move |_, _, cx| {
                         let _ = previous.update(cx, |view, cx| {
-                            view.packages.set_page(list, index.saturating_sub(1));
+                            *selected_page(&mut view.packages) = index.saturating_sub(1);
                             cx.notify();
                         });
                     }),
@@ -1052,7 +1079,7 @@ fn pager<T>(
                     .disabled(index + 1 == page.count)
                     .on_click(move |_, _, cx| {
                         let _ = next.update(cx, |view, cx| {
-                            view.packages.set_page(list, index + 1);
+                            *selected_page(&mut view.packages) = index + 1;
                             cx.notify();
                         });
                     }),
@@ -1251,7 +1278,10 @@ fn integer_controls(
 
 #[cfg(test)]
 mod tests {
-    use gpui::{Modifiers, TestAppContext, VisualTestContext, WindowOptions};
+    use gpui::{
+        Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, WindowOptions,
+        point, px,
+    };
 
     use super::*;
     use crate::workspace::{InstalledCatalog, Projects};
@@ -1303,8 +1333,12 @@ mod tests {
                         cx,
                     );
                     // No real TeX discovery or repository contact in the test.
-                    view.packages.installed =
-                        Load::Ready(["xcolor".into(), "geometry".into()].into());
+                    view.packages.installed = Load::Ready(
+                        ["xcolor".into(), "geometry".into()]
+                            .into_iter()
+                            .chain((0..60).map(|i| format!("test-package-{i:02}")))
+                            .collect(),
+                    );
                     view.packages.installer_available = Some(true);
                     view.packages.load_repository = || {
                         Ok(RepositoryCatalog {
@@ -1374,6 +1408,10 @@ mod tests {
         }
         assert!(cx.debug_bounds("installed-package-xcolor").is_none());
         assert!(cx.debug_bounds("enabled-package-xcolor").is_none());
+        let geometry = cx.debug_bounds("enabled-package-check-geometry").unwrap();
+        cx.simulate_click(geometry.center(), Modifiers::default());
+        assert!(cx.debug_bounds("enabled-package-geometry").is_some());
+        cx.update(|_, cx| assert!(workspace.read(cx).history.document().packages.is_empty()));
         let manage = cx.debug_bounds("manage-installed-packages").unwrap();
         cx.simulate_click(manage.center(), Modifiers::default());
         cx.run_until_parked();
@@ -1389,10 +1427,20 @@ mod tests {
                     .is_focused(window)
             );
         });
-        assert!(cx.debug_bounds("installed-package-xcolor").is_some());
+        assert!(cx.debug_bounds("installed-package-xcolor").is_none());
         let geometry = cx.debug_bounds("installed-package-check-geometry").unwrap();
         cx.simulate_click(geometry.center(), Modifiers::default());
         cx.update(|_, cx| assert!(workspace.read(cx).history.document().packages.is_empty()));
+        let results = cx.debug_bounds("installed-package-results").unwrap();
+        cx.simulate_event(ScrollEvent {
+            position: results.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-4000.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        let last = cx.debug_bounds("installed-package-xcolor").unwrap();
+        assert!(results.contains(&last.center()));
+        assert!(cx.debug_bounds("installed-package-geometry").is_none());
         let search = cx.debug_bounds("installed-package-search").unwrap();
         cx.simulate_click(search.center(), Modifiers::default());
         cx.simulate_input("xcolor.sty");
@@ -1416,7 +1464,7 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("installed-package-picker").is_none());
         assert!(cx.debug_bounds("enabled-package-xcolor").is_some());
-        assert!(cx.debug_bounds("enabled-package-geometry").is_none());
+        assert!(cx.debug_bounds("enabled-package-geometry").is_some());
         assert!(cx.debug_bounds("xcolor-option-dvipsnames").is_none());
         let configure = cx.debug_bounds("options-package-xcolor").unwrap();
         cx.simulate_click(configure.center(), Modifiers::default());
@@ -1495,7 +1543,7 @@ mod tests {
         assert!(cx.debug_bounds("package-warning").is_some());
         assert!(cx.debug_bounds("enabled-package-hyperref").is_some());
         assert!(cx.debug_bounds("enabled-package-xcolor").is_some());
-        assert!(cx.debug_bounds("enabled-package-geometry").is_none());
+        assert!(cx.debug_bounds("enabled-package-geometry").is_some());
         let check = cx.debug_bounds("enabled-package-check-xcolor").unwrap();
         cx.simulate_click(check.center(), Modifiers::default());
         cx.run_until_parked();

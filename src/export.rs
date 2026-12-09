@@ -554,8 +554,11 @@ mod tests {
             [("expansion".into(), "false".into())].into(),
         );
         document.blocks[0].kind = BlockKind::RawLatex;
-        document.blocks[0].text =
-            r"\textcolor{RoyalBlue}{Managed color.} \href{https://example.com}{Web link.}".into();
+        document.blocks[0].text = concat!(
+            r"\textcolor{RoyalBlue}{Managed color.} \href{https://example.com}{Web link.} ",
+            r"\enquote{Default quote styling.}",
+        )
+        .into();
         let source = document.generate().source;
         assert!(source.find("{xcolor}").unwrap() < source.find("{hyperref}").unwrap());
         let temp = tempfile::tempdir().unwrap();
