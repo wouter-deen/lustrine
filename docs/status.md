@@ -2,6 +2,17 @@
 
 **Phase 3 / v0.2.0 is ready for operator review.** This is a working-tree build based on `825a736`, not a new commit or tag. Launch with `cargo run --locked` and follow the [v0.2.0 review walkthrough](development.md#v020-review-walkthrough). The v0.3.0 gate remains closed.
 
+## Fine-grained document settings
+
+- **Page layout** separates paper size, orientation, and four margins from the preset. Margins can be linked; **Advanced…** edits margin-note width. Presets can be restored without changing **Body size**, which now accepts 6–36 pt in a native number input. Invalid numeric edits leave the document unchanged. Committed settings are undoable and travel in `.lus` files and recovery. Untouched presets retain their previous generated source.
+- On Apple Silicon macOS 27.2.1 with rtex 0.0.9 and TeX Live 2022, formatting, `git diff --check`, strict Clippy, editor diagnostics, the locked build, **171 standard tests**, **19 opt-in TeX/preview/export tests**, and the installed completion catalog test passed. The new regressions covered native settings controls, save/recovery, A4 landscape live preview, and LuaLaTeX page geometry and 13.5 pt body text. An eight-second launch smoke observed isolated SQLite state and the rtex child. No manual visual walkthrough, network catalog test, or other platform check was run.
+
+## Blank-project startup investigation
+
+- The [blank-startup benchmark](performance.md#blank-project-startup) passed twice on Apple M3 Pro/macOS 27.2.1, with rtex 0.0.9 and either TeX Live 2022 or 2026. TeX Live 2022 needed **11.86–12.02 s** for the first native blank frame with defaults, or **1.11 s** with only `biblatex` removed. TeX Live 2026 needed **6.63–7.89 s** with defaults, or **1.36–1.37 s** without `biblatex`. Neither measurement includes screen presentation.
+- rtex auto-runs Biber whenever BibLaTeX writes a `.bcf`, even with no references. The 2022 Biber 2.17 binary is Intel-only and extracts its runtime into each session's private temp directory. A standalone `biber --version` took **10.36 s** with a fresh temp directory and **0.67 s** on reuse. A temporary wrapper confirmed that sharing only Biber's extracted runtime across private sessions reduced the second actual preview launch to a **2.45 s** first frame. No app cache, default package, or other runtime behavior was changed.
+- Formatting and `git diff --check` passed. A later strict Clippy run was blocked by concurrent document-layout edits (`FontSize::Pt10`/`Pt11`/`Pt12` call sites and settings migration errors); the startup benchmark passed before those edits. The standard test suite and locked build were not rerun past that failure. No manual visual walkthrough or other platform check was run.
+
 ## First paragraph in a new section
 
 - rtex can return `NoContext` when the first body paragraph has no captured layout or neighboring paragraph to borrow from. Instead of repeatedly resetting the pass timer, live preview lets the first capture finish and then submits the newest queued revision. A clean superseded capture is used as the new live-patch base under the revision it actually compiled, not the latest source revision. An older frame cannot roll back a newer visible frame.

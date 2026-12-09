@@ -2,11 +2,8 @@ use gpui_kit::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Styled as _,
     assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, Placement, Selectable as _, Sizable as _,
+        ActiveTheme as _, Placement, Selectable as _,
         button::{Button, ButtonVariants as _},
-        label::Label,
-        menu::{DropdownMenu as _, PopupMenuItem},
-        scroll::ScrollableElement as _,
     },
     div,
     prelude::FluentBuilder as _,
@@ -14,7 +11,6 @@ use gpui_kit::{
 };
 
 use super::Workspace;
-use crate::document::{FontSize, Settings, Template};
 
 pub(super) const RAIL_WIDTH: Pixels = px(48.);
 
@@ -44,17 +40,6 @@ const RAIL_BUTTONS: [(SidebarPanel, &str, &str, IconName); 3] = [
         "Package Store",
         IconName::Inbox,
     ),
-];
-
-const PAGE_PRESETS: [(Template, &str); 3] = [
-    (Template::Letter, "Letter"),
-    (Template::Article, "Letter (1 in)"),
-    (Template::Compact, "Compact"),
-];
-const FONT_SIZES: [(FontSize, &str); 3] = [
-    (FontSize::Pt10, "10 pt"),
-    (FontSize::Pt11, "11 pt"),
-    (FontSize::Pt12, "12 pt"),
 ];
 
 impl Workspace {
@@ -112,86 +97,9 @@ impl Workspace {
                 busy,
                 cx,
             )),
-            SidebarPanel::Settings => pane.child(
-                div()
-                    .id("document-settings")
-                    .debug_selector(|| "document-settings".into())
-                    .size_full()
-                    .overflow_y_scrollbar()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p_2()
-                    .child(Label::new("Document settings"))
-                    .child(self.setting_row(
-                        "page-preset",
-                        "Page preset",
-                        PAGE_PRESETS,
-                        |s| &mut s.template,
-                        cx,
-                    ))
-                    .child(self.setting_row(
-                        "font-size",
-                        "Font size",
-                        FONT_SIZES,
-                        |s| &mut s.font_size,
-                        cx,
-                    ))
-                    .child(self.enabled_package_settings(cx)),
-            ),
+            SidebarPanel::Settings => pane.child(self.document_settings(cx)),
             SidebarPanel::PackageStore => pane.child(self.package_store(cx)),
         }
-    }
-
-    fn setting_row<T: Copy + PartialEq + 'static, const N: usize>(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        options: [(T, &'static str); N],
-        field: fn(&mut Settings) -> &mut T,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let mut settings = self.history.document().settings;
-        let current = *field(&mut settings);
-        let value = options
-            .iter()
-            .find_map(|&(option, name)| (option == current).then_some(name))
-            .expect("settings menu lists all values");
-        let weak = cx.entity().downgrade();
-        div()
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .justify_between()
-            .gap_1()
-            .text_sm()
-            .child(Label::new(label))
-            .child(
-                Button::new(id)
-                    .debug_selector(move || id.into())
-                    .xsmall()
-                    .label(value)
-                    .accessibility_label(format!("{label}: {value}"))
-                    .dropdown_caret(true)
-                    .disabled(self.projects.edits_blocked())
-                    .dropdown_menu(move |menu, _, _| {
-                        options.into_iter().fold(menu, |menu, (option, name)| {
-                            let workspace = weak.clone();
-                            menu.item(
-                                PopupMenuItem::new(name)
-                                    .checked(option == current)
-                                    .on_click(move |_, _, cx| {
-                                        let _ = workspace.update(cx, |view, cx| {
-                                            view.edit(
-                                                |document| *field(&mut document.settings) = option,
-                                                cx,
-                                            );
-                                        });
-                                    }),
-                            )
-                        })
-                    }),
-            )
     }
 }
 

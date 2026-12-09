@@ -292,6 +292,7 @@ impl Workspace {
                         recovered,
                         notice,
                     })) => {
+                        let document = *document;
                         let opened_existing = path.is_some() || recovered;
                         this.projects.path = path;
                         this.projects.baseline = (!recovered).then(|| document.clone());
@@ -785,7 +786,7 @@ enum Switch {
 
 enum Switched {
     Document {
-        document: Document,
+        document: Box<Document>,
         path: Option<PathBuf>,
         recovered: bool,
         notice: Option<String>,
@@ -829,7 +830,7 @@ impl Switch {
             None
         };
         Ok(Switched::Document {
-            document,
+            document: Box::new(document),
             path,
             recovered,
             notice,

@@ -2,6 +2,7 @@ use std::{cell::RefCell, rc::Rc, thread};
 
 use tokio::sync::{mpsc, oneshot, watch};
 
+mod document_settings;
 mod latex_catalog;
 mod latex_completion;
 mod latex_symbols;
@@ -11,6 +12,7 @@ mod projects;
 mod sections;
 mod sidebar;
 mod writing_ui;
+use document_settings::SettingsPanel;
 use latex_catalog::InstalledCatalog;
 use projects::Projects;
 use sections::SectionTree;
@@ -65,6 +67,7 @@ pub(crate) struct Workspace {
     writing: WritingState,
     sections: SectionTree,
     packages: packages::Packages,
+    settings_panel: SettingsPanel,
     trusted: bool,
     trust_pending: bool,
     sidebar_open: bool,
@@ -159,6 +162,7 @@ impl Workspace {
         })
         .detach();
         Self {
+            settings_panel: SettingsPanel::new(document.settings, window, cx),
             history: History::new(document),
             projects,
             target: EditTarget::Body,
@@ -288,6 +292,7 @@ impl Workspace {
         self.message = None;
         self.trusted = false;
         self.trust_pending = false;
+        self.settings_panel = SettingsPanel::new(document.settings, window, cx);
         self.history = History::new(document);
         self.package_document_replaced(cx);
         self.sections = SectionTree::new(self.history.document(), window, cx);

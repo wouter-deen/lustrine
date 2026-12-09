@@ -570,6 +570,38 @@ mod tests {
     #[cfg(unix)]
     #[test]
     #[ignore = "requires LuaLaTeX with TeX Live (no rtex needed)"]
+    fn real_lualatex_custom_layout_and_body_size() {
+        use crate::document::{BlockKind, Document, FontSize, Length, Orientation, PaperSize};
+
+        let mut document = Document::new();
+        let mut layout = document.settings.page_layout();
+        layout.paper = PaperSize::A4;
+        layout.orientation = Orientation::Landscape;
+        layout.margins.left = Length::from_cm("4.25").unwrap();
+        document.settings.set_page_layout(layout);
+        document.settings.font_size = FontSize::from_points("13.5").unwrap();
+        document.blocks[0].kind = BlockKind::RawLatex;
+        document.blocks[0].text = r#"\makeatletter
+\ifdim\f@size pt=13.5pt\else\errmessage{Incorrect body size}\fi
+\small Small text.\par\normalsize
+\ifdim\f@size pt=13.5pt\else\errmessage{Incorrect restored body size}\fi
+\makeatother
+\directlua{
+  assert(math.abs(tex.dimen.paperwidth - tex.sp("297mm")) < 10)
+  assert(math.abs(tex.dimen.paperheight - tex.sp("210mm")) < 10)
+  assert(math.abs(tex.dimen.textwidth - tex.sp("22.45cm")) < 10)
+}
+Custom layout and body size."#
+            .into();
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("layout.pdf");
+        pdf(&document.generate().source, &dest, false).unwrap();
+        assert!(fs::read(dest).unwrap().starts_with(b"%PDF-"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires LuaLaTeX with TeX Live (no rtex needed)"]
     fn real_lualatex_export() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("export.pdf");

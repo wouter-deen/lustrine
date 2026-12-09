@@ -856,6 +856,8 @@ impl Workspace {
             })
         }
         .unwrap_or_else(|| self.focused_bookmark(window, cx));
+        self.settings_panel
+            .sync(self.history.document().settings, window, cx);
         self.document_changed(cx);
         self.restore_editor(bookmark, window, cx);
     }

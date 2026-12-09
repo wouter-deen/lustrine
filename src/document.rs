@@ -10,6 +10,11 @@ use serde::{
 };
 use uuid::Uuid;
 
+mod layout;
+pub(crate) use layout::{
+    FontSize, Length, Orientation, PageMargins, PaperSize, Settings, Template,
+};
+
 pub(crate) const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_METADATA_BYTES: usize = 4096;
 pub(crate) const MAX_BLOCKS: usize = 4096;
@@ -96,36 +101,6 @@ pub(crate) enum TextStyle {
 pub(crate) struct Mark {
     pub range: Range<usize>,
     pub style: TextStyle,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Settings {
-    pub template: Template,
-    pub font_size: FontSize,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Template {
-    /// US Letter, with centimeter margins.
-    #[default]
-    Letter,
-    /// The original US Letter preset with 1-inch margins.
-    Article,
-    /// 4.5 × 5 inches, with the live fixture's 0.48-inch margins.
-    Compact,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum FontSize {
-    #[serde(rename = "10pt")]
-    Pt10,
-    #[default]
-    #[serde(rename = "11pt")]
-    Pt11,
-    #[serde(rename = "12pt")]
-    Pt12,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -350,7 +325,8 @@ impl Document {
             author: String::new(),
             settings: Settings {
                 template: Template::Compact,
-                font_size: FontSize::Pt10,
+                font_size: FontSize::PT10,
+                layout: None,
             },
             packages: BTreeMap::new(),
             preamble: String::new(),
@@ -389,6 +365,7 @@ impl Document {
     /// Checks model and size invariants, not TeX syntax or safety. Validate
     /// newly loaded documents before using them as the starting state.
     pub(crate) fn validate(&self) -> Result<(), String> {
+        self.settings.page_layout().validate()?;
         if self.id.is_nil() {
             return Err("The document ID must not be nil.".into());
         }
@@ -516,20 +493,9 @@ impl Document {
         out: &mut Output<'_>,
         map: impl FnMut(Uuid, Range<usize>),
     ) -> fmt::Result {
-        let size = match self.settings.font_size {
-            FontSize::Pt10 => "10pt",
-            FontSize::Pt11 => "11pt",
-            FontSize::Pt12 => "12pt",
-        };
-        let geometry = match self.settings.template {
-            Template::Letter => {
-                "letterpaper,top=2cm,bottom=2cm,left=3cm,right=3cm,marginparwidth=1.75cm"
-            }
-            Template::Article => "letterpaper,margin=1in",
-            Template::Compact => "paperwidth=4.5in,paperheight=5in,margin=0.48in",
-        };
+        let size = self.settings.font_size.class_option();
         writeln!(out, r"\documentclass[{size}]{{article}}")?;
-        writeln!(out, r"\usepackage[{geometry}]{{geometry}}")?;
+        self.settings.write_geometry(out)?;
         out.write_str("\\usepackage{fontspec}\n")?;
         let sources = (!self.packages.is_empty()).then(|| self.package_sources());
         let managed_amsmath = self.packages.contains_key("amsmath")
@@ -544,6 +510,9 @@ impl Document {
             "\\usepackage{unicode-math}\n",
             "\\setmainfont{Latin Modern Roman}[Renderer=Basic]\n",
             "\\setmathfont{Latin Modern Math}\n",
+        ))?;
+        self.settings.font_size.write_override(out)?;
+        out.write_str(concat!(
             "\\setlength{\\parindent}{0pt}\n",
             "\\setlength{\\parskip}{0.55em}\n",
             "\\setlength{\\emergencystretch}{1em}\n",
@@ -1278,7 +1247,7 @@ mod tests {
         document.title = "Écriture & math".into();
         document.author = "Zoë #1".into();
         document.preamble = r"\newcommand{\sample}{α}".into();
-        document.settings.font_size = FontSize::Pt12;
+        document.settings.font_size = FontSize::from_points("12").unwrap();
         document.blocks[0].text = "  Café\tα\r\n\n  déja\u{301}  🪶 #$%&_{^}~\\  ".into();
         document.blocks[2].text.clear();
         document.blocks[3].text.push_str(" % raw comment");
@@ -1917,7 +1886,8 @@ mod tests {
                     doc.blocks[0].text = "A heading".into();
                     doc.settings = Settings {
                         template: Template::Compact,
-                        font_size: FontSize::Pt10,
+                        font_size: FontSize::PT10,
+                        layout: None,
                     };
                 })
                 .unwrap()

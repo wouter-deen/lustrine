@@ -1,5 +1,22 @@
 # Performance
 
+## Blank-project startup
+
+Run this separately from other tests with the default project packages and Biber installed:
+
+```sh
+cargo test --locked --bin Lustrine real_rtex_blank_startup -- --ignored --nocapture --test-threads=1
+```
+
+This opens four fresh preview sessions using the same blank project, alternating the default package set with only `biblatex` removed. It measures the first native frame and the converged frame, not UI launch or screen presentation. Two runs per configuration on Apple M3 Pro/macOS 27.2.1 with rtex 0.0.9:
+
+| TeX Live                           | Default: first frame / converged | Without `biblatex`: first and converged frame |
+| ---------------------------------- | -------------------------------: | --------------------------------------------: |
+| 2022 (default on the test machine) |    11.86–12.02 s / 13.28–13.44 s |                                        1.11 s |
+| 2026 (`RTEX_TEXLIVE_BIN` override) |        6.63–7.89 s / 8.29–9.59 s |                                   1.36–1.37 s |
+
+`biblatex` produces a `.bcf` file even without references. rtex 0.0.9 invokes Biber when it sees that file, and the bundled Biber extracts its executable runtime into Lustrine's new private `TMPDIR` each session. The reusable LuaTeX font cache is separate. With a temporary Biber-only cache override, two preview sessions still used separate project temp directories, but shared the extracted runtime; Biber took 16.24 s on the first invocation and 0.94 s on the second, and the second first frame arrived at 2.45 s. The app does not set that override. See [Status](status.md#blank-project-startup-investigation) for the standalone Biber control.
+
 ## Lustrine live-preview pipeline (v0.0.3 follow-up)
 
 Reproduce the two-page, 12-second typing burst (one edit about every 75 ms):

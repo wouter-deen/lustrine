@@ -35,7 +35,8 @@ fn old_document() -> Document {
         author: "Ada".into(),
         settings: Settings {
             template: Template::Compact,
-            font_size: FontSize::Pt10,
+            font_size: FontSize::PT10,
+            layout: None,
         },
         packages: Default::default(),
         preamble: r"\newcommand{\old}{yes}".into(),
@@ -98,6 +99,8 @@ fn portable_project_reads_v0_v1_and_package_free_v2_and_writes_v2() {
     let envelope: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(envelope["version"], 2);
     assert!(envelope["document"].get("packages").is_none());
+    assert!(envelope["document"]["settings"].get("layout").is_none());
+    assert_eq!(envelope["document"]["settings"]["font_size"], "10pt");
     assert_eq!(
         envelope["document"],
         serde_json::to_value(&expected).unwrap()
@@ -158,6 +161,40 @@ fn rich_v2_project_and_recovery_round_trip_marks_and_writing_block_kinds() {
             document,
             Some(normalize_project_path(&project_path).unwrap())
         )
+    );
+}
+
+#[test]
+fn custom_layout_and_body_size_round_trip_through_project_and_recovery() {
+    use crate::document::{FontSize, Length, Orientation, PaperSize};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("layout.lus");
+    let mut document = old_document();
+    let mut layout = document.settings.page_layout();
+    layout.paper = PaperSize::A4;
+    layout.orientation = Orientation::Landscape;
+    layout.margins.left = Length::from_cm("2.75").unwrap();
+    layout.margin_note_width = Some(Length::from_cm("1.25").unwrap());
+    document.settings.set_page_layout(layout);
+    document.settings.font_size = FontSize::from_points("13.5").unwrap();
+    save_checked(&path, &document, None).unwrap();
+
+    let project: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(project["version"], 2);
+    assert_eq!(project["document"]["settings"]["font_size"], "13.5pt");
+    assert_eq!(load_project(&path).unwrap(), document);
+    let store = RecoveryStore::open(directory.path()).unwrap();
+    store.write_recovery(&document, Some(&path), 1).unwrap();
+    assert_eq!(store.load_recovery(document.id).unwrap().0, document);
+
+    let mut invalid = project;
+    invalid["document"]["settings"]["layout"]["margins"]["left"] = 1_000_000.into();
+    fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+    assert!(
+        load_project(&path)
+            .unwrap_err()
+            .contains("Left and right margins")
     );
 }
 

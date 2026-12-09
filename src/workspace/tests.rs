@@ -12,7 +12,10 @@ use gpui::{
 
 use super::{EditTarget, InstalledCatalog, Projects, Workspace};
 use crate::{
-    document::{Block, BlockKind, Document, FontSize, Mark, Template, TextStyle},
+    document::{
+        Block, BlockKind, Document, FontSize, Length, Mark, Orientation, PageMargins, PaperSize,
+        Template, TextStyle,
+    },
     preview::{Frame, Timing, Update},
     storage,
 };
@@ -159,6 +162,41 @@ fn startup_preview_renders_two_pages_and_follows_edits(app: &mut TestAppContext)
         assert!(std::time::Instant::now() < deadline, "engine did not pause");
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+}
+
+#[gpui::test]
+#[ignore = "requires rtex 0.0.9 and provisioned TeX Live"]
+fn live_preview_uses_custom_document_settings(app: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace_with_preview(app, px(1200.), data.path(), true);
+    wait_for_frame(&workspace, &mut cx, 0);
+    let tab = bounds(&mut cx, "settings-tab");
+    cx.simulate_click(tab.center(), Modifiers::default());
+    for id in ["paper-size", "page-orientation"] {
+        let selector = bounds(&mut cx, id);
+        cx.simulate_click(selector.center(), Modifiers::default());
+        cx.simulate_keystrokes("down down enter");
+    }
+    let body_size = bounds(&mut cx, "font-size");
+    cx.simulate_click(body_size.center(), Modifiers::default());
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    });
+    cx.simulate_input("13.5");
+    cx.simulate_keystrokes("enter");
+    wait_for_frame(&workspace, &mut cx, 3);
+    cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        let page = &view.frame.as_ref().unwrap().pages[0];
+        assert!(matches!(page.drawing, crate::preview::Drawing::Native(_)));
+        let (width, height) = page.size;
+        assert!((width - 297. * 96. / 25.4).abs() < 0.1, "width: {width}");
+        assert!((height - 210. * 96. / 25.4).abs() < 0.1, "height: {height}");
+    });
+    let pause = bounds(&mut cx, "typeset-control");
+    cx.simulate_click(pause.center(), Modifiers::default());
 }
 
 #[gpui::test]
@@ -1847,43 +1885,101 @@ fn sidebar_rail_tooltips_are_centered_to_the_right_of_each_icon(cx: &mut TestApp
 fn document_settings_controls_change_generated_source_and_support_undo(cx: &mut TestAppContext) {
     let data = tempfile::tempdir().unwrap();
     let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
     let blocks = cx.update(|_, cx| workspace.read(cx).history.document().blocks.clone());
     let settings = bounds(&mut cx, "settings-tab");
     cx.simulate_click(settings.center(), Modifiers::default());
+    let click = |cx: &mut VisualTestContext, id| {
+        let center = bounds(cx, id).center();
+        cx.simulate_click(center, Modifiers::default());
+    };
     for (selector, keys) in [
         ("page-preset", "down enter"),
-        ("font-size", "down down down enter"),
+        ("paper-size", "down down enter"),
+        ("page-orientation", "down down enter"),
     ] {
-        let control = bounds(&mut cx, selector);
-        cx.simulate_click(control.center(), Modifiers::default());
+        click(&mut cx, selector);
         cx.simulate_keystrokes(keys);
         cx.run_until_parked();
     }
+    let type_number = |cx: &mut VisualTestContext, id, text| {
+        click(cx, id);
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        });
+        cx.simulate_input(text);
+    };
+    type_number(&mut cx, "margin-left", "4.25");
+    cx.simulate_keystrokes("enter");
+    type_number(&mut cx, "font-size", "13.5");
+    click(&mut cx, "margin-right"); // Blur commits the pending body size.
+    cx.run_until_parked();
     cx.update(|_, cx| {
         let view = workspace.read(cx);
         let document = view.history.document();
+        let layout = document.settings.page_layout();
         assert_eq!(document.settings.template, Template::Letter);
-        assert_eq!(document.settings.font_size, FontSize::Pt12);
+        assert_eq!(layout.paper, PaperSize::A4);
+        assert_eq!(layout.orientation, Orientation::Landscape);
+        assert_eq!(layout.margins.left, Length::from_cm("4.25").unwrap());
+        assert_eq!(layout.margins.right, Length::from_cm("3").unwrap());
+        assert_eq!(document.settings.font_size, FontSize::from_points("13.5").unwrap());
         assert_eq!(document.blocks, blocks);
-        assert_eq!(view.source_revision, 2);
+        assert_eq!(view.source_revision, 5);
         let source = view.source().text;
-        assert!(source.contains(r"\documentclass[12pt]{article}"));
-        assert!(source.contains(r"\usepackage[letterpaper,top=2cm,bottom=2cm,left=3cm,right=3cm,marginparwidth=1.75cm]{geometry}"));
+        assert!(source.contains(r"\usepackage[a4paper,landscape,top=2cm,bottom=2cm,left=4.25cm,right=3cm,marginparwidth=1.75cm]{geometry}"));
+        assert!(source.contains(r"\@setfontsize\normalsize{13.5pt}{16.2pt}"));
     });
 
+    type_number(&mut cx, "margin-right", "50");
+    cx.simulate_keystrokes("enter");
+    assert!(cx.debug_bounds("document-settings-error").is_some());
+    cx.update(|_, cx| assert_eq!(workspace.read(cx).source_revision, 5));
+    click(&mut cx, "link-margins");
+    type_number(&mut cx, "margin-top", "2.5");
+    cx.simulate_keystrokes("enter");
+    assert!(cx.debug_bounds("document-settings-error").is_none());
+    cx.update(|_, cx| {
+        let settings = workspace.read(cx).history.document().settings;
+        assert_eq!(
+            settings.page_layout().margins,
+            PageMargins::all(Length::from_cm("2.5").unwrap())
+        );
+    });
+    click(&mut cx, "advanced-layout");
+    type_number(&mut cx, "margin-note-width", "1.5");
+    cx.simulate_keystrokes("enter");
+    cx.update(|_, cx| {
+        let settings = workspace.read(cx).history.document().settings;
+        assert_eq!(
+            settings.page_layout().margin_note_width,
+            Length::from_cm("1.5")
+        );
+    });
+    click(&mut cx, "reset-page-preset");
     cx.update(|window, cx| {
         workspace.update(cx, |view, cx| {
+            assert!(view.history.document().settings.layout.is_none());
+            assert_eq!(
+                view.history.document().settings.font_size,
+                FontSize::from_points("13.5").unwrap()
+            );
             view.history_step(false, window, cx);
-            assert_eq!(view.history.document().settings.font_size, FontSize::Pt10);
-            view.history_step(false, window, cx);
-            assert_eq!(view.history.document().settings.template, Template::Compact);
+            assert_eq!(
+                view.history
+                    .document()
+                    .settings
+                    .page_layout()
+                    .margin_note_width,
+                Length::from_cm("1.5")
+            );
             view.history_step(true, window, cx);
-            view.history_step(true, window, cx);
-            assert_eq!(view.history.document().settings.template, Template::Letter);
-            assert_eq!(view.history.document().settings.font_size, FontSize::Pt12);
+            assert!(view.history.document().settings.layout.is_none());
         });
     });
-    assert!(cx.debug_bounds("document-settings").is_some());
 }
 
 #[gpui::test]

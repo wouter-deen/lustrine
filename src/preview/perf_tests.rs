@@ -179,6 +179,60 @@ async fn real_rtex_typing_pipeline() {
         .expect("preview worker failed");
 }
 
+#[tokio::test]
+#[ignore = "real rtex + provisioned TeX Live startup benchmark"]
+async fn real_rtex_blank_startup() {
+    use crate::document::Document;
+
+    for with_biblatex in [true, false, true, false] {
+        let mut document = Document::new();
+        if !with_biblatex {
+            assert!(document.packages.remove("biblatex").is_some());
+        }
+        let (source, input) = watch::channel(Source {
+            revision: 1,
+            text: document.generate().source,
+        });
+        let (output, mut frames) = mpsc::channel(8);
+        let started = Instant::now();
+        let worker = tokio::spawn(run(input, output));
+        let first = next_frame(&mut frames, |f| {
+            f.pages.len() == 1 && matches!(f.pages[0].drawing, Drawing::Native(_))
+        })
+        .await;
+        let first_ms = started.elapsed().as_secs_f64() * 1000.;
+        let Timing::Layout {
+            wall_ms: first_rtex_ms,
+            converged,
+        } = first.timing
+        else {
+            unreachable!("no edits were submitted")
+        };
+        if !converged {
+            next_frame(&mut frames, |f| {
+                matches!(
+                    f.timing,
+                    Timing::Layout {
+                        converged: true,
+                        ..
+                    }
+                )
+            })
+            .await;
+        }
+        eprintln!(
+            "blank startup: biblatex={with_biblatex} first_frame_ms={first_ms:.1} first_rtex_layout_ms={first_rtex_ms} converged_frame_ms={:.1}",
+            started.elapsed().as_secs_f64() * 1000.
+        );
+        drop(source);
+        timeout(WAIT, worker)
+            .await
+            .expect("preview worker shutdown timed out")
+            .expect("preview worker panicked")
+            .expect("preview worker failed");
+    }
+}
+
 async fn next_frame(rx: &mut mpsc::Receiver<Update>, predicate: impl Fn(&Frame) -> bool) -> Frame {
     timeout(WAIT, async {
         while let Some(update) = rx.recv().await {
