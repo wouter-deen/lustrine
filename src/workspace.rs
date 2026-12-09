@@ -2,10 +2,14 @@ use std::{cell::RefCell, rc::Rc, thread};
 
 use tokio::sync::{mpsc, oneshot, watch};
 
+mod latex_catalog;
+mod latex_completion;
+mod latex_symbols;
 mod projects;
 mod sections;
 
 mod writing_ui;
+use latex_catalog::InstalledCatalog;
 use projects::Projects;
 use sections::SectionTree;
 
@@ -109,12 +113,18 @@ struct Compilation {
 
 impl Workspace {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::with_projects(Projects::new(), window, cx)
+        Self::with_projects(Projects::new(), InstalledCatalog::system(), window, cx)
     }
 
-    fn with_projects(projects: Projects, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn with_projects(
+        projects: Projects,
+        installed: InstalledCatalog,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let document = Document::example();
-        let writing = WritingState::new(&document, window, cx);
+        let mut writing = WritingState::new(&document, installed, window, cx);
+        writing.refresh_completions(cx);
         let sections = SectionTree::new(&document, window, cx);
         projects.refresh(window, cx);
         let flight = Rc::new(RefCell::new(None::<Compilation>));
@@ -234,6 +244,7 @@ impl Workspace {
 
     fn document_changed(&mut self, cx: &mut Context<Self>) {
         self.sections.sync(self.history.document(), cx);
+        self.writing.refresh_completions(cx);
         self.source_revision += 1;
         self.message = None;
         if let Some(flight) = self.flight.borrow().as_ref() {
@@ -264,7 +275,13 @@ impl Workspace {
         self.trust_pending = false;
         self.history = History::new(document);
         self.sections = SectionTree::new(self.history.document(), window, cx);
-        self.writing = WritingState::new(self.history.document(), window, cx);
+        self.writing = WritingState::new(
+            self.history.document(),
+            self.writing.installed_catalog(),
+            window,
+            cx,
+        );
+        self.writing.refresh_completions(cx);
         self.set_target(EditTarget::Body, false, window, cx);
     }
 

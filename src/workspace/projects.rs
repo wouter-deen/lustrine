@@ -1026,7 +1026,12 @@ mod tests {
             gpui_kit::init(cx);
         });
         app.add_window(|window, cx| {
-            Workspace::with_projects(Projects::in_directory(root.into()), window, cx)
+            Workspace::with_projects(
+                Projects::in_directory(root.into()),
+                Default::default(),
+                window,
+                cx,
+            )
         })
     }
 

@@ -10,7 +10,7 @@ use gpui::{
     TestAppContext, VisualTestContext, WindowBounds, WindowOptions, point, px, size,
 };
 
-use super::{EditTarget, Projects, Workspace};
+use super::{EditTarget, InstalledCatalog, Projects, Workspace};
 use crate::{
     document::{Block, BlockKind, Document, Mark, TextStyle},
     preview::{Frame, Timing, Update},
@@ -37,7 +37,12 @@ fn open_workspace(
             cx,
             |window, cx| {
                 cx.new(|cx| {
-                    Workspace::with_projects(Projects::in_directory(root.to_path_buf()), window, cx)
+                    Workspace::with_projects(
+                        Projects::in_directory(root.to_path_buf()),
+                        InstalledCatalog::default(),
+                        window,
+                        cx,
+                    )
                 })
             },
         )
@@ -213,6 +218,268 @@ fn redo_key() -> &'static str {
     } else {
         "ctrl-y"
     }
+}
+
+#[gpui::test]
+fn latex_completion_refines_accepts_and_undoes_in_the_source_editor(cx: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
+    make_blank_project(&workspace, &mut cx);
+    focus_body(&mut cx);
+    cx.simulate_input("🦀 ");
+    cx.simulate_input(r"\tex");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let menu = workspace
+            .read(cx)
+            .source_editor()
+            .read(cx)
+            .completion_menu_state();
+        assert!(menu.open);
+        assert_eq!(menu.items[0].label, r"\text");
+        assert_eq!(menu.items[1].label, r"\textbf");
+    });
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+
+    let assert_source = |cx: &mut VisualTestContext, expected: &str| {
+        cx.update(|_, cx| {
+            let view = workspace.read(cx);
+            let editor = view.source_editor().read(cx);
+            assert_eq!(editor.value().as_ref(), expected);
+            assert_eq!(
+                view.history.document().section_source(None).as_deref(),
+                Some(expected)
+            );
+            assert_eq!(editor.cursor(), expected.len());
+            assert!(!editor.completion_menu_state().open);
+        });
+    };
+    assert_source(&mut cx, "🦀 \\textbf");
+    cx.simulate_keystrokes(&primary_key("z"));
+    cx.run_until_parked();
+    assert_source(&mut cx, "🦀 \\tex");
+    cx.simulate_keystrokes(redo_key());
+    cx.run_until_parked();
+    assert_source(&mut cx, "🦀 \\textbf");
+}
+
+#[gpui::test]
+fn latex_completion_refreshes_after_backspace_only_while_open(cx: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
+    make_blank_project(&workspace, &mut cx);
+    focus_body(&mut cx);
+
+    let assert_completion = |cx: &mut VisualTestContext, prefix: &str, suggestion: Option<&str>| {
+        cx.update(|_, cx| {
+            let view = workspace.read(cx);
+            let editor = view.source_editor().read(cx);
+            assert_eq!(editor.value().as_ref(), prefix);
+            assert_eq!(editor.cursor(), prefix.len());
+            assert_eq!(
+                view.history.document().section_source(None).as_deref(),
+                Some(prefix)
+            );
+            let menu = editor.completion_menu_state();
+            assert_eq!(menu.open, suggestion.is_some(), "after typing {prefix:?}");
+            if let Some(suggestion) = suggestion {
+                assert!(menu.items.iter().any(|item| item.label == suggestion));
+                assert!(menu.items.iter().all(|item| item.label.starts_with(prefix)));
+            }
+        });
+    };
+
+    cx.simulate_input(r"\textb");
+    assert_completion(&mut cx, r"\textb", Some(r"\textbf"));
+    for (prefix, suggestion) in [
+        (r"\text", Some(r"\textbf")),
+        (r"\tex", Some(r"\text")),
+        (r"\te", Some(r"\text")),
+        (r"\t", Some(r"\theta")),
+        ("\\", Some(r"\frac")),
+        ("", None),
+    ] {
+        cx.simulate_keystrokes("backspace");
+        assert_completion(&mut cx, prefix, suggestion);
+    }
+
+    cx.simulate_input(r"\tex");
+    assert_completion(&mut cx, r"\tex", Some(r"\text"));
+    cx.simulate_keystrokes("escape backspace");
+    assert_completion(&mut cx, r"\te", None);
+    cx.simulate_keystrokes(&primary_key("z"));
+    assert_completion(&mut cx, r"\tex", None);
+}
+
+#[gpui::test]
+fn latex_completion_handles_environments_and_dismissal(cx: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
+    make_blank_project(&workspace, &mut cx);
+    focus_body(&mut cx);
+    cx.simulate_input(r"\beg");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.simulate_input("{al");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    cx.simulate_input(r"\fr");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let editor = workspace.read(cx).source_editor().read(cx);
+        assert_eq!(editor.value().as_ref(), r"\begin{align}\fr");
+        assert!(editor.completion_menu_state().open);
+    });
+    cx.simulate_keystrokes("escape enter");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let editor = workspace.read(cx).source_editor().read(cx);
+        assert_eq!(editor.value().as_ref(), "\\begin{align}\\fr\n");
+        assert!(!editor.completion_menu_state().open);
+    });
+}
+
+#[gpui::test]
+fn latex_completion_tracks_preamble_and_other_sections_without_preview(app: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(app, px(1200.), data.path());
+    let mut document = Document::new();
+    document.preamble = r"\NewDocumentCommand{\myProjectFormat}{m}{#1}".into();
+    document.replace_section_source(None, r"\newenvironment{my-sample2}{}{}".into());
+    let mut heading = Block::new(BlockKind::Heading);
+    heading.text = "Body".into();
+    let section = heading.id;
+    document
+        .blocks
+        .extend([heading, Block::new(BlockKind::Paragraph)]);
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            view.replace_document(document, window, cx);
+            view.select_section(Some(section), true, window, cx);
+        });
+    });
+    cx.simulate_input(r"\myProjectF");
+    app.background_executor
+        .advance_clock(Duration::from_millis(200));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input(r" \begin{my-sample");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        assert_eq!(
+            view.source_editor().read(cx).value().as_ref(),
+            r"\myProjectFormat \begin{my-sample2}"
+        );
+        assert!(!view.trusted);
+        assert!(view.flight.borrow().is_none());
+    });
+
+    cx.update(|_, cx| {
+        workspace.update(cx, |view, cx| {
+            assert!(view.edit(|document| document.preamble.clear(), cx));
+        });
+    });
+    app.background_executor
+        .advance_clock(Duration::from_millis(200));
+    cx.run_until_parked();
+    cx.simulate_input(r" \myProjectF");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        assert!(!view.source_editor().read(cx).completion_menu_state().open);
+    });
+    make_blank_project(&workspace, &mut cx);
+    focus_body(&mut cx);
+    cx.simulate_input(r"\begin{my-sample");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert!(
+            !workspace
+                .read(cx)
+                .source_editor()
+                .read(cx)
+                .completion_menu_state()
+                .open
+        );
+    });
+}
+
+#[gpui::test]
+fn latex_completion_does_not_rewrap_the_source(cx: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
+    make_blank_project(&workspace, &mut cx);
+    // Put the final command just inside the editor's wrap boundary.
+    drag_divider(&mut cx, 2., -2.);
+    focus_body(&mut cx);
+    let source = cx.update(|_, cx| workspace.read(cx).source_editor().clone());
+    let text = r"This sentence ends with the LaTeX command prefix \tex";
+    cx.update(|window, cx| {
+        source.update(cx, |editor, cx| {
+            editor.set_value(text, window, cx);
+            editor.set_selected_range(text.len()..text.len(), cx);
+        });
+    });
+    let layout = |cx: &mut VisualTestContext, menu_open| {
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let editor = source.read(cx);
+            assert_eq!(editor.value().as_ref(), text);
+            assert_eq!(editor.cursor(), text.len());
+            assert_eq!(editor.completion_menu_state().open, menu_open);
+            assert_eq!(editor.lsp().completion_menu.max_width, px(440.));
+            (
+                editor.display_map().wrap_row_count(),
+                editor.cursor_layout().expect("laid-out caret").0.origin,
+                editor.text_bounds().expect("laid-out editor"),
+            )
+        })
+    };
+    let closed = layout(&mut cx, false);
+    assert_eq!(closed.0, 1, "the fixture should fit on a single row");
+
+    cx.update(|window, cx| {
+        source.update(cx, |editor, cx| editor.show_completions(window, cx));
+    });
+    let open = layout(&mut cx, true);
+    cx.simulate_keystrokes("escape");
+    assert_eq!(layout(&mut cx, false), closed, "after dismissal");
+    assert_eq!(open, closed, "the completion menu must not reflow the text");
+}
+
+#[gpui::test]
+fn latex_completion_closes_when_leaving_the_source_editor(cx: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
+    make_blank_project(&workspace, &mut cx);
+    focus_body(&mut cx);
+    cx.simulate_input(r"\fr");
+    cx.run_until_parked();
+    let source = cx.update(|_, cx| workspace.read(cx).source_editor().clone());
+    cx.update(|_, cx| assert!(source.read(cx).completion_menu_state().open));
+
+    let title = bounds(&mut cx, "section-name");
+    cx.simulate_click(title.center(), Modifiers::default());
+    cx.simulate_input(r"\al");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        assert!(!source.read(cx).completion_menu_state().open);
+        assert_eq!(view.history.document().title, r"\al");
+        assert_eq!(source.read(cx).value().as_ref(), r"\fr");
+    });
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(source.read(cx).focus_handle(cx).is_focused(window));
+        assert!(!source.read(cx).completion_menu_state().open);
+    });
 }
 
 #[gpui::test]

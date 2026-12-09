@@ -2,6 +2,29 @@
 
 **Phase 3 / v0.2.0 is ready for operator review.** This is a working-tree build based on `825a736`, not a new commit or tag. Launch with `cargo run --locked` and follow the [v0.2.0 review walkthrough](development.md#v020-review-walkthrough). The v0.3.0 gate remains closed.
 
+## Wider LaTeX completion menu
+
+- The source editor raises Kit’s completion menu width limit from 320 to 440 px, subject to the available space. The wrapping regression still passes. A new test confirms that `\newpage` is offered for `\newpag` and is omitted once fully typed, while longer matches remain.
+- On Apple Silicon macOS, formatting, Clippy, editor diagnostics, the locked build, **116 standard tests**, the opt-in installed catalog test, and **10 opt-in real-engine/export tests** passed. An eight-second launch smoke test passed; the wider menu was not manually inspected.
+
+## Package labels and Backspace in LaTeX completion
+
+- Installed suggestions show package names instead of filenames. Literal inputs are matched against the installed index to identify helper ownership; shared or unresolved helpers do not get a guessed package label. Package labels do not load packages or change the preamble.
+- Backspace refreshes an open menu for the shorter prefix, including `\textb` → `\text` with longer suggestions still available. Removing the command prefix closes the menu, and a Backspace after Escape does not reopen it. The editor wrapping regression still passes.
+- On Apple Silicon macOS, formatting, `git diff --check`, locked check, strict Clippy, editor diagnostics, the development build, **115 standard tests**, the **installed-TeX catalog test**, and **10 opt-in real-engine/export tests** passed. An eight-second launch smoke test initialized isolated SQLite state. No manual visual or physical IME walkthrough was run.
+
+## Installed and project LaTeX completions
+
+- The completion menu merges built-in entries with literal declarations indexed from installed TeX sources, the custom preamble, and document sections. Tests confirmed real TeX primitives and declarations from xcolor, booktabs, unicode-math, TikZ, and siunitx on this host. Completion does not execute TeX or load packages. Computed names and exact TeX scope are not resolved.
+- Opening the menu previously reduced the text width by 6 px in Kit’s editor row. The popup now leaves the editor width, wrap rows, and caret position unchanged; the GPUI regression checks them with the same source before, during, and after the popup.
+- On Apple Silicon macOS, formatting, `git diff --check`, locked check, strict Clippy, editor diagnostics, and the development build passed. **114 standard tests**, the **installed-TeX catalog test**, and **10 opt-in real-engine/export tests** passed. An eight-second launch smoke test initialized isolated SQLite state. No manual visual walkthrough, other platforms, or historical timing benchmark were run.
+
+## LaTeX autocomplete follow-up (initial built-in catalog)
+
+- The source pane uses Kit’s caret-anchored completion menu for a built-in catalog of case-sensitive LaTeX commands and `\begin{…}` / `\end{…}` environment names. No language server, TeX installation, or network access is needed for suggestions. Completion edits follow the existing section history and persistence path.
+- On Apple Silicon macOS, formatting, `git diff --check`, locked check, strict Clippy, editor diagnostics, the development build, **104 standard tests**, and **10 opt-in real-engine/export tests** passed. Six new tests cover matching, Unicode-safe replacements, environment braces, keyboard acceptance and dismissal, moving focus out of the editor, and undo/redo.
+- `cargo run --locked` stayed up for an eight-second smoke test and initialized isolated SQLite state. No manual visual walkthrough, other platforms, or historical timing benchmark were run.
+
 ## Section-scoped LaTeX source follow-up
 
 - One numbered Kit editor shows only the selected section’s LaTeX body; a separate one-line field names it. Tests cover new nested items, section/source isolation, queued edits during navigation, collapse without closing the editor, Unicode editing, and shared undo/redo. Unchanged legacy source projections preserve the original project representation. Recents and recovery are under Project history, not in the sidebar.

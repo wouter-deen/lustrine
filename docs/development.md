@@ -27,6 +27,12 @@ cargo run --locked
 
 If you run outside the build checkout and its local engine isn't available, put rtex on `PATH` or set `LUSTRINE_RTEX` to its absolute path. Resolution order is `LUSTRINE_RTEX`, checkout-local engine, then `PATH`. For preview and PDF export, set `RTEX_TEXLIVE_BIN` to the TeX Live binary directory containing `lualatex`. When unset, Lustrine uses `PATH` and falls back to MacTeX's `/Library/TeX/texbin` on macOS. PDF export rejects an empty or invalid explicit override rather than falling back. `RTEX_TEXDIR` locates **rtex's** `tex/` support files only. Ghostscript is optional for preview fallback and required by the fallback/rasterization tests; `LUSTRINE_GS` can select an absolute executable path. It is not required for PDF export.
 
+### LaTeX autocomplete
+
+The source editor merges built-in suggestions with literal command and environment declarations from the custom preamble, other sections, and installed TeX sources. It discovers installed sources once per launch in the background using `kpsewhich` from `RTEX_TEXLIVE_BIN`, `PATH`, or the MacTeX fallback. Restart the app after installing packages. Suggestions show package names such as `booktabs` where the index can identify them, not source filenames. Literal inputs can link helper files to a package; unknown or ambiguous helper owners are left unlabeled. A label does not mean the package is loaded, and accepting a suggestion does not load it. Without TeX, built-in and per-project suggestions still work.
+
+This is a static index, not a TeX run: it can find common declaration forms such as `\newcommand`, `\NewDocumentCommand`, and `\newenvironment`, but does not expand computed names, evaluate conditionals, infer exact TeX scope, or follow project `\input` paths. Preview/export trust prompts are unchanged.
+
 ### LuaTeX font cache
 
 The first run for a TeX installation can take several seconds while LuaTeX indexes fonts. For live preview, Lustrine reuses only `TEXMFCACHE` under `.lustrine-tools/cache/`, separately for each resolved TeX installation; the compilation working directory, `TMPDIR`, and `TEXMFVAR` remain temporary and private to each session. Set `LUSTRINE_TEX_CACHE=off` to diagnose a preview cache issue or measure a genuinely cold run. PDF export uses its own temporary cache. Lustrine does not modify MacTeX's configuration.
@@ -50,7 +56,7 @@ cargo run --locked
 The standard test suite covers document, storage, and preview behavior without requiring external TeX tools. With rtex, TeX Live, and Ghostscript configured, run the real-engine opt-in suite:
 
 ```sh
-cargo test --locked -- --ignored --skip real_rtex_typing_pipeline --test-threads=2
+cargo test --locked -- --ignored --skip real_rtex_typing_pipeline --skip installed_tex_catalog --test-threads=2
 ```
 
 This suite covers real rtex rendering and updates, fallback, and the workspace sample. It also checks the preview-independent whole-document `.tex` and PDF export workflow and runs `real_lualatex_export` to check two-pass reference resolution and preservation of an existing PDF when compilation fails. To run just that test on Unix with TeX Live (no rtex or Ghostscript required):
@@ -59,13 +65,19 @@ This suite covers real rtex rendering and updates, fallback, and the workspace s
 cargo test --locked real_lualatex_export -- --ignored
 ```
 
+With TeX Live, expl3, xcolor, booktabs, unicode-math, TikZ, and siunitx installed, verify the on-disk completion index independently of compilation:
+
+```sh
+cargo test --locked installed_tex_catalog -- --ignored
+```
+
 Use the [v0.2.0 review walkthrough](#v020-review-walkthrough) to inspect the current writing experience and preview. Run the [v0.0.3 timing benchmark](performance.md#lustrine-live-preview-pipeline-v003-follow-up) separately, without competing tests, when comparing historical results. Record actual check results and platform limitations in [Status](status.md); this document makes no claim that the checks or walkthrough were run. Passing checks alone does not authorize v0.3.0.
 
 ## v0.2.0 review walkthrough
 
 This is a test plan, not a verification report. Use disposable files and a separate `LUSTRINE_DATA_DIR` if you want to avoid affecting existing local state. Use only source you trust for preview or PDF export: LuaLaTeX is not sandboxed.
 
-1. **Check system appearance and the editor.** Launch the unsaved **Editing in place** sample. Confirm the workspace follows the current system appearance and uses Kit's default theme. The single native code editor should have line numbers. Select the root and confirm its source is the leading content before the first section; select a section and confirm its source excludes the section title, children, and siblings. Type LaTeX directly.
+1. **Check system appearance and the editor.** Launch the unsaved **Editing in place** sample. Confirm the workspace follows the current system appearance and uses Kit's default theme. The single native code editor should have line numbers. Select the root and confirm its source is the leading content before the first section; select a section and confirm its source excludes the section title, children, and siblings. Type LaTeX directly. Try `\fr` and press Tab to complete `\frac`. Type `\tex`, navigate with Up/Down, then press Enter to accept a suggestion; Undo should restore the prefix. Try `\begin{al` to complete `\begin{align}` without duplicating the closing brace. Backspace refreshes an open menu for the shorter prefix; deleting the backslash or pressing Escape closes it. Plain text and `%` comments should not open it. Put `\newcommand{\myDemo}{demo}` in **Details → Custom preamble**, return to the source, and type `\myDem`. With TeX Live and `booktabs` installed, try `\topru` after startup indexing completes. With a command prefix near a soft-wrap boundary, toggle the menu and confirm the text stays in place.
 2. **Create and navigate nested sections.** Start a blank project. Use the sidebar's **Add section**, then type a name into the separate one-line field and press Enter. Confirm focus moves to the new section's source. Select it and add a subsection, then add a subsubsection. Verify the tree nesting and that selecting each entry changes the source shown. Confirm the sidebar otherwise contains only the tree and New/Open actions; there are no block cards, type dropdown, or slash commands.
 3. **Check projection and preservation.** Open a disposable project containing legacy semantic blocks. Confirm their content appears as LaTeX in the editor. Save without editing and verify the project retains its previous semantic content. Then edit a selected section's source and save; verify the edited body is represented by existing RawLatex blocks, the section title remains escaped, and other sections and untouched content remain intact.
 4. **Check project history and Details.** Open **Details** and inspect the retained metadata/settings. Use the title-bar **Project history** when recents or recovery entries exist. Save a `.lus` project, close and reopen it, and compare section structure, source, metadata, and settings. With disposable copies, open v0/v1 projects and a v1 recovery snapshot, then confirm subsequent writes use schema v2. Confirm existing `.lustrine` files still open and save at their original paths; Save As can create a `.lus` copy.

@@ -1,14 +1,15 @@
 use std::{
     collections::{HashMap, VecDeque},
     ops::Range,
+    rc::Rc,
     time::{Duration, Instant},
 };
 
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EntityInputHandler as _, Focusable as _,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point, Styled as _,
-    Subscription, Window,
-    base::input::{InputEditsEvent, Redo, Undo},
+    Subscription, Task, Window,
+    base::input::{Backspace, Enter, IndentInline, InputEditsEvent, Redo, Undo},
     component::{
         Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -17,13 +18,18 @@ use gpui_kit::{
     },
     div,
     prelude::FluentBuilder as _,
-    relative,
+    px, relative,
 };
 use uuid::Uuid;
 
 use crate::document::{Block, BlockKind, Document, MAX_SOURCE_BYTES};
 
-use super::{EditTarget, Workspace, sections::child_insertion};
+use super::{
+    EditTarget, Workspace,
+    latex_catalog::{Catalog, InstalledCatalog, project_sources},
+    latex_completion::LatexCompletion,
+    sections::child_insertion,
+};
 
 const UNDO_GROUP: Duration = Duration::from_millis(750);
 const BOOKMARK_LIMIT: usize = 64;
@@ -61,12 +67,15 @@ struct SectionEditors {
     name_text: String,
     source_selection: Selection,
     name_selection: Selection,
+    completion_backspace: Option<usize>,
     _events: [Subscription; 4],
 }
 
 pub(super) struct WritingState {
     section: Option<Uuid>,
     editors: SectionEditors,
+    completion: LatexCompletion,
+    completion_task: Task<()>,
     positions: HashMap<Option<Uuid>, Bookmark>,
     undo: VecDeque<SelectionStep>,
     redo: VecDeque<SelectionStep>,
@@ -76,17 +85,45 @@ pub(super) struct WritingState {
 impl WritingState {
     pub(super) fn new(
         document: &Document,
+        installed: InstalledCatalog,
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Self {
+        let completion = LatexCompletion::new(installed);
         Self {
             section: None,
-            editors: SectionEditors::new(document, None, window, cx),
+            editors: SectionEditors::new(document, None, &completion, window, cx),
+            completion,
+            completion_task: Task::ready(()),
             positions: HashMap::new(),
             undo: VecDeque::new(),
             redo: VecDeque::new(),
             typing: None,
         }
+    }
+
+    pub(super) fn installed_catalog(&self) -> InstalledCatalog {
+        self.completion.installed.clone()
+    }
+
+    pub(super) fn refresh_completions(&mut self, cx: &mut Context<Workspace>) {
+        self.completion.mark_project_pending();
+        let completion = self.completion.clone();
+        self.completion_task = cx.spawn(async move |view, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(150))
+                .await;
+            let Ok(sources) =
+                view.read_with(cx, |view, _| project_sources(view.history.document()))
+            else {
+                return;
+            };
+            let catalog = cx
+                .background_executor()
+                .spawn(async move { Catalog::project(sources) })
+                .await;
+            completion.set_project(catalog);
+        });
     }
 
     pub(super) fn reset_context(&mut self) {
@@ -98,18 +135,23 @@ impl SectionEditors {
     fn new(
         document: &Document,
         section: Option<Uuid>,
+        completion: &LatexCompletion,
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Self {
         let source_text = document.section_source(section).unwrap_or_default();
         let name_text = section_name(document, section);
         let source = cx.new(|cx| {
-            EditorState::new(window, cx)
+            let mut editor = EditorState::new(window, cx)
                 .language("latex")
                 .line_number(true)
                 .scroll_beyond_last_line(Some(0))
                 .placeholder("Write LaTeX here…")
-                .default_value(source_text.as_str())
+                .default_value(source_text.as_str());
+            let lsp = editor.lsp_mut();
+            lsp.completion_provider = Some(Rc::new(completion.clone()));
+            lsp.completion_menu.max_width = px(440.);
+            editor
         });
         let name = cx.new(|cx| {
             InputState::new(window, cx)
@@ -200,6 +242,7 @@ impl SectionEditors {
             name_text,
             source_selection: Selection::default(),
             name_selection: Selection::default(),
+            completion_backspace: None,
             _events: [source_edits, name_events, source_selection, name_selection],
         }
     }
@@ -347,9 +390,14 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let backspace = self.writing.editors.completion_backspace.take();
         let Some((edit, snapshot)) = event.edits().last() else {
             return;
         };
+        let refresh_completion = backspace == Some(edit.old_end_byte)
+            && event.edits().len() == 1
+            && edit.start_byte < edit.old_end_byte
+            && edit.start_byte == edit.new_end_byte;
         let text = snapshot.to_string();
         let typing = event.edits().len() == 1
             && edit.start_byte == edit.old_end_byte
@@ -358,12 +406,20 @@ impl Workspace {
                 .is_some_and(|insert| {
                     insert.chars().count() == 1 && !insert.contains(['\n', '\r'])
                 });
-        self.store_source(
+        if self.store_source(
             text,
             typing.then_some(edit.start_byte..edit.new_end_byte),
             window,
             cx,
-        );
+        ) && refresh_completion
+        {
+            self.source_editor().update(cx, |editor, cx| {
+                if editor.cursor() == edit.start_byte && editor.focus_handle(cx).is_focused(window)
+                {
+                    editor.show_completions(window, cx);
+                }
+            });
+        }
     }
 
     fn store_source(
@@ -496,7 +552,13 @@ impl Workspace {
         self.writing.positions.insert(previous.section, previous);
         self.writing.section = section;
         self.writing.reset_context();
-        self.writing.editors = SectionEditors::new(self.history.document(), section, window, cx);
+        self.writing.editors = SectionEditors::new(
+            self.history.document(),
+            section,
+            &self.writing.completion,
+            window,
+            cx,
+        );
         if let Some(bookmark) = self.writing.positions.get(&section).cloned() {
             self.apply_section_selection(&bookmark, false, window, cx);
         }
@@ -710,6 +772,39 @@ impl Workspace {
         self.restore_editor(bookmark, window, cx);
     }
 
+    fn track_completion_backspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cursor = self.source_editor().update(cx, |editor, cx| {
+            let cursor = editor.cursor();
+            (editor.completion_menu_state().open
+                && cursor != 0
+                && editor.selected_range().is_empty()
+                && editor.focus_handle(cx).is_focused(window)
+                && editor.marked_text_range(window, cx).is_none())
+            .then_some(cursor)
+        });
+        if cursor.is_none() {
+            return;
+        }
+        self.writing.editors.completion_backspace = cursor;
+
+        // Kit handles deletion and emits its edit in the bubble phase. Clear unused
+        // intent after that event, which is queued after our first deferred callback.
+        cx.defer_in(window, |_, window, cx| {
+            cx.defer_in(window, |view, _, _| {
+                view.writing.editors.completion_backspace = None
+            });
+        });
+    }
+
+    fn accept_source_completion(&self, action: Enter, window: &mut Window, cx: &mut Context<Self>) {
+        if self.source_editor().update(cx, |editor, cx| {
+            editor.route_overlay_action(Box::new(action), window, cx)
+        }) {
+            // Kit's menu propagates Enter; consume it so the IME can't also insert a newline.
+            cx.stop_propagation();
+        }
+    }
+
     pub(super) fn writing_surface(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let readonly = self.projects.edits_blocked();
         let details = self.target != EditTarget::Body;
@@ -768,13 +863,32 @@ impl Workspace {
             .when(!details, |pane| {
                 pane.child(
                     div()
+                        .id("section-source")
                         .debug_selector(|| "section-source".into())
                         .flex_1()
                         .min_h_0()
+                        .capture_action(cx.listener(|view, _: &Backspace, window, cx| {
+                            view.track_completion_backspace(window, cx);
+                        }))
+                        .capture_action(cx.listener(|view, action: &Enter, window, cx| {
+                            view.accept_source_completion(action.clone(), window, cx);
+                        }))
+                        .capture_action(cx.listener(|view, _: &IndentInline, window, cx| {
+                            view.accept_source_completion(
+                                Enter {
+                                    secondary: false,
+                                    shift: false,
+                                },
+                                window,
+                                cx,
+                            );
+                        }))
                         .child(
                             Editor::new(self.source_editor())
                                 .h(relative(1.))
                                 .w_full()
+                                // Kit's deferred popup is a flex sibling; its gap steals text width.
+                                .gap_0()
                                 .readonly(readonly)
                                 .aria_label("LaTeX source")
                                 .on_paste(move |clipboard, _, cx| {
