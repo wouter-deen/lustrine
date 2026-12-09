@@ -15,7 +15,7 @@ use gpui_kit::{
     MenuItem, QuitMode, WeakEntity, Window, WindowBounds, WindowOptions, actions,
     assets::Assets,
     component::{Theme, TitleBar},
-    px, size,
+    px, rgb, size,
 };
 
 use workspace::Workspace;
@@ -135,6 +135,17 @@ fn configure_menus(cx: &mut App) {
     ]);
 }
 
+fn sync_theme(window: &mut Window, cx: &mut App) {
+    Theme::sync_system_appearance(Some(window), cx);
+    apply_selection_color(cx);
+}
+
+fn apply_selection_color(cx: &mut App) {
+    Theme::update(cx, |theme| {
+        theme.list_active = rgb(if theme.is_dark() { 0x383838 } else { 0xe5e5e5 }).into();
+    });
+}
+
 fn main() {
     gpui_kit::application().with_assets(Assets).run(|cx| {
         #[cfg(target_os = "macos")]
@@ -160,12 +171,8 @@ fn main() {
         }
 
         match gpui_kit::open_window(options, cx, |window, cx| {
-            Theme::sync_system_appearance(Some(window), cx);
-            window
-                .observe_window_appearance(|window, cx| {
-                    Theme::sync_system_appearance(Some(window), cx);
-                })
-                .detach();
+            sync_theme(window, cx);
+            window.observe_window_appearance(sync_theme).detach();
             let workspace = cx.new(|cx| Workspace::new(window, cx));
             let view = workspace.downgrade();
             window.on_window_should_close(cx, move |window, cx| {

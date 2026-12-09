@@ -742,6 +742,10 @@ fn sidebar_adds_nested_sections_and_keeps_names_separate_from_source(cx: &mut Te
 
 fn open_section_menu(cx: &mut VisualTestContext, selector: &'static str) {
     let position = bounds(cx, selector).center();
+    open_section_menu_at(cx, position);
+}
+
+fn open_section_menu_at(cx: &mut VisualTestContext, position: gpui::Point<Pixels>) {
     cx.simulate_mouse_down(position, MouseButton::Right, Modifiers::default());
     cx.simulate_mouse_up(position, MouseButton::Right, Modifiers::default());
     cx.run_until_parked();
@@ -792,6 +796,44 @@ fn sidebar_context_menu_adds_children_to_the_clicked_row(app: &mut TestAppContex
     );
     app.simulate_prompt_answer("Cancel");
     cx.run_until_parked();
+}
+
+#[gpui::test]
+fn sidebar_background_menu_adds_to_the_root_regardless_of_selection(app: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(app, px(1200.), data.path());
+    let mut document = Document::new();
+    let section = Block::new(BlockKind::Heading);
+    let original = section.id;
+    document.blocks = vec![section];
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| view.replace_document(document, window, cx));
+    });
+    let row = bounds(&mut cx, "outline-heading-0");
+    cx.simulate_click(row.center(), Modifiers::default());
+
+    let footer = bounds(&mut cx, "add-section-child");
+    assert!(row.bottom() < footer.top());
+    open_section_menu_at(
+        &mut cx,
+        point(row.center().x, (row.bottom() + footer.top()) / 2.),
+    );
+    cx.update(|_, cx| assert_eq!(workspace.read(cx).selected_section(), Some(original)));
+    cx.simulate_keystrokes("down enter");
+    cx.update(|window, cx| {
+        let view = workspace.read(cx);
+        let [first, added] = view.history.document().blocks.as_slice() else {
+            panic!("expected two top-level sections");
+        };
+        assert_eq!(first.id, original);
+        assert_eq!(added.kind, BlockKind::Heading);
+        assert_eq!(view.selected_section(), Some(added.id));
+        assert!(
+            view.section_name_input()
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+    });
 }
 
 #[gpui::test]
@@ -1084,7 +1126,8 @@ fn sidebar_drag_preview_keeps_its_top_left_at_the_cursor(app: &mut TestAppContex
         workspace.update(cx, |view, cx| view.replace_document(document, window, cx));
     });
 
-    let viewport = cx.update(|window, _| window.viewport_size());
+    let (viewport, device_pixel) =
+        cx.update(|window, _| (window.viewport_size(), px(1. / window.scale_factor())));
     let near_edge = point(viewport.width - px(12.), viewport.height - px(12.));
     let modifiers = Modifiers::default();
     for row in ["outline-heading-0", "outline-heading-1"] {
@@ -1097,7 +1140,9 @@ fn sidebar_drag_preview_keeps_its_top_left_at_the_cursor(app: &mut TestAppContex
             for cursor in [point(px(300.), px(220.)), near_edge] {
                 cx.simulate_mouse_move(cursor, MouseButton::Left, modifiers);
                 let preview = bounds(&mut cx, "section-drag-preview");
-                assert_eq!(preview.origin, cursor);
+                // GPUI snaps the preview's local offset, not the fractional drag origin.
+                let delta = preview.origin - cursor;
+                assert!(delta.x.abs() <= device_pixel && delta.y.abs() <= device_pixel);
                 assert!(preview.size.width > px(0.) && preview.size.height > px(0.));
                 assert_eq!(preview.size, *size.get_or_insert(preview.size));
             }
@@ -1493,6 +1538,80 @@ fn sidebar_omits_block_dropdown_recents_and_recovery_drafts(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn sidebar_add_button_stays_at_the_bottom_while_the_outline_scrolls(app: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(app, px(1200.), data.path());
+    let pane = bounds(&mut cx, "sidebar-pane");
+    let button = bounds(&mut cx, "add-section-child");
+    assert_eq!(pane.bottom() - button.bottom(), px(12.));
+    assert!(bounds(&mut cx, "current-document").bottom() < button.top());
+
+    let mut document = Document::new();
+    document.blocks = (0..100)
+        .map(|index| Block {
+            text: format!("Section {index}"),
+            ..Block::new(BlockKind::Heading)
+        })
+        .collect();
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| view.replace_document(document, window, cx));
+    });
+    assert_eq!(bounds(&mut cx, "add-section-child"), button);
+    assert!(cx.debug_bounds("outline-heading-99").is_none());
+
+    cx.simulate_event(gpui::ScrollEvent {
+        position: pane.center(),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-6000.))),
+        modifiers: Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::Pointer,
+    });
+    assert!(bounds(&mut cx, "outline-heading-99").bottom() <= button.top());
+    assert_eq!(bounds(&mut cx, "add-section-child"), button);
+}
+
+#[gpui::test]
+fn sidebar_rail_and_tree_use_the_same_selected_color(app: &mut TestAppContext) {
+    use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
+
+    let data = tempfile::tempdir().unwrap();
+    let (_, mut cx) = open_workspace(app, px(1200.), data.path());
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        cx.update(|_, cx| {
+            cx.set_reduce_motion(true);
+            Theme::change(mode, None, cx);
+            crate::apply_selection_color(cx);
+        });
+        let rail = bounds(&mut cx, "outline-tab");
+        let root = bounds(&mut cx, "current-document");
+        let heading = bounds(&mut cx, "outline-heading-4");
+        for (selected, unselected) in [(root, heading), (heading, root)] {
+            cx.simulate_click(selected.center(), Modifiers::default());
+            cx.update(|window, cx| {
+                let selected_color = cx.theme().list_active;
+                assert_eq!(selected_color.s, 0.);
+                assert!(selected_color.l > cx.theme().secondary_active.l);
+                let _ = window.draw(cx);
+                let scale = window.scale_factor();
+                let painted: Vec<_> = window
+                    .painted_quads()
+                    .into_iter()
+                    .filter(|quad| quad.background == selected_color.into())
+                    .map(|quad| quad.bounds)
+                    .collect();
+                for bounds in [rail, selected] {
+                    assert!(
+                        painted.contains(&bounds.scale(scale)),
+                        "{bounds:?} vs {painted:?}"
+                    );
+                }
+                assert!(!painted.contains(&unselected.scale(scale)));
+            });
+        }
+    }
+}
+
+#[gpui::test]
 fn sidebar_rail_switches_panels_and_stays_visible_when_collapsed(cx: &mut TestAppContext) {
     let data = tempfile::tempdir().unwrap();
     let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
@@ -1690,12 +1809,16 @@ fn dragging_the_sidebar_divider_resizes_the_tree_and_keeps_its_width_when_toggle
     let (_, mut cx) = open_workspace(cx, px(1200.), data.path());
     let initial = bounds(&mut cx, "sidebar-pane");
     let row = bounds(&mut cx, "current-document");
+    assert_eq!(row.origin, initial.origin);
+    assert_eq!(row.size.width, initial.size.width);
 
     drag_divider(&mut cx, "editor-pane", 2., 96.);
     let wider = bounds(&mut cx, "sidebar-pane");
     assert_eq!(wider.size.width, initial.size.width + px(96.));
     assert_eq!(bounds(&mut cx, "editor-pane").left(), wider.right());
-    assert!(bounds(&mut cx, "current-document").size.width > row.size.width);
+    let row = bounds(&mut cx, "current-document");
+    assert_eq!(row.origin, wider.origin);
+    assert_eq!(row.size.width, wider.size.width);
 
     for _ in 0..2 {
         let toggle = bounds(&mut cx, "sidebar-toggle");

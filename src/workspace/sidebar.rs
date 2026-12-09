@@ -8,7 +8,9 @@ use gpui_kit::{
         menu::{DropdownMenu as _, PopupMenuItem},
         scroll::ScrollableElement as _,
     },
-    div, px,
+    div,
+    prelude::FluentBuilder as _,
+    px,
 };
 
 use super::Workspace;
@@ -72,6 +74,7 @@ impl Workspace {
                     .tooltip(label)
                     .tooltip_placement(Placement::Right)
                     .selected(selected)
+                    .when(selected, |button| button.bg(cx.theme().list_active))
                     .toggled(selected)
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.sidebar_open = !view.sidebar_open || view.sidebar_panel != panel;
@@ -90,7 +93,7 @@ impl Workspace {
             .flex_col()
             .bg(cx.theme().sidebar);
         match self.sidebar_panel {
-            SidebarPanel::Outline => pane.p_3().child(self.sections.render(
+            SidebarPanel::Outline => pane.child(self.sections.render(
                 self.history.document(),
                 self.selected_section(),
                 busy,

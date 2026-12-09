@@ -15,7 +15,7 @@ use gpui_kit::{
         ActiveTheme as _, Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         list::ListItem,
-        menu::PopupMenuItem,
+        menu::{ContextMenuExt as _, PopupMenuItem},
         tree::{Tree, TreeItem, TreeState},
     },
     div,
@@ -30,6 +30,7 @@ use super::{Workspace, document_title, short_label};
 
 const INDENT: f32 = 12.0;
 const DROP_EDGE_FRACTION: f32 = 0.25;
+const ADD_SECTION_LABEL: &str = "Add section";
 
 pub(super) struct SectionTree {
     state: Entity<TreeState>,
@@ -233,15 +234,12 @@ impl SectionTree {
                 (Some(id), Some(kind))
             };
             if let Some((_, label)) = child_kind_and_label(kind) {
-                let workspace = menu_workspace.clone();
-                menu = menu.item(PopupMenuItem::new(label).disabled(busy).on_click(
-                    move |_, window, cx| {
-                        let _ = workspace.update(cx, |this, cx| {
-                            if this.sections.state.entity_id() == tree_id {
-                                this.add_section_child(section, window, cx);
-                            }
-                        });
-                    },
+                menu = menu.item(add_section_menu_item(
+                    menu_workspace.clone(),
+                    tree_id,
+                    section,
+                    label,
+                    busy,
                 ));
             }
             if let Some(section) = section {
@@ -335,10 +333,21 @@ impl SectionTree {
             .flex()
             .flex_col()
             .w_full()
-            .when_some(action, |this, action| {
-                this.child(div().flex_shrink_0().child(action))
-            })
+            .gap_2()
             .child(tree)
+            .when_some(action, |this, action| {
+                this.child(div().flex_shrink_0().px_3().pb_3().child(action))
+            })
+            .context_menu(move |menu, _, _| {
+                // The tree's row menus consume right-clicks before the panel sees them.
+                menu.item(add_section_menu_item(
+                    workspace.clone(),
+                    tree_id,
+                    None,
+                    ADD_SECTION_LABEL,
+                    busy,
+                ))
+            })
     }
 
     pub(super) fn reveal_moved(&self, moved: Uuid, active: Option<Uuid>, cx: &mut App) {
@@ -365,6 +374,24 @@ impl SectionTree {
             }
         });
     }
+}
+
+fn add_section_menu_item(
+    workspace: WeakEntity<Workspace>,
+    tree_id: EntityId,
+    parent: Option<Uuid>,
+    label: &'static str,
+    busy: bool,
+) -> PopupMenuItem {
+    PopupMenuItem::new(label)
+        .disabled(busy)
+        .on_click(move |_, window, cx| {
+            let _ = workspace.update(cx, |this, cx| {
+                if this.sections.state.entity_id() == tree_id {
+                    this.add_section_child(parent, window, cx);
+                }
+            });
+        })
 }
 
 #[derive(Clone, Copy)]
@@ -793,7 +820,7 @@ impl SectionMove {
 
 fn child_kind_and_label(parent: Option<BlockKind>) -> Option<(BlockKind, &'static str)> {
     match parent {
-        None => Some((BlockKind::Heading, "Add section")),
+        None => Some((BlockKind::Heading, ADD_SECTION_LABEL)),
         Some(BlockKind::Heading) => Some((BlockKind::Subheading, "Add subsection")),
         Some(BlockKind::Subheading) => Some((BlockKind::Subsubheading, "Add subsubsection")),
         _ => None,

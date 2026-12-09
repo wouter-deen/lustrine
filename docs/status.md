@@ -2,6 +2,16 @@
 
 **Phase 3 / v0.2.0 is ready for operator review.** This is a working-tree build based on `825a736`, not a new commit or tag. Launch with `cargo run --locked` and follow the [v0.2.0 review walkthrough](development.md#v020-review-walkthrough). The v0.3.0 gate remains closed.
 
+## Full-width outline and background menu
+
+- Outline rows fill the sidebar and start flush at the top. The Add button remains in its padded footer. Right-clicking empty outline space offers **Add section**, which adds a top-level section regardless of the current selection. Row menus still target the clicked row.
+- On Apple Silicon macOS, formatting, `git diff --check`, strict Clippy, editor diagnostics, the locked build, **138 standard tests**, the opt-in installed catalog test, and **10 opt-in real-engine/export tests** passed. Headless GPUI tests covered full-width geometry after resizing, top-level creation from the background menu, and naming focus. An eight-second launch smoke test initialized isolated SQLite state. No manual visual walkthrough or other platforms were tested.
+
+## Outline footer and selection highlight
+
+- The Add button stays at the bottom of the outline while the tree scrolls. The active rail icon and selected tree row share one gray theme color in both light and dark appearance. Headless GPUI tests verified the fixed button position and painted selection colors.
+- On Apple Silicon macOS, formatting, `git diff --check`, strict Clippy, editor diagnostics, the locked build, **137 standard tests**, the opt-in installed catalog test, and **10 opt-in real-engine/export tests** passed. An eight-second launch smoke test initialized isolated SQLite state. No manual visual walkthrough, live system appearance switch, or other platforms were tested.
+
 ## Sidebar tooltips
 
 - Both rail tooltips are centered to the right of their icons. A headless regression test verified the painted positions at the minimum window width with the panel open and collapsed.
