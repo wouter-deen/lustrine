@@ -2,6 +2,11 @@
 
 **Phase 3 / v0.2.0 is ready for operator review.** This is a working-tree build based on `825a736`, not a new commit or tag. Launch with `cargo run --locked` and follow the [v0.2.0 review walkthrough](development.md#v020-review-walkthrough). The v0.3.0 gate remains closed.
 
+## Sidebar section context menus
+
+- Right-click the document root to add a section, or right-click a section to add its next supported child level or remove it. Removal confirms before deleting the section, its source, and its descendants. It is a single undoable edit and opens the surviving parent (or document root) if the active section was removed. The existing Add button remains available.
+- On Apple Silicon macOS, formatting, `git diff --check`, strict Clippy, editor diagnostics, and the locked build passed. **118 standard tests**, the opt-in installed catalog test, and **10 opt-in real-engine/export tests** passed. Headless UI tests exercised the right-click menus, focus, cancellation, branch removal, and undo/redo. An eight-second launch smoke test initialized isolated SQLite state. No manual visual walkthrough, other platforms, or timing benchmark were run.
+
 ## Wider LaTeX completion menu
 
 - The source editor raises Kit’s completion menu width limit from 320 to 440 px, subject to the available space. The wrapping regression still passes. A new test confirms that `\newpage` is offered for `\newpag` and is omitted once fully typed, while longer matches remain.

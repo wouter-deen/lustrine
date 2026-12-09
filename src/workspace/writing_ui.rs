@@ -28,7 +28,7 @@ use super::{
     EditTarget, Workspace,
     latex_catalog::{Catalog, InstalledCatalog, project_sources},
     latex_completion::LatexCompletion,
-    sections::child_insertion,
+    sections::{child_insertion, section_branch, section_parent},
 };
 
 const UNDO_GROUP: Duration = Duration::from_millis(750);
@@ -640,6 +640,47 @@ impl Workspace {
             let after = self.name_bookmark(cx);
             self.apply_section_selection(&after, true, window, cx);
             self.record_after(after);
+        }
+    }
+
+    pub(super) fn remove_section(
+        &mut self,
+        section: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.projects.edits_blocked() || !self.flush_section_edits(window, cx) {
+            return;
+        }
+        let document = self.history.document();
+        let Some(branch) = section_branch(document, section) else {
+            return;
+        };
+        let removes_active = self.selected_section().is_some_and(|active| {
+            document.blocks[branch.clone()]
+                .iter()
+                .any(|block| block.id == active)
+        });
+        let parent = section_parent(document, branch.start);
+        let before = self.focused_bookmark(window, cx);
+        if self.commit_edit(
+            |document| {
+                document.blocks.drain(branch);
+            },
+            before,
+            false,
+            cx,
+        ) && removes_active
+        {
+            // Edits were flushed before the deletion. Do not flush the now-removed
+            // editor again while switching to the surviving parent.
+            if self.target != EditTarget::Body {
+                self.set_target(EditTarget::Body, false, window, cx);
+            }
+            self.change_section(parent, window, cx);
+            self.sections.show(parent, cx);
+            self.focus_body(window, cx);
+            self.record_after(self.body_bookmark(cx));
         }
     }
 

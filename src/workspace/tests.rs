@@ -628,6 +628,155 @@ fn sidebar_adds_nested_sections_and_keeps_names_separate_from_source(cx: &mut Te
     assert_ne!(second_section, third_section);
 }
 
+fn open_section_menu(cx: &mut VisualTestContext, selector: &'static str) {
+    let position = bounds(cx, selector).center();
+    cx.simulate_mouse_down(position, MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(position, MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, _| {
+        assert!(
+            window
+                .context_stack()
+                .last()
+                .is_some_and(|context| context.contains("PopupMenu"))
+        );
+    });
+}
+
+#[gpui::test]
+fn sidebar_context_menu_adds_children_to_the_clicked_row(app: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(app, px(1200.), data.path());
+    make_blank_project(&workspace, &mut cx);
+    for (row, kind) in [
+        ("current-document", BlockKind::Heading),
+        ("outline-heading-0", BlockKind::Subheading),
+        ("outline-heading-1", BlockKind::Subsubheading),
+    ] {
+        focus_body(&mut cx);
+        open_section_menu(&mut cx, row);
+        cx.update(|_, cx| assert_eq!(workspace.read(cx).selected_section(), None));
+        cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let view = workspace.read(cx);
+            let block = view.history.document().blocks.last().unwrap();
+            assert_eq!(block.kind, kind);
+            assert_eq!(view.selected_section(), Some(block.id));
+            assert!(
+                view.section_name_input()
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+        });
+    }
+
+    focus_body(&mut cx);
+    open_section_menu(&mut cx, "outline-heading-2");
+    cx.simulate_keystrokes("down enter");
+    assert!(
+        app.has_pending_prompt(),
+        "deepest rows offer removal, not a fourth level"
+    );
+    app.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn sidebar_context_menu_removes_a_branch_after_confirmation_and_supports_undo(
+    app: &mut TestAppContext,
+) {
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(app, px(1200.), data.path());
+    let mut document = Document::new();
+    document.blocks = [
+        (BlockKind::Paragraph, "Front matter"),
+        (BlockKind::Heading, "Methods"),
+        (BlockKind::Paragraph, "Parent body"),
+        (BlockKind::Subheading, "Procedure"),
+        (BlockKind::RawLatex, "Procedure body"),
+        (BlockKind::Subsubheading, "Details"),
+        (BlockKind::RawLatex, "Nested body"),
+        (BlockKind::Subheading, "Sibling"),
+        (BlockKind::Paragraph, "Sibling body"),
+        (BlockKind::Heading, "Results"),
+    ]
+    .map(|(kind, text)| Block {
+        text: text.into(),
+        ..Block::new(kind)
+    })
+    .into();
+    let original = document.blocks.clone();
+    let parent = original[1].id;
+    let active = original[5].id;
+    let remaining = [&original[..3], &original[7..]].concat();
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| view.replace_document(document, window, cx));
+    });
+    let details = bounds(&mut cx, "outline-heading-5");
+    cx.simulate_click(details.center(), Modifiers::default());
+    let disclosure = bounds(&mut cx, "section-disclosure-2");
+    cx.simulate_click(disclosure.center(), Modifiers::default());
+    assert!(cx.debug_bounds("outline-heading-5").is_none());
+
+    for answer in ["Cancel", "Remove"] {
+        open_section_menu(&mut cx, "outline-heading-3");
+        cx.simulate_keystrokes("down down enter");
+        assert!(app.has_pending_prompt());
+        cx.update(|_, cx| {
+            let view = workspace.read(cx);
+            assert_eq!(view.selected_section(), Some(active));
+            assert_eq!(view.history.document().blocks, original);
+        });
+        app.simulate_prompt_answer(answer);
+        cx.run_until_parked();
+    }
+    cx.update(|window, cx| {
+        let view = workspace.read(cx);
+        assert_eq!(view.history.document().blocks, remaining);
+        assert_eq!(view.selected_section(), Some(parent));
+        assert_eq!(view.source_editor().read(cx).value(), "Parent body");
+        assert!(view.source_editor().focus_handle(cx).is_focused(window));
+    });
+
+    cx.simulate_keystrokes(&primary_key("z"));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        assert_eq!(view.history.document().blocks, original);
+        assert_eq!(view.selected_section(), Some(active));
+        assert_eq!(view.source_editor().read(cx).value(), "Nested body");
+    });
+    cx.simulate_keystrokes(&primary_key("shift-z"));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        assert_eq!(view.history.document().blocks, remaining);
+        assert_eq!(view.selected_section(), Some(parent));
+    });
+
+    open_section_menu(&mut cx, "outline-heading-5");
+    cx.simulate_keystrokes("down down enter");
+    app.simulate_prompt_answer("Remove");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        assert_eq!(view.history.document().blocks, remaining[..5]);
+        assert_eq!(view.selected_section(), Some(parent));
+    });
+
+    open_section_menu(&mut cx, "outline-heading-1");
+    cx.simulate_keystrokes("down down enter");
+    app.simulate_prompt_answer("Remove");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        assert_eq!(view.history.document().blocks, original[..1]);
+        assert_eq!(view.selected_section(), None);
+        assert_eq!(view.source_editor().read(cx).value(), "Front matter");
+    });
+}
+
 #[gpui::test]
 fn section_editor_projects_only_root_and_immediate_heading_bodies(cx: &mut TestAppContext) {
     let data = tempfile::tempdir().unwrap();

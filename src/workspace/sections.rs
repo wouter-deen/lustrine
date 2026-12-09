@@ -1,14 +1,15 @@
-use std::{collections::HashMap, mem};
+use std::{collections::HashMap, mem, ops::Range};
 
 use gpui_kit::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, ScrollStrategy, Styled as _, Subscription, Window,
+    ParentElement as _, PromptLevel, ScrollStrategy, Styled as _, Subscription, Window,
     assets::IconName,
-    base::actions::Confirm,
+    base::{actions::Confirm, tree_key_context},
     component::{
         Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         list::ListItem,
+        menu::PopupMenuItem,
         tree::{Tree, TreeItem, TreeState},
     },
     div,
@@ -19,7 +20,7 @@ use uuid::Uuid;
 
 use crate::document::{BlockKind, Document};
 
-use super::{Workspace, document_title};
+use super::{Workspace, document_title, short_label};
 
 const INDENT: f32 = 12.0;
 
@@ -112,6 +113,8 @@ impl SectionTree {
         let workspace = cx.entity().downgrade();
         let jump_workspace = workspace.clone();
         let heading_indices = self.heading_indices.clone();
+        let heading_kinds = self.heading_kinds.clone();
+        let menu_workspace = workspace.clone();
         let tree_state = self.state.downgrade();
         let active_id =
             active_section.map_or_else(|| document_root_id(document.id), |id| id.to_string());
@@ -199,6 +202,48 @@ impl SectionTree {
                     });
                 })
         })
+        .context_menu(move |_, entry, mut menu, _, cx| {
+            let tree_id = cx.entity_id();
+            let (section, kind) = if entry.is_root() {
+                (None, None)
+            } else {
+                let Some(id) = Uuid::parse_str(entry.item().id.as_ref()).ok() else {
+                    return menu;
+                };
+                let Some(&kind) = heading_kinds.get(&id) else {
+                    return menu;
+                };
+                (Some(id), Some(kind))
+            };
+            if let Some((_, label)) = child_kind_and_label(kind) {
+                let workspace = menu_workspace.clone();
+                menu = menu.item(PopupMenuItem::new(label).disabled(busy).on_click(
+                    move |_, window, cx| {
+                        let _ = workspace.update(cx, |this, cx| {
+                            if this.sections.state.entity_id() == tree_id {
+                                this.add_section_child(section, window, cx);
+                            }
+                        });
+                    },
+                ));
+            }
+            if let Some(section) = section {
+                let workspace = menu_workspace.clone();
+                let label = short_label(&entry.item().label);
+                menu = menu.item(
+                    PopupMenuItem::new("Remove section…")
+                        .disabled(busy)
+                        .on_click(move |_, window, cx| {
+                            let _ = workspace.update(cx, |this, cx| {
+                                if this.sections.state.entity_id() == tree_id {
+                                    this.confirm_remove_section(section, &label, window, cx);
+                                }
+                            });
+                        }),
+                );
+            }
+            menu
+        })
         .flex_1()
         .min_h_0();
 
@@ -211,17 +256,13 @@ impl SectionTree {
         let add_action = selected
             .or_else(|| Some(active_id.into()))
             .and_then(|selected| {
-                if selected.as_ref() == root_id {
-                    Some((None, "Add section"))
+                let (parent, kind) = if selected.as_ref() == root_id {
+                    (None, None)
                 } else {
                     let id = Uuid::parse_str(selected.as_ref()).ok()?;
-                    match self.heading_kinds.get(&id)? {
-                        BlockKind::Heading => Some((Some(id), "Add subsection")),
-                        BlockKind::Subheading => Some((Some(id), "Add subsubsection")),
-                        BlockKind::Subsubheading => None,
-                        _ => None,
-                    }
-                }
+                    (Some(id), Some(*self.heading_kinds.get(&id)?))
+                };
+                child_kind_and_label(kind).map(|(_, label)| (parent, label))
             });
         let action = add_action.map(|(parent, label)| {
             let action_workspace = workspace.clone();
@@ -248,7 +289,13 @@ impl SectionTree {
             .flex()
             .flex_col()
             .capture_action(cx.listener(move |this, _: &Confirm, window, cx| {
-                if busy {
+                // Popup menus live inside the tree and also use Confirm.
+                if busy
+                    || !window
+                        .context_stack()
+                        .last()
+                        .is_some_and(|context| context.contains(tree_key_context()))
+                {
                     return;
                 }
                 if let Some(section) = selected_section(state.read(cx)) {
@@ -283,6 +330,38 @@ impl SectionTree {
                 state.set_selected_index(Some(index), cx);
             }
         });
+    }
+}
+
+impl Workspace {
+    fn confirm_remove_section(
+        &mut self,
+        section: Uuid,
+        label: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.projects.edits_blocked() {
+            return;
+        }
+        let tree_id = self.sections.state.entity_id();
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Remove “{label}”?"),
+            Some("This removes the section, its source, and all nested sections. You can undo this change."),
+            &["Remove", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |view, cx| {
+            if answer.await == Ok(0) {
+                let _ = view.update_in(cx, |this, window, cx| {
+                    if this.sections.state.entity_id() == tree_id {
+                        this.remove_section(section, window, cx);
+                    }
+                });
+            }
+        })
+        .detach();
     }
 }
 
@@ -445,6 +524,15 @@ fn heading_level(kind: BlockKind) -> Option<usize> {
     }
 }
 
+fn child_kind_and_label(parent: Option<BlockKind>) -> Option<(BlockKind, &'static str)> {
+    match parent {
+        None => Some((BlockKind::Heading, "Add section")),
+        Some(BlockKind::Heading) => Some((BlockKind::Subheading, "Add subsection")),
+        Some(BlockKind::Subheading) => Some((BlockKind::Subsubheading, "Add subsubsection")),
+        _ => None,
+    }
+}
+
 pub(super) fn child_insertion(
     document: &Document,
     parent: Option<Uuid>,
@@ -452,31 +540,31 @@ pub(super) fn child_insertion(
     let Some(parent) = parent else {
         return Some((document.blocks.len(), BlockKind::Heading));
     };
-    let (parent_index, parent_level, child_kind) = document
+    let branch = section_branch(document, parent)?;
+    let (kind, _) = child_kind_and_label(Some(document.blocks[branch.start].kind))?;
+    Some((branch.end, kind))
+}
+
+pub(super) fn section_branch(document: &Document, section: Uuid) -> Option<Range<usize>> {
+    let start = document
         .blocks
         .iter()
-        .enumerate()
-        .find(|(_, block)| block.id == parent)
-        .and_then(|(index, block)| {
-            let level = heading_level(block.kind)?;
-            let child_kind = match block.kind {
-                BlockKind::Heading => BlockKind::Subheading,
-                BlockKind::Subheading => BlockKind::Subsubheading,
-                BlockKind::Subsubheading => return None,
-                _ => return None,
-            };
-            Some((index, level, child_kind))
-        })?;
-
-    let insertion = document
-        .blocks
+        .position(|block| block.id == section)?;
+    let level = heading_level(document.blocks[start].kind)?;
+    let end = document.blocks[start + 1..]
         .iter()
-        .enumerate()
-        .skip(parent_index + 1)
-        .find(|(_, block)| heading_level(block.kind).is_some_and(|level| level <= parent_level))
-        .map_or(document.blocks.len(), |(index, _)| index);
+        .position(|block| heading_level(block.kind).is_some_and(|next| next <= level))
+        .map_or(document.blocks.len(), |offset| start + 1 + offset);
+    Some(start..end)
+}
 
-    Some((insertion, child_kind))
+pub(super) fn section_parent(document: &Document, heading_index: usize) -> Option<Uuid> {
+    let level = heading_level(document.blocks[heading_index].kind)?;
+    document.blocks[..heading_index]
+        .iter()
+        .rev()
+        .find(|block| heading_level(block.kind).is_some_and(|previous| previous < level))
+        .map(|block| block.id)
 }
 
 #[cfg(test)]
