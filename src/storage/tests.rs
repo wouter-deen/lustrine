@@ -106,6 +106,22 @@ fn portable_project_reads_v0_v1_and_package_free_v2_and_writes_v2() {
 }
 
 #[test]
+fn existing_letter_projects_keep_their_original_margins_and_packages() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("legacy-letter.lus");
+    let document = OLD_DOCUMENT_JSON.replace(r#""template":"compact""#, r#""template":"article""#);
+    fs::write(&path, format!(r#"{{"version":2,"document":{document}}}"#)).unwrap();
+    let loaded = load_project(&path).unwrap();
+    assert!(loaded.packages.is_empty());
+    assert!(
+        loaded
+            .generate()
+            .source
+            .contains(r"\usepackage[letterpaper,margin=1in]{geometry}")
+    );
+}
+
+#[test]
 fn rich_v2_project_and_recovery_round_trip_marks_and_writing_block_kinds() {
     let directory = tempfile::tempdir().unwrap();
     let project_path = directory.path().join("rich.lus");
@@ -165,7 +181,7 @@ fn managed_packages_round_trip_through_v2_project_and_recovery() {
     assert_eq!(
         project["document"]["packages"],
         serde_json::json!({
-            "amsmath": {}, "biblatex": {"sorting": "none"}, "booktabs": {}, "graphicx": {},
+            "amsmath": {}, "babel": {"language": "english"}, "biblatex": {"sorting": "none"}, "booktabs": {}, "graphicx": {},
             "hyperref": {"allcolors": "blue", "colorlinks": "true"}, "xcolor": {"dvipsnames": "true"}
         })
     );

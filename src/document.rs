@@ -108,8 +108,10 @@ pub(crate) struct Settings {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Template {
-    /// US Letter, with 1-inch margins.
+    /// US Letter, with centimeter margins.
     #[default]
+    Letter,
+    /// The original US Letter preset with 1-inch margins.
     Article,
     /// 4.5 × 5 inches, with the live fixture's 0.48-inch margins.
     Compact,
@@ -317,6 +319,10 @@ impl Document {
             packages: BTreeMap::from([
                 ("amsmath".into(), BTreeMap::new()),
                 (
+                    "babel".into(),
+                    BTreeMap::from([("language".into(), "english".into())]),
+                ),
+                (
                     "biblatex".into(),
                     BTreeMap::from([("sorting".into(), "none".into())]),
                 ),
@@ -515,6 +521,9 @@ impl Document {
             FontSize::Pt12 => "12pt",
         };
         let geometry = match self.settings.template {
+            Template::Letter => {
+                "letterpaper,top=2cm,bottom=2cm,left=3cm,right=3cm,marginparwidth=1.75cm"
+            }
             Template::Article => "letterpaper,margin=1in",
             Template::Compact => "paperwidth=4.5in,paperheight=5in,margin=0.48in",
         };
@@ -1184,7 +1193,7 @@ mod tests {
         assert_ne!(first.id, second.id);
         assert!(first.title.is_empty() && first.author.is_empty() && first.preamble.is_empty());
         assert_eq!(first.settings, Settings::default());
-        assert_eq!(first.packages.len(), 4);
+        assert_eq!(first.packages.len(), 5);
         assert_eq!(first.packages, second.packages);
         assert_eq!(first.blocks.len(), 1);
         assert_ne!(first.blocks[0].id, second.blocks[0].id);
@@ -1199,10 +1208,11 @@ mod tests {
         assert_eq!(
             loads,
             [
-                r"\usepackage[letterpaper,margin=1in]{geometry}",
+                r"\usepackage[letterpaper,top=2cm,bottom=2cm,left=3cm,right=3cm,marginparwidth=1.75cm]{geometry}",
                 r"\usepackage{fontspec}",
                 r"\usepackage{amsmath}",
                 r"\usepackage{unicode-math}",
+                r"\usepackage[english]{babel}",
                 r"\usepackage[sorting=none]{biblatex}",
                 r"\usepackage{graphicx}",
                 r"\usepackage[colorlinks=true,allcolors=blue]{hyperref}",

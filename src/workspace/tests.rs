@@ -22,6 +22,15 @@ fn open_workspace(
     width: Pixels,
     root: &Path,
 ) -> (Entity<Workspace>, VisualTestContext) {
+    open_workspace_with_preview(cx, width, root, false)
+}
+
+fn open_workspace_with_preview(
+    cx: &TestAppContext,
+    width: Pixels,
+    root: &Path,
+    start_preview: bool,
+) -> (Entity<Workspace>, VisualTestContext) {
     cx.background_executor.allow_parking();
     let (window, workspace) = cx.update(|cx| {
         gpui_kit::init(cx);
@@ -38,12 +47,17 @@ fn open_workspace(
             cx,
             |window, cx| {
                 cx.new(|cx| {
-                    Workspace::with_projects(
+                    let workspace = Workspace::with_projects(
                         Projects::in_directory(root.to_path_buf()),
                         InstalledCatalog::default(),
                         window,
                         cx,
-                    )
+                    );
+                    if start_preview {
+                        workspace.with_startup_preview(window, cx)
+                    } else {
+                        workspace
+                    }
                 })
             },
         )
@@ -56,12 +70,10 @@ fn open_workspace(
 
 #[gpui::test]
 #[ignore = "requires rtex 0.0.9 and provisioned TeX Live"]
-fn live_button_renders_two_pages_and_follows_an_edit(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
+fn startup_preview_renders_two_pages_and_follows_edits(app: &mut TestAppContext) {
     let data = tempfile::tempdir().unwrap();
-    let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
-    let button = bounds(&mut cx, "typeset-control");
-    cx.simulate_click(button.center(), Modifiers::default());
+    let (workspace, mut cx) = open_workspace_with_preview(app, px(1200.), data.path(), true);
+    assert!(!app.has_pending_prompt());
     wait_for_frame(&workspace, &mut cx, 0);
     cx.update(|_, cx| {
         let workspace = workspace.read(cx);
@@ -147,6 +159,37 @@ fn live_button_renders_two_pages_and_follows_an_edit(cx: &mut TestAppContext) {
         assert!(std::time::Instant::now() < deadline, "engine did not pause");
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+}
+
+#[gpui::test]
+#[ignore = "requires rtex 0.0.9 and provisioned TeX Live"]
+fn opening_a_recent_project_renders_after_confirmation(app: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let path = data.path().join("Preview.lus");
+    let document = Document::example();
+    storage::save_project(&path, &document, false).unwrap();
+    let (workspace, mut cx) = open_workspace(app, px(1200.), data.path());
+
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| view.open_recent(path, window, cx));
+    });
+    wait_for_file_idle(&workspace, &mut cx);
+    assert!(app.has_pending_prompt());
+    cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        assert_eq!(view.history.document().id, document.id);
+        assert!(view.flight.borrow().is_none());
+    });
+
+    app.simulate_prompt_answer("Start Live Preview");
+    wait_for_frame(&workspace, &mut cx, 0);
+    cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        assert!(view.trusted);
+        assert_eq!(view.frame.as_ref().unwrap().pages.len(), 2);
+    });
+    let button = bounds(&mut cx, "typeset-control");
+    cx.simulate_click(button.center(), Modifiers::default());
 }
 
 fn wait_for_frame(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, revision: u64) {
@@ -1719,13 +1762,13 @@ fn document_settings_controls_change_generated_source_and_support_undo(cx: &mut 
     cx.update(|_, cx| {
         let view = workspace.read(cx);
         let document = view.history.document();
-        assert_eq!(document.settings.template, Template::Article);
+        assert_eq!(document.settings.template, Template::Letter);
         assert_eq!(document.settings.font_size, FontSize::Pt12);
         assert_eq!(document.blocks, blocks);
         assert_eq!(view.source_revision, 2);
         let source = view.source().text;
         assert!(source.contains(r"\documentclass[12pt]{article}"));
-        assert!(source.contains(r"\usepackage[letterpaper,margin=1in]{geometry}"));
+        assert!(source.contains(r"\usepackage[letterpaper,top=2cm,bottom=2cm,left=3cm,right=3cm,marginparwidth=1.75cm]{geometry}"));
     });
 
     cx.update(|window, cx| {
@@ -1736,7 +1779,7 @@ fn document_settings_controls_change_generated_source_and_support_undo(cx: &mut 
             assert_eq!(view.history.document().settings.template, Template::Compact);
             view.history_step(true, window, cx);
             view.history_step(true, window, cx);
-            assert_eq!(view.history.document().settings.template, Template::Article);
+            assert_eq!(view.history.document().settings.template, Template::Letter);
             assert_eq!(view.history.document().settings.font_size, FontSize::Pt12);
         });
     });
@@ -1901,6 +1944,10 @@ fn file_menu_actions_reach_the_active_workspace(app: &mut TestAppContext) {
     );
     app.simulate_path_prompt_response(|_| None);
     wait_for_file_idle(&workspace, &mut cx);
+    assert!(
+        !app.has_pending_prompt(),
+        "Canceling Open must not request preview"
+    );
 
     app.update(|cx| cx.dispatch_action(&crate::SaveProjectAs));
     assert!(
@@ -1954,6 +2001,7 @@ fn save_shortcut_keeps_the_editor_live_during_a_pending_write(app: &mut TestAppC
         workspace.update(cx, |view, cx| view.open_recent(path.clone(), window, cx));
     });
     wait_for_file_idle(&workspace, &mut cx);
+    decline_preview(app, &workspace, &mut cx);
     let document = bounds(&mut cx, "current-document");
     cx.simulate_click(document.center(), Modifiers::default());
     cx.simulate_input("Saved snapshot");
@@ -2077,14 +2125,17 @@ fn structured_changes_undo_redo_and_reopen_from_a_named_project(app: &mut TestAp
     assert!(app.did_prompt_for_paths());
     app.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
     wait_for_file_idle(&reopened, &mut cx);
+    decline_preview(app, &reopened, &mut cx);
     cx.update(|_, cx| {
         let view = reopened.read(cx);
         assert_eq!(*view.history.document(), after);
         assert_eq!(view.projects.path.as_deref(), Some(path.as_path()));
         assert!(!view.projects.is_dirty(view.history.document()));
         assert!(view.frame.is_none());
-        assert!(!view.trusted);
     });
+    let button = bounds(&mut cx, "typeset-control");
+    cx.simulate_click(button.center(), Modifiers::default());
+    decline_preview(app, &reopened, &mut cx);
 }
 
 #[gpui::test]
@@ -2099,6 +2150,7 @@ fn legacy_extension_opens_and_saves_in_place_but_save_as_writes_lus(app: &mut Te
         workspace.update(cx, |view, cx| view.open_recent(legacy.clone(), window, cx))
     });
     wait_for_file_idle(&workspace, &mut cx);
+    decline_preview(app, &workspace, &mut cx);
     cx.update(|window, cx| {
         workspace.update(cx, |view, cx| {
             assert_eq!(*view.history.document(), original);
@@ -2151,6 +2203,7 @@ fn late_preview_frames_cannot_cross_document_switches(app: &mut TestAppContext) 
         })
     });
     wait_for_file_idle(&workspace, &mut cx);
+    decline_preview(app, &workspace, &mut cx);
     let first_session = cx.update(|window, cx| {
         workspace.update(cx, |view, cx| {
             assert_eq!(view.history.document().id, first.id);
@@ -2162,6 +2215,7 @@ fn late_preview_frames_cannot_cross_document_switches(app: &mut TestAppContext) 
         })
     });
     wait_for_file_idle(&workspace, &mut cx);
+    decline_preview(app, &workspace, &mut cx);
     cx.update(|window, cx| {
         workspace.update(cx, |view, cx| {
             assert_eq!(view.history.document().id, second.id);
@@ -2170,6 +2224,30 @@ fn late_preview_frames_cannot_cross_document_switches(app: &mut TestAppContext) 
             assert!(!view.receive_for(first_session, frame_update(), window, cx));
             assert!(view.frame.is_none());
         })
+    });
+}
+
+#[gpui::test]
+fn opening_a_recovery_draft_requests_live_preview(app: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let mut document = Document::new();
+    document.title = "Recovered draft".into();
+    storage::RecoveryStore::open(data.path())
+        .unwrap()
+        .write_recovery(&document, None, 1)
+        .unwrap();
+    let (workspace, mut cx) = open_workspace(app, px(1200.), data.path());
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            view.recover_document(document.id, window, cx)
+        });
+    });
+    wait_for_file_idle(&workspace, &mut cx);
+    decline_preview(app, &workspace, &mut cx);
+    cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        assert_eq!(view.history.document().title, document.title);
+        assert!(view.projects.path.is_none());
     });
 }
 
@@ -2272,6 +2350,27 @@ fn frame_update() -> Update {
             converged: true,
         },
     })
+}
+
+fn decline_preview(
+    app: &TestAppContext,
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) {
+    assert!(app.has_pending_prompt(), "expected a preview trust prompt");
+    cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        assert!(view.trust_pending);
+        assert!(!view.trusted);
+        assert!(view.flight.borrow().is_none());
+    });
+    app.simulate_prompt_answer("Cancel");
+    wait_for(workspace, cx, |view| !view.trust_pending);
+    cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        assert!(!view.trusted);
+        assert!(view.flight.borrow().is_none());
+    });
 }
 
 fn wait_for_file_idle(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {

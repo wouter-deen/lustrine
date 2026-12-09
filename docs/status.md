@@ -2,6 +2,31 @@
 
 **Phase 3 / v0.2.0 is ready for operator review.** This is a working-tree build based on `825a736`, not a new commit or tag. Launch with `cargo run --locked` and follow the [v0.2.0 review walkthrough](development.md#v020-review-walkthrough). The v0.3.0 gate remains closed.
 
+## Live preview at launch
+
+- The trusted **Editing in place** sample now starts live preview automatically at application launch. File opens and recovery still ask for trust, and new blank projects still use **Start live**.
+- On Apple Silicon macOS, formatting, `git diff --check`, strict Clippy, editor diagnostics, the locked build, **161 standard tests**, **14 opt-in TeX/preview/export tests**, and the installed completion catalog test passed. The startup regression rendered two pages without interaction, followed edits, and verified that **Pause** stopped the engine. An eight-second launch smoke test observed the rtex child process and isolated SQLite initialization. A project-history UI timing assertion failed on the first standard run and passed on rerun. No manual visual walkthrough, network catalog test, or other platform check was run.
+
+## English Babel and Letter defaults
+
+- New blank projects load `\usepackage[english]{babel}` and use Letter paper with 2 cm top and bottom margins, 3 cm side margins, and a 1.75 cm margin-note width. Existing projects keep their page and package settings; **Letter (1 in)** retains the previous layout.
+- On Apple Silicon macOS, formatting, `git diff --check`, strict Clippy, editor diagnostics, the locked build, **162 standard tests**, **14 opt-in TeX/preview/export tests**, the installed completion catalog test, and an eight-second launch smoke test passed. Tests checked the exact generated defaults and confirmed that an existing Letter project still uses its one-inch margins. No manual visual walkthrough or other platform check was run.
+
+## Plain installed-package list
+
+- **Manage installed…** uses plain checkbox rows without individual backgrounds. Package cards in Settings and the Package Store are unchanged. Extra row status remains available on hover and to screen readers.
+- On Apple Silicon macOS, the picker regression, **161 standard tests**, **14 opt-in TeX/preview/export tests**, the installed completion catalog test, strict Clippy, formatting, `git diff --check`, editor diagnostics, the locked build, and an eight-second launch smoke test passed. No manual visual walkthrough or other platform check was run.
+
+## Enabled-package settings and installed picker
+
+- Settings lists only packages enabled for the current document, retaining missing and suspended entries so their status is visible. **Manage installed…** opens a searchable dialog with checkboxes; its search is focused on open. Checking or unchecking updates the document immediately and remains undoable. Package rows now use separate tinted cards instead of horizontal rules in Settings, the picker, and the Package Store.
+- On Apple Silicon macOS, formatting, `git diff --check`, strict Clippy, editor diagnostics, the locked build, **161 standard tests**, **14 opt-in TeX/preview/export tests**, and the installed completion catalog test passed. The headless GPUI test checked the focused search, filtering, the locked built-in package, enabling from the picker, configuring, and unchecking in Settings. An eight-second launch smoke test initialized isolated SQLite state. No manual visual walkthrough or other platform check was run.
+
+## Live preview on project open
+
+- Opening from the file picker, recents, or recovery now asks for preview trust immediately. Confirming starts live preview; canceling leaves it stopped with **Start live** available. New blank projects still start only on request. PDF export retains its independent prompt.
+- On Apple Silicon macOS, formatting, `git diff --check`, strict Clippy, editor diagnostics, the locked build, **161 standard tests**, **14 opt-in TeX/preview/export tests**, and the installed completion catalog test passed. The new real-engine test rendered both pages after confirming a recent project's prompt. The first launch smoke attempt exited cleanly before eight seconds; the retry stayed open for eight seconds and initialized isolated SQLite state. No manual visual walkthrough, network catalog test, or other platform check was run.
+
 ## New-project packages and dialog motion
 
 - New blank projects manage `amsmath`, `biblatex` with `sorting=none`, `graphicx`, and `hyperref` with `colorlinks=true,allcolors=blue`. Existing projects keep their package settings. Managed and content-required `amsmath` loads precede `unicode-math`; BibLaTeX and Hyperref options can be changed in Settings. Package configuration dialogs no longer animate in or out.

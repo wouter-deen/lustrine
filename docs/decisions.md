@@ -12,7 +12,7 @@ Keep the single portable, versioned JSON `.lus` project format at schema v2; gen
 
 Use the pinned rtex 0.0.9 subprocess protocol rather than linking its unstable Rust API. The Phase 1 first-page snapshot established native glyph placement against a reference PDF; v0.0.3 added persistent live updates and a bounded PDF fallback for unsupported content. Exact outlines avoid reshaping already-positioned TeX glyphs. In Phase 2, generated source feeds that preview, while explicit PDF export invokes standalone LuaLaTeX rather than publishing a preview snapshot.
 
-Opening or recovering a project never runs its TeX. Starting preview for a new, opened, or recovered project requires in-memory confirmation; PDF export asks independently every time. The built-in sample still needs **Start live**, but is initially trusted. Shell-escape restrictions and temporary directories do not constitute a sandbox.
+Opening or recovering a project asks for in-memory confirmation immediately and runs its TeX only after confirmation. A new blank project asks for confirmation when preview is requested; PDF export asks independently every time. The built-in sample is trusted and starts live preview automatically at launch. Shell-escape restrictions and temporary directories do not constitute a sandbox.
 
 ## Edit the selected section as LaTeX
 

@@ -292,6 +292,7 @@ impl Workspace {
                         recovered,
                         notice,
                     })) => {
+                        let opened_existing = path.is_some() || recovered;
                         this.projects.path = path;
                         this.projects.baseline = (!recovered).then(|| document.clone());
                         this.projects.edited = recovered;
@@ -301,6 +302,9 @@ impl Workspace {
                         this.replace_document(document, window, cx);
                         this.track_recovery_draft();
                         this.projects.refresh_lists(cx);
+                        if opened_existing {
+                            this.request_live_preview(window, cx);
+                        }
                     }
                     Ok(None) => (),
                     Err(error) => {

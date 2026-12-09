@@ -121,6 +121,12 @@ struct Compilation {
 impl Workspace {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::with_projects(Projects::new(), InstalledCatalog::system(), window, cx)
+            .with_startup_preview(window, cx)
+    }
+
+    fn with_startup_preview(mut self, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        self.request_live_preview(window, cx);
+        self
     }
 
     fn with_projects(
@@ -319,6 +325,19 @@ impl Workspace {
         if self.projects.edits_blocked() || self.trust_pending {
             return;
         }
+        if self.stop_worker() {
+            self.session += 1;
+            self.message = None;
+            cx.notify();
+        } else {
+            self.request_live_preview(window, cx);
+        }
+    }
+
+    fn request_live_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.projects.edits_blocked() || self.trust_pending || self.flight.borrow().is_some() {
+            return;
+        }
         if !self.trusted {
             let session = self.session;
             self.trust_pending = true;
@@ -338,7 +357,7 @@ impl Workspace {
                     this.trust_pending = false;
                     if confirmed && !this.projects.edits_blocked() {
                         this.trusted = true;
-                        this.start_or_pause(window, cx);
+                        this.start_live_preview(window, cx);
                     }
                     cx.notify();
                 });
@@ -346,16 +365,12 @@ impl Workspace {
             .detach();
             return;
         }
-        self.start_or_pause(window, cx);
+        self.start_live_preview(window, cx);
     }
 
-    fn start_or_pause(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_live_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.session += 1;
         self.message = None;
-        if self.stop_worker() {
-            cx.notify();
-            return;
-        }
         let session = self.session;
         let (source, input) = watch::channel(self.source());
         let (complete, done) = oneshot::channel();

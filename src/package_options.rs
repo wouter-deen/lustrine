@@ -41,6 +41,16 @@ const COLORS: &[(&str, &str)] = &[
 
 pub(crate) fn options_for(name: &str) -> &'static [PackageOption] {
     match name {
+        "babel" => &[PackageOption {
+            key: "language",
+            label: "Language",
+            help: "Sets the document’s hyphenation and localized labels. New projects use English.",
+            kind: OptionKind::Choice(&[
+                ("english", "English"),
+                ("american", "American English"),
+                ("british", "British English"),
+            ]),
+        }],
         "biblatex" => &[PackageOption {
             key: "sorting",
             label: "Bibliography order",
@@ -141,11 +151,11 @@ pub(crate) fn package_lines(name: &str, options: &BTreeMap<String, String>) -> V
             if !option.accepts(value) {
                 return None;
             }
-            // xcolor's named palettes are flags, not key/value options.
-            if name == "xcolor" {
-                return (value == "true").then(|| option.key.to_owned());
+            match name {
+                "xcolor" => (value == "true").then(|| option.key.to_owned()),
+                "babel" => Some(value.clone()),
+                _ => Some(format!("{}={value}", option.key)),
             }
-            Some(format!("{}={value}", option.key))
         })
         .collect();
     vec![if keys.is_empty() {

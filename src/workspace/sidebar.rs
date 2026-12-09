@@ -46,8 +46,9 @@ const RAIL_BUTTONS: [(SidebarPanel, &str, &str, IconName); 3] = [
     ),
 ];
 
-const PAGE_PRESETS: [(Template, &str); 2] = [
-    (Template::Article, "Letter"),
+const PAGE_PRESETS: [(Template, &str); 3] = [
+    (Template::Letter, "Letter"),
+    (Template::Article, "Letter (1 in)"),
     (Template::Compact, "Compact"),
 ];
 const FONT_SIZES: [(FontSize, &str); 3] = [
@@ -136,7 +137,7 @@ impl Workspace {
                         |s| &mut s.font_size,
                         cx,
                     ))
-                    .child(self.installed_package_settings(cx)),
+                    .child(self.enabled_package_settings(cx)),
             ),
             SidebarPanel::PackageStore => pane.child(self.package_store(cx)),
         }
