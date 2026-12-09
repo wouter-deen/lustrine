@@ -22,9 +22,10 @@ pub(super) const RAIL_WIDTH: Pixels = px(48.);
 pub(super) enum SidebarPanel {
     Outline,
     Settings,
+    PackageStore,
 }
 
-const RAIL_BUTTONS: [(SidebarPanel, &str, &str, IconName); 2] = [
+const RAIL_BUTTONS: [(SidebarPanel, &str, &str, IconName); 3] = [
     (
         SidebarPanel::Outline,
         "outline-tab",
@@ -36,6 +37,12 @@ const RAIL_BUTTONS: [(SidebarPanel, &str, &str, IconName); 2] = [
         "settings-tab",
         "Document settings",
         IconName::Settings,
+    ),
+    (
+        SidebarPanel::PackageStore,
+        "packages-tab",
+        "Package Store",
+        IconName::Inbox,
     ),
 ];
 
@@ -79,6 +86,11 @@ impl Workspace {
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.sidebar_open = !view.sidebar_open || view.sidebar_panel != panel;
                         view.sidebar_panel = panel;
+                        if view.sidebar_open
+                            && matches!(panel, SidebarPanel::Settings | SidebarPanel::PackageStore)
+                        {
+                            view.ensure_package_scan(cx);
+                        }
                         cx.notify();
                     }))
             }))
@@ -123,8 +135,10 @@ impl Workspace {
                         FONT_SIZES,
                         |s| &mut s.font_size,
                         cx,
-                    )),
+                    ))
+                    .child(self.installed_package_settings(cx)),
             ),
+            SidebarPanel::PackageStore => pane.child(self.package_store(cx)),
         }
     }
 

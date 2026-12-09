@@ -3,6 +3,7 @@ mod dock_icon;
 mod document;
 mod engine;
 mod export;
+mod package_options;
 mod pdf;
 mod preview;
 mod render;

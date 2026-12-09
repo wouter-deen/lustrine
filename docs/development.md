@@ -18,7 +18,7 @@ git clone --depth 1 --branch v0.0.9 https://github.com/HenryXiaoYang/realtime-te
 cargo build --manifest-path .lustrine-tools/realtime-tex/Cargo.toml --release --locked -p rtex-cli
 ```
 
-Lustrine finds this checkout's engine even if a launcher uses a custom build directory or doesn't inherit your shell environment. It also recognizes the older `target/realtime-tex` development layout and a staged `rtex/bin/rtex` plus `rtex/share/rtex/tex` inside `.lustrine-tools`. Install MacTeX/TeX Live with `lualatex`, `geometry`, `fontspec`, `unicode-math`, `amsmath`, and Latin Modern Roman and Math. The same TeX installation supports standalone PDF export, which does not require rtex. For preview setup and launch, run:
+Lustrine finds this checkout's engine even if a launcher uses a custom build directory or doesn't inherit your shell environment. It also recognizes the older `target/realtime-tex` development layout and a staged `rtex/bin/rtex` plus `rtex/share/rtex/tex` inside `.lustrine-tools`. Install MacTeX/TeX Live with `lualatex`, `geometry`, `fontspec`, `unicode-math`, `amsmath`, `biblatex`, `graphicx`, `hyperref`, and Latin Modern Roman and Math. The same TeX installation supports standalone PDF export, which does not require rtex. For preview setup and launch, run:
 
 ```sh
 .lustrine-tools/realtime-tex/target/release/rtex doctor
@@ -36,6 +36,16 @@ Accepting a command with known required groups inserts empty braces and puts the
 Accept `\begin` or `\end` to insert braces and open the environment suggestions. For a new `\begin{…}`, selecting an environment inserts the matching `\end{…}` and puts the caret on the indented body line. When editing an existing opener, accepting another name updates its literal closing tag in the same section without rewriting the body. Detection is based on source nesting, not TeX expansion. `\end{…}` suggestions complete only the closing command.
 
 This is a static index, not a TeX run: it can find common declaration forms such as `\newcommand`, `\NewDocumentCommand`, and `\newenvironment`, but does not expand computed names, evaluate conditionals, infer exact TeX scope, or follow project `\input` paths. Preview/export trust prompts are unchanged.
+
+### Package Store and document packages
+
+The third sidebar tab, **Package Store**, searches by package name or description. The first non-empty search loads the catalog; further typing filters it locally. Press Return in the search field to refresh or retry. Lustrine runs `tlmgr` alongside the LuaLaTeX used for PDF export and preview and requires repository verification. If the configured mirror is for a newer release, Lustrine tries the verified historic archive for the installed release and labels it as frozen. Installations use the catalog’s source and do not change the saved mirror, switch TeX installations, elevate privileges, or enable packages in the current document. Use a writable TeX installation for in-app installs. CTAN links open in your browser.
+
+**Settings → Packages** lists installed packages by name, such as **Hyperref**, without the `.sty` suffix. Discovery still uses `.sty` files from the selected LuaLaTeX installation’s absolute TeX search trees, including local trees. TeX Live distribution IDs may differ from these names. Enable a package for this document, then choose **Configure…** to open the options dialog for BibLaTeX, xcolor, Microtype, or Hyperref. Changes apply immediately; choose **Done** to close the dialog. Other packages can be enabled with their defaults and have a documentation search link. Visual controls cover a curated subset, not all options or package versions. **Reset** (or **Reset to package default**) omits that option from generated LaTeX. Use **Refresh installed packages** after changes made outside Lustrine. The separate autocomplete index still requires an app restart to pick up newly installed commands.
+
+New blank projects enable `amsmath`, `biblatex` with `sorting=none` (citation order), `graphicx`, and `hyperref` with `colorlinks=true,allcolors=blue`. These defaults are managed in **Settings → Packages** and do not change existing projects. Lustrine still loads `amsmath` before `unicode-math` when a document contains equations or raw LaTeX, even if the managed entry is disabled. Lustrine does not run Biber automatically.
+
+Managed choices are undoable and travel in the same `.lus` file. No package files are embedded. The optional schema-v2 `packages` field is omitted for package-free documents; older builds that don’t understand the field reject documents that contain it rather than silently discarding their settings. Literal `\usepackage` and `\RequirePackage` declarations in the custom preamble take precedence over managed entries; compound or computed TeX dependencies cannot be inferred. Lustrine keeps its built-in packages and does not rewrite the custom preamble. Preview and PDF export still require trusted source; enabled packages can execute TeX/Lua code.
 
 ### LuaTeX font cache
 
@@ -60,7 +70,7 @@ cargo run --locked
 The standard test suite covers document, storage, and preview behavior without requiring external TeX tools. With rtex, TeX Live, and Ghostscript configured, run the real-engine opt-in suite:
 
 ```sh
-cargo test --locked -- --ignored --skip real_rtex_typing_pipeline --skip installed_tex_catalog --test-threads=2
+cargo test --locked -- --ignored --skip real_rtex_typing_pipeline --skip installed_tex_catalog --skip real_package_repository_catalog --test-threads=2
 ```
 
 This suite covers real rtex rendering and updates, fallback, and the workspace sample. It also checks the preview-independent whole-document `.tex` and PDF export workflow and runs `real_lualatex_export` to check two-pass reference resolution and preservation of an existing PDF when compilation fails. To run just that test on Unix with TeX Live (no rtex or Ghostscript required):
@@ -75,6 +85,8 @@ With TeX Live, expl3, xcolor, booktabs, unicode-math, TikZ, and siunitx installe
 cargo test --locked installed_tex_catalog -- --ignored
 ```
 
+To check the Package Store without installing anything, run `cargo test --locked real_package_repository_catalog -- --ignored --nocapture`. This contacts the network and prints which archive release was used, if any.
+
 Use the [v0.2.0 review walkthrough](#v020-review-walkthrough) to inspect the current writing experience and preview. Run the [v0.0.3 timing benchmark](performance.md#lustrine-live-preview-pipeline-v003-follow-up) separately, without competing tests, when comparing historical results. Record actual check results and platform limitations in [Status](status.md); this document makes no claim that the checks or walkthrough were run. Passing checks alone does not authorize v0.3.0.
 
 ## v0.2.0 review walkthrough
@@ -86,6 +98,10 @@ This is a test plan, not a verification report. Use disposable files and a separ
 3. **Check projection and preservation.** Open a disposable project containing legacy semantic blocks. Confirm their content appears as LaTeX in the editor. Save without editing and verify the project retains its previous semantic content. Then edit a selected section's source and save; verify the edited body is represented by existing RawLatex blocks, the section title remains escaped, and other sections and untouched content remain intact.
 4. **Check project history and document settings.** Switch between **Document outline** and **Document settings** using the icon rail and confirm the same section remains open in the editor. Choose a page preset and font size from their labeled rows; Undo and Redo should restore the values. Open **Details** to inspect the author and custom preamble. Use the title-bar **Project history** when recents or recovery entries exist. Save a `.lus` project, close and reopen it, and compare section structure, source, metadata, and settings. With disposable copies, open v0/v1 projects and a v1 recovery snapshot, then confirm subsequent writes use schema v2. Confirm existing `.lustrine` files still open and save at their original paths; Save As can create a `.lus` copy.
 5. **Check whole-document preview/export and trust prompts.** With rtex 0.0.9 and LuaLaTeX configured, edit known-safe content and choose **Start live**. Confirm preview reflects the whole document, not only the selected section. New, opened, or recovered documents should ask before first preview; cancel leaves preview stopped. Export LaTeX and PDF from trusted content and confirm each covers the whole document. PDF export asks independently every time. Shell escape is disabled, but LuaLaTeX is not sandboxed; do not preview or compile untrusted source.
+
+### Package Store walkthrough
+
+Use a disposable project and a writable test TeX Live installation with a matching verified repository for the install step. Select **Package Store** and type `xcolor` or another package in the search field. Check that results appear without clicking a Browse button, and that an archive is labeled if a newer configured mirror was incompatible. Cancel an installation once, then confirm and verify that the search result is marked installed and that no document settings change. In **Settings → Packages**, search for `xcolor` and verify the row shows `xcolor`, not `xcolor.sty`. Enable it, choose **Configure…**, set **dvips color names** to **On** in the dialog, then choose **Done**. Add `\textcolor{RoyalBlue}{Package configured}` as source, start live preview with trusted content, and export a PDF. Undo/redo the option; re-save and reopen the project and confirm it persists. Add a literal `\usepackage[dvipsnames]{xcolor}` in **Details → Custom preamble** and check that Settings suspends the managed entry and the generated source loads it only once. On a TeX installation without an enabled `.sty`, check that the document warning links back to package settings without installing anything.
 
 ### Sidebar resizing and drag and drop
 

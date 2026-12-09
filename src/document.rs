@@ -1,10 +1,13 @@
 use std::borrow::Cow;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque, btree_map::Entry};
 use std::fmt::{self, Write as _};
 use std::mem;
 use std::ops::Range;
 
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Serialize,
+    de::{self, DeserializeSeed, MapAccess, Visitor},
+};
 use uuid::Uuid;
 
 pub(crate) const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
@@ -20,9 +23,39 @@ pub(crate) struct Document {
     pub title: String,
     pub author: String,
     pub settings: Settings,
+    /// Present packages are enabled; an empty option map uses package defaults.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_packages",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub packages: BTreeMap<String, BTreeMap<String, String>>,
     /// Trusted LaTeX inserted after the managed preamble.
     pub preamble: String,
     pub blocks: Vec<Block>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PackageSource {
+    BuiltIn,
+    Manual,
+}
+
+pub(crate) struct PackageSources {
+    amsmath: bool,
+    manual: HashSet<String>,
+}
+
+impl PackageSources {
+    pub(crate) fn get(&self, name: &str) -> Option<PackageSource> {
+        if is_built_in_package(name, self.amsmath) {
+            Some(PackageSource::BuiltIn)
+        } else if self.manual.contains(name) {
+            Some(PackageSource::Manual)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,6 +177,88 @@ fn check_text(text: &str, bytes: &mut usize) -> Result<(), &'static str> {
     Ok(())
 }
 
+type PackageOptions = BTreeMap<String, String>;
+type ManagedPackages = BTreeMap<String, PackageOptions>;
+
+fn charge_package_key<V>(key: &str, bytes: &mut usize) -> Result<(), &'static str> {
+    *bytes = bytes.saturating_add(mem::size_of::<(String, V)>());
+    check_text(key, bytes)
+}
+
+// Unlike the default BTreeMap decoder, reject duplicate keys and bound the
+// aggregate package data as it is decoded.
+fn deserialize_packages<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<ManagedPackages, D::Error> {
+    struct PackagesVisitor;
+
+    impl<'de> Visitor<'de> for PackagesVisitor {
+        type Value = ManagedPackages;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a map of package names to option maps")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            let mut bytes = 0;
+            read_package_map(map, &mut bytes, |map, bytes| {
+                map.next_value_seed(OptionsSeed(bytes))
+            })
+        }
+    }
+
+    deserializer.deserialize_map(PackagesVisitor)
+}
+
+struct OptionsSeed<'a>(&'a mut usize);
+
+impl<'de> DeserializeSeed<'de> for OptionsSeed<'_> {
+    type Value = PackageOptions;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for OptionsSeed<'_> {
+    type Value = PackageOptions;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a map of option names to string values")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        read_package_map(map, self.0, |map, bytes| {
+            let value: String = map.next_value()?;
+            check_text(&value, bytes).map_err(de::Error::custom)?;
+            Ok(value)
+        })
+    }
+}
+
+fn read_package_map<'de, A: MapAccess<'de>, V>(
+    mut map: A,
+    bytes: &mut usize,
+    mut read_value: impl FnMut(&mut A, &mut usize) -> Result<V, A::Error>,
+) -> Result<BTreeMap<String, V>, A::Error> {
+    let mut entries = BTreeMap::new();
+    while let Some(key) = map.next_key::<String>()? {
+        charge_package_key::<V>(&key, bytes).map_err(de::Error::custom)?;
+        match entries.entry(key) {
+            Entry::Vacant(entry) => {
+                entry.insert(read_value(&mut map, bytes)?);
+            }
+            Entry::Occupied(_) => {
+                return Err(de::Error::custom("duplicate package or option key"));
+            }
+        }
+    }
+    Ok(entries)
+}
+
 fn validate_marks(block: &Block, index: usize, bytes: &mut usize) -> Result<(), String> {
     if block.marks.is_empty() {
         return Ok(());
@@ -199,6 +314,21 @@ impl Document {
             title: String::new(),
             author: String::new(),
             settings: Settings::default(),
+            packages: BTreeMap::from([
+                ("amsmath".into(), BTreeMap::new()),
+                (
+                    "biblatex".into(),
+                    BTreeMap::from([("sorting".into(), "none".into())]),
+                ),
+                ("graphicx".into(), BTreeMap::new()),
+                (
+                    "hyperref".into(),
+                    BTreeMap::from([
+                        ("colorlinks".into(), "true".into()),
+                        ("allcolors".into(), "blue".into()),
+                    ]),
+                ),
+            ]),
             preamble: String::new(),
             blocks: vec![Block::new(BlockKind::Paragraph)],
         }
@@ -215,6 +345,7 @@ impl Document {
                 template: Template::Compact,
                 font_size: FontSize::Pt10,
             },
+            packages: BTreeMap::new(),
             preamble: String::new(),
             blocks: [
                 (
@@ -266,6 +397,13 @@ impl Document {
         let mut bytes = 0usize;
         for text in [&self.title, &self.author, &self.preamble] {
             check_text(text, &mut bytes)?;
+        }
+        for (name, options) in &self.packages {
+            charge_package_key::<PackageOptions>(name, &mut bytes)?;
+            for (key, value) in options {
+                charge_package_key::<String>(key, &mut bytes)?;
+                check_text(value, &mut bytes)?;
+            }
         }
         let mut ids = HashSet::with_capacity(self.blocks.len() + 1);
         ids.insert(self.id);
@@ -326,6 +464,30 @@ impl Document {
         Some(start..end)
     }
 
+    /// Reports packages supplied outside the managed map. Built-in loads take
+    /// precedence, since the custom preamble never displaces them.
+    pub(crate) fn package_sources(&self) -> PackageSources {
+        let mut manual = HashSet::new();
+        for list in manual_package_lists(&self.preamble) {
+            manual.extend(literal_package_names(&list).map(str::to_owned));
+        }
+        let managed_amsmath = self.packages.contains_key("amsmath") && !manual.contains("amsmath");
+        PackageSources {
+            amsmath: !managed_amsmath && self.loads_amsmath(),
+            manual,
+        }
+    }
+
+    pub(crate) fn package_source(&self, name: &str) -> Option<PackageSource> {
+        self.package_sources().get(name)
+    }
+
+    fn loads_amsmath(&self) -> bool {
+        self.blocks
+            .iter()
+            .any(|block| matches!(block.kind, BlockKind::Equation | BlockKind::RawLatex))
+    }
+
     /// Generates a single LuaLaTeX source file (the engine's `main.tex`). No
     /// paths or generated text are derived from document or block IDs.
     pub(crate) fn generate(&self) -> Generated {
@@ -359,13 +521,13 @@ impl Document {
         writeln!(out, r"\documentclass[{size}]{{article}}")?;
         writeln!(out, r"\usepackage[{geometry}]{{geometry}}")?;
         out.write_str("\\usepackage{fontspec}\n")?;
-        // Load amsmath before unicode-math for both legacy equations and raw
-        // section bodies, which may contain environments such as align.
-        if self
-            .blocks
-            .iter()
-            .any(|block| matches!(block.kind, BlockKind::Equation | BlockKind::RawLatex))
-        {
+        let sources = (!self.packages.is_empty()).then(|| self.package_sources());
+        let managed_amsmath = self.packages.contains_key("amsmath")
+            && sources
+                .as_ref()
+                .is_some_and(|sources| sources.get("amsmath").is_none());
+        // Both explicit and automatic amsmath loads must precede unicode-math.
+        if managed_amsmath || self.loads_amsmath() {
             out.write_str("\\usepackage{amsmath}\n")?;
         }
         out.write_str(concat!(
@@ -376,6 +538,22 @@ impl Document {
             "\\setlength{\\parskip}{0.55em}\n",
             "\\setlength{\\emergencystretch}{1em}\n",
         ))?;
+        if let Some(sources) = sources {
+            // Load hyperref after the other managed packages so it can patch them.
+            for (name, options) in self
+                .packages
+                .iter()
+                .filter(|(name, _)| !matches!(name.as_str(), "amsmath" | "hyperref"))
+                .chain(self.packages.get_key_value("hyperref"))
+            {
+                if sources.get(name).is_some() {
+                    continue;
+                }
+                for line in crate::package_options::package_lines(name, options) {
+                    writeln!(out, "{line}")?;
+                }
+            }
+        }
         let has_title = !plain_empty(&self.title) || !plain_empty(&self.author);
         if has_title {
             out.write_str("\\title{")?;
@@ -399,6 +577,173 @@ impl Document {
         }
         out.write_str("\\end{document}\n")
     }
+}
+
+fn is_built_in_package(name: &str, amsmath: bool) -> bool {
+    matches!(name, "geometry" | "fontspec" | "unicode-math") || (amsmath && name == "amsmath")
+}
+
+// A lexical scan under ordinary LaTeX catcodes, not macro expansion: only
+// literal declarations and names count, not packages loaded via other files.
+fn manual_package_lists(mut source: &str) -> impl Iterator<Item = Cow<'_, str>> {
+    std::iter::from_fn(move || {
+        while let Some(index) = source.find(['\\', '%']) {
+            let (token, rest) = source[index..].split_at(1);
+            source = rest;
+            if token == "%" {
+                source = after_tex_comment(source);
+                continue;
+            }
+            match take_tex_command(&mut source) {
+                "usepackage" | "RequirePackage" => {
+                    skip_tex_argument_space(&mut source);
+                    if source.starts_with('[') {
+                        take_tex_argument(&mut source, '[', ']')?;
+                        skip_tex_argument_space(&mut source);
+                    }
+                    if let Some(list) = take_tex_argument(&mut source, '{', '}') {
+                        return Some(strip_tex_comments(list));
+                    }
+                }
+                "string" | "meaning" => {
+                    skip_tex_argument_space(&mut source);
+                    if let Some(rest) = source.strip_prefix('\\') {
+                        source = rest;
+                        take_tex_command(&mut source);
+                    } else if let Some(token) = source.chars().next() {
+                        source = &source[token.len_utf8()..];
+                    }
+                }
+                "verb" => {
+                    let text = source.strip_prefix('*').unwrap_or(source);
+                    if let Some(delimiter) = text.chars().next().filter(|c| !c.is_whitespace()) {
+                        let body = &text[delimiter.len_utf8()..];
+                        source = body
+                            .find([delimiter, '\r', '\n'])
+                            .map_or("", |end| &body[end..]);
+                        if source.starts_with(delimiter) {
+                            source = &source[delimiter.len_utf8()..];
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    })
+}
+
+fn literal_package_names(mut list: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if list.is_empty() {
+            return None;
+        }
+        let mut rest = list;
+        let mut depth = 0usize;
+        while let Some(index) = rest.find([',', '{', '}', '\\']) {
+            let (token, tail) = rest[index..].split_at(1);
+            rest = tail;
+            match token {
+                "," if depth == 0 => {
+                    let name = &list[..list.len() - tail.len() - 1];
+                    list = tail;
+                    return Some(name);
+                }
+                "{" => depth += 1,
+                "}" => depth = depth.saturating_sub(1),
+                "\\" => {
+                    take_tex_command(&mut rest);
+                }
+                _ => {}
+            }
+        }
+        Some(mem::take(&mut list))
+    })
+    .map(str::trim)
+    .filter(|name| {
+        !name.is_empty()
+            && name.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+' | b'/')
+            })
+    })
+}
+
+// `source` starts just after the backslash. Consume a control word or one
+// control symbol so an escaped percent, bracket or brace doesn't act on its own.
+fn take_tex_command<'a>(source: &mut &'a str) -> &'a str {
+    let end = source
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(source.len());
+    let end = if end == 0 {
+        source.chars().next().map_or(0, char::len_utf8)
+    } else {
+        end
+    };
+    let (command, rest) = source.split_at(end);
+    *source = rest;
+    command
+}
+
+fn after_tex_comment(source: &str) -> &str {
+    source.find(['\r', '\n']).map_or("", |end| {
+        let newline = &source[end..];
+        newline.strip_prefix("\r\n").unwrap_or(&newline[1..])
+    })
+}
+
+fn skip_tex_argument_space(source: &mut &str) {
+    loop {
+        *source = source.trim_start_matches([' ', '\t', '\r', '\n']);
+        match source.strip_prefix('%') {
+            Some(comment) => *source = after_tex_comment(comment),
+            None => break,
+        }
+    }
+}
+
+fn take_tex_argument<'a>(source: &mut &'a str, open: char, close: char) -> Option<&'a str> {
+    let start = source.strip_prefix(open)?;
+    *source = start;
+    let mut group_depth = 0usize;
+    while let Some(index) = source.find(['\\', '%', '{', '}', close]) {
+        let (token, rest) = source[index..].split_at(1);
+        *source = rest;
+        match token {
+            "\\" => {
+                take_tex_command(source);
+            }
+            "%" => *source = after_tex_comment(source),
+            "{" => group_depth += 1,
+            _ if token.starts_with(close) && group_depth == 0 => {
+                return Some(&start[..start.len() - rest.len() - 1]);
+            }
+            "}" => group_depth = group_depth.checked_sub(1)?,
+            _ => {}
+        }
+    }
+    *source = "";
+    None
+}
+
+fn strip_tex_comments(mut source: &str) -> Cow<'_, str> {
+    if !source.contains('%') {
+        return Cow::Borrowed(source);
+    }
+    let mut clean = String::new();
+    let mut scan = source;
+    while let Some(index) = scan.find(['\\', '%']) {
+        let (token, rest) = scan[index..].split_at(1);
+        if token == "\\" {
+            scan = rest;
+            take_tex_command(&mut scan);
+        } else {
+            clean.push_str(&source[..source.len() - rest.len() - 1]);
+            source = after_tex_comment(rest).trim_start_matches([' ', '\t']);
+            scan = source;
+        }
+    }
+    clean.push_str(source);
+    Cow::Owned(clean)
 }
 
 fn is_section_heading(kind: BlockKind) -> bool {
@@ -780,6 +1125,22 @@ impl Snapshots {
             + document.title.capacity()
             + document.author.capacity()
             + document.preamble.capacity()
+            + document
+                .packages
+                .iter()
+                .map(|(name, options)| {
+                    mem::size_of::<(String, PackageOptions)>()
+                        + name.capacity()
+                        + options
+                            .iter()
+                            .map(|(key, value)| {
+                                mem::size_of::<(String, String)>()
+                                    + key.capacity()
+                                    + value.capacity()
+                            })
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
             + document.blocks.capacity() * mem::size_of::<Block>()
             + document
                 .blocks
@@ -823,12 +1184,40 @@ mod tests {
         assert_ne!(first.id, second.id);
         assert!(first.title.is_empty() && first.author.is_empty() && first.preamble.is_empty());
         assert_eq!(first.settings, Settings::default());
+        assert_eq!(first.packages.len(), 4);
+        assert_eq!(first.packages, second.packages);
         assert_eq!(first.blocks.len(), 1);
         assert_ne!(first.blocks[0].id, second.blocks[0].id);
         assert_eq!(first.blocks[0].kind, BlockKind::Paragraph);
         let generated = first.generate();
         assert!(generated.blocks[0].range.is_empty());
+        let loads: Vec<_> = generated
+            .source
+            .lines()
+            .filter(|line| line.starts_with(r"\usepackage"))
+            .collect();
+        assert_eq!(
+            loads,
+            [
+                r"\usepackage[letterpaper,margin=1in]{geometry}",
+                r"\usepackage{fontspec}",
+                r"\usepackage{amsmath}",
+                r"\usepackage{unicode-math}",
+                r"\usepackage[sorting=none]{biblatex}",
+                r"\usepackage{graphicx}",
+                r"\usepackage[colorlinks=true,allcolors=blue]{hyperref}",
+            ]
+        );
         assert!(generated.source.contains("\n\\null\n\\end{document}\n"));
+    }
+
+    #[test]
+    fn a_custom_biblatex_load_overrides_the_new_project_default() {
+        let mut document = Document::new();
+        document.preamble = r"\usepackage[sorting=nyt]{biblatex}".into();
+        let source = document.generate().source;
+        assert!(source.contains(&document.preamble));
+        assert_eq!(source.matches("{biblatex}").count(), 1);
     }
 
     #[test]
@@ -909,6 +1298,155 @@ mod tests {
             &source[generated.blocks[0].range.end..generated.blocks[1].range.start],
             "\n\n"
         );
+    }
+
+    #[test]
+    fn managed_packages_are_sorted_after_built_ins_and_before_the_custom_preamble() {
+        let mut document = Document::example();
+        for name in [
+            "xcolor",
+            "geometry",
+            "z-user-package",
+            "amsmath",
+            "booktabs",
+        ] {
+            document.packages.insert(name.into(), BTreeMap::new());
+        }
+        document.preamble = "% custom preamble é\r\n\\newcommand{\\demo}{α}  ".into();
+        let generated = document.generate();
+        let source = &generated.source;
+        let packages: Vec<_> = source
+            .lines()
+            .filter(|line| line.starts_with(r"\usepackage"))
+            .collect();
+        assert_eq!(
+            packages,
+            [
+                r"\usepackage[paperwidth=4.5in,paperheight=5in,margin=0.48in]{geometry}",
+                r"\usepackage{fontspec}",
+                r"\usepackage{amsmath}",
+                r"\usepackage{unicode-math}",
+                r"\usepackage{booktabs}",
+                r"\usepackage{xcolor}",
+                r"\usepackage{z-user-package}",
+            ]
+        );
+        assert!(
+            source.find(r"\usepackage{z-user-package}").unwrap()
+                < source.find(&document.preamble).unwrap()
+        );
+        assert_eq!(
+            document.package_source("geometry"),
+            Some(PackageSource::BuiltIn)
+        );
+        assert_eq!(document.package_source("xcolor"), None);
+        assert!(source[generated.blocks[0].range.clone()].contains("careful"));
+    }
+
+    #[test]
+    fn manual_package_declarations_suppress_only_their_managed_loads() {
+        let mut document = Document::new();
+        document.preamble = concat!(
+            "% \\usepackage{commented}\r\n",
+            "\\% \\RequirePackage % comment before options\r\n",
+            " [opt={ bracket ] in braces },% ] ignored\n",
+            " other] % comment before names\n",
+            " {book% split a name\r\n  tabs, % } ignored\n  xcolor}[2020/01/01]\n",
+            "\\usepackage {amsmath, fontspec}\r",
+            "\\\\usepackage{escaped}\n",
+            "\\verb|\\usepackage{verbatim}|\n",
+            "\\string\\usepackage{stringified}\n",
+            "\\usepackageOther{prefix}\n",
+            "\\usepackage{\\dynamic{a,nested,b},siunitx}\r\n  ",
+        )
+        .into();
+        let manual = ["amsmath", "booktabs", "xcolor", "siunitx"];
+        let not_manual = [
+            "commented",
+            "escaped",
+            "verbatim",
+            "stringified",
+            "prefix",
+            "nested",
+        ];
+        for name in manual.into_iter().chain(not_manual).chain(["fontspec"]) {
+            document.packages.insert(name.into(), BTreeMap::new());
+        }
+        let generated = document.generate();
+        let prefix = &generated.source[..generated.source.find(&document.preamble).unwrap()];
+        for name in manual {
+            assert_eq!(document.package_source(name), Some(PackageSource::Manual));
+            assert!(!prefix.contains(&format!(r"\usepackage{{{name}}}")));
+        }
+        for name in not_manual {
+            assert_eq!(document.package_source(name), None);
+            assert!(prefix.contains(&format!(r"\usepackage{{{name}}}")));
+        }
+        assert_eq!(
+            document.package_source("fontspec"),
+            Some(PackageSource::BuiltIn)
+        );
+        assert_eq!(prefix.matches(r"\usepackage{fontspec}").count(), 1);
+        assert!(
+            generated
+                .source
+                .contains(&format!("{}\n\n\\begin{{document}}", document.preamble))
+        );
+    }
+
+    #[test]
+    fn amsmath_has_one_early_load_whether_managed_or_required_by_content() {
+        let mut document = Document::new();
+        for kind in [
+            BlockKind::Paragraph,
+            BlockKind::Equation,
+            BlockKind::RawLatex,
+        ] {
+            document.blocks[0].kind = kind;
+            assert_eq!(document.package_source("amsmath"), None);
+            let managed = document.generate().source;
+            assert_eq!(managed.matches(r"\usepackage{amsmath}").count(), 1);
+            assert!(managed.contains("\\usepackage{amsmath}\n\\usepackage{unicode-math}"));
+            let options = document.packages.remove("amsmath").unwrap();
+            let unmanaged = document.generate().source;
+            if kind == BlockKind::Paragraph {
+                assert_eq!(document.package_source("amsmath"), None);
+                assert!(!unmanaged.contains(r"\usepackage{amsmath}"));
+            } else {
+                assert_eq!(
+                    document.package_source("amsmath"),
+                    Some(PackageSource::BuiltIn)
+                );
+                assert_eq!(unmanaged, managed);
+            }
+            document.packages.insert("amsmath".into(), options);
+        }
+    }
+
+    #[test]
+    fn managed_loads_delegate_options_and_do_not_interpolate_raw_project_data() {
+        let mut document = Document::new();
+        let options: BTreeMap<_, _> = [("dvipsnames".into(), "true".into())].into();
+        let lines = crate::package_options::package_lines("xcolor", &options);
+        assert!(!lines.is_empty());
+        document.packages.insert("xcolor".into(), options);
+        document
+            .packages
+            .insert("booktabs}\\badpackagename{\\relax".into(), BTreeMap::new());
+        document.packages.insert(
+            "hyperref".into(),
+            [("draft".into(), "]{hyperref}\\badpackagevalue{".into())].into(),
+        );
+        document.packages.insert(
+            "z-user-package".into(),
+            [("x]\\badpackagekey".into(), "true".into())].into(),
+        );
+        document.validate().unwrap();
+        let source = document.generate().source;
+        assert!(source.contains(&lines.join("\n")));
+        for command in [r"\badpackagename", r"\badpackagevalue", r"\badpackagekey"] {
+            assert!(!source.contains(command));
+        }
     }
 
     #[test]
@@ -1002,7 +1540,9 @@ mod tests {
                 .contains("formatting marks")
         );
 
-        let mut history = History::new(Document::new());
+        let mut unmarked = Document::new();
+        unmarked.packages.clear();
+        let mut history = History::new(unmarked);
         history
             .edit(|document| {
                 document.blocks[0].text = "x".into();

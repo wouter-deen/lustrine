@@ -37,6 +37,7 @@ fn old_document() -> Document {
             template: Template::Compact,
             font_size: FontSize::Pt10,
         },
+        packages: Default::default(),
         preamble: r"\newcommand{\old}{yes}".into(),
         blocks: vec![block],
     }
@@ -79,14 +80,15 @@ fn rich_document() -> Document {
 }
 
 #[test]
-fn portable_project_reads_actual_v0_and_v1_wire_shapes_and_writes_v2() {
+fn portable_project_reads_v0_v1_and_package_free_v2_and_writes_v2() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("portable.lustrine");
     let expected = old_document();
     let flat_v0 = format!("{{\"version\":0,{}", &OLD_DOCUMENT_JSON[1..]);
     let envelope_v1 = format!(r#"{{"version":1,"document":{OLD_DOCUMENT_JSON}}}"#);
+    let envelope_v2 = format!(r#"{{"version":2,"document":{OLD_DOCUMENT_JSON}}}"#);
 
-    for old_wire in [flat_v0, envelope_v1] {
+    for old_wire in [flat_v0, envelope_v1, envelope_v2] {
         fs::write(&path, old_wire.as_bytes()).unwrap();
         assert_eq!(load_project(&path).unwrap(), expected);
         assert_eq!(fs::read(&path).unwrap(), old_wire.as_bytes());
@@ -95,6 +97,7 @@ fn portable_project_reads_actual_v0_and_v1_wire_shapes_and_writes_v2() {
     save_project(&path, &expected, true).unwrap();
     let envelope: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(envelope["version"], 2);
+    assert!(envelope["document"].get("packages").is_none());
     assert_eq!(
         envelope["document"],
         serde_json::to_value(&expected).unwrap()
@@ -140,6 +143,68 @@ fn rich_v2_project_and_recovery_round_trip_marks_and_writing_block_kinds() {
             Some(normalize_project_path(&project_path).unwrap())
         )
     );
+}
+
+#[test]
+fn managed_packages_round_trip_through_v2_project_and_recovery() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("packages.lus");
+    let mut document = Document::new();
+    document.preamble = "\\RequirePackage[table]{xcolor}\r\n% keep this  ".into();
+    document
+        .packages
+        .insert("booktabs".into(), Default::default());
+    document.packages.insert(
+        "xcolor".into(),
+        [("dvipsnames".into(), "true".into())].into(),
+    );
+    save_checked(&path, &document, None).unwrap();
+
+    let project: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(project["version"], 2);
+    assert_eq!(
+        project["document"]["packages"],
+        serde_json::json!({
+            "amsmath": {}, "biblatex": {"sorting": "none"}, "booktabs": {}, "graphicx": {},
+            "hyperref": {"allcolors": "blue", "colorlinks": "true"}, "xcolor": {"dvipsnames": "true"}
+        })
+    );
+    assert_eq!(load_project(&path).unwrap(), document);
+
+    let store = RecoveryStore::open(directory.path()).unwrap();
+    store.write_recovery(&document, Some(&path), 1).unwrap();
+    let (entries, warnings) = store.list_recoveries().unwrap();
+    assert!(warnings.is_empty());
+    assert_eq!(entries[0].id, document.id);
+    assert_eq!(
+        store.load_recovery(document.id).unwrap(),
+        (document, Some(normalize_project_path(&path).unwrap()))
+    );
+}
+
+#[test]
+fn malformed_or_duplicate_package_data_is_rejected() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("bad-packages.lus");
+    for (packages, expected) in [
+        ("null", "map of package names"),
+        (r#"{"booktabs":[]}"#, "map of option names"),
+        (r#"{"booktabs":{"flag":true}}"#, "expected a string"),
+        (
+            r#"{"booktabs":{},"booktabs":{}}"#,
+            "duplicate package or option key",
+        ),
+        (
+            r#"{"booktabs":{"flag":"first","flag":"second"}}"#,
+            "duplicate package or option key",
+        ),
+    ] {
+        let fields = &OLD_DOCUMENT_JSON[1..];
+        let json = format!("{{\"version\":2,\"document\":{{\"packages\":{packages},{fields}}}");
+        fs::write(&path, json).unwrap();
+        let error = load_project(&path).unwrap_err();
+        assert!(error.contains(expected), "{error}");
+    }
 }
 
 #[test]
@@ -345,13 +410,13 @@ fn no_clobber_treats_a_dangling_symlink_as_an_existing_entry() {
 }
 
 #[test]
-fn old_recovery_v1_wire_shape_loads_without_losing_document_or_metadata() {
+fn package_free_v1_and_v2_recovery_preserve_document_and_metadata() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("app-data");
     let project = directory.path().join("old.lustrine");
     let expected = old_document();
     let store = RecoveryStore::open(&root).unwrap();
-    let header = RecoveryHeader {
+    let mut header = RecoveryHeader {
         version: LEGACY_RECOVERY_VERSION,
         id: expected.id,
         path: Some(encode_project_path(&project).unwrap()),
@@ -377,10 +442,16 @@ fn old_recovery_v1_wire_shape_loads_without_losing_document_or_metadata() {
     let (_, loaded_header) = open_recovery(&snapshot, expected.id).unwrap();
     assert_eq!(loaded_header.revision, 17);
     assert_eq!(loaded_header.version, LEGACY_RECOVERY_VERSION);
-    assert_eq!(
-        store.load_recovery(expected.id).unwrap(),
-        (expected, Some(normalize_project_path(&project).unwrap()))
+    let recovered = (expected, Some(normalize_project_path(&project).unwrap()));
+    assert_eq!(store.load_recovery(header.id).unwrap(), recovered);
+
+    header.version = RECOVERY_VERSION;
+    let version_two_wire = format!(
+        "{}\n{OLD_DOCUMENT_JSON}\n",
+        serde_json::to_string(&header).unwrap()
     );
+    fs::write(snapshot, version_two_wire).unwrap();
+    assert_eq!(store.load_recovery(header.id).unwrap(), recovered);
 }
 
 #[test]

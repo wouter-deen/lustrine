@@ -8,6 +8,8 @@ Phase 3 provides one native GPUI Kit code editor with line numbers. It shows the
 
 The single portable `.lus` schema v2 continues. Existing semantic content projects into the LaTeX view without rewriting until that source is edited; edits use existing RawLatex blocks and section titles remain escaped, preserving untouched projects. Preview and export continue to operate on the whole document and retain trust prompts. Existing `.lustrine` paths, recovery, and SQLite behavior remain supported. Advanced equation workflows, templates, view modes, and human-readable diagnostics remain at the v0.3.0 gate. Use the [v0.2.0 review walkthrough](development.md#v020-review-walkthrough) and [development checks](development.md#checks); actual verification belongs in [Status](status.md).
 
+The operator also approved the **Package Store** and document package settings as a scoped follow-up. This adds the third sidebar tab, discovery/install through the selected TeX Live distribution, and visual settings for a curated set of packages. It does not open the rest of the v0.3.0 gate. See the [Package Store walkthrough](development.md#package-store-walkthrough).
+
 ### v0.2.0 exit criteria
 
 - One native GPUI Kit code editor with line numbers shows only the selected section's immediate body as LaTeX; root selection shows leading content before the first section.

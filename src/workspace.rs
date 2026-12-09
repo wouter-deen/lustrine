@@ -5,6 +5,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 mod latex_catalog;
 mod latex_completion;
 mod latex_symbols;
+mod package_backend;
+mod packages;
 mod projects;
 mod sections;
 mod sidebar;
@@ -62,6 +64,7 @@ pub(crate) struct Workspace {
     metadata: Option<(Entity<TextareaState>, Subscription)>,
     writing: WritingState,
     sections: SectionTree,
+    packages: packages::Packages,
     trusted: bool,
     trust_pending: bool,
     sidebar_open: bool,
@@ -156,6 +159,7 @@ impl Workspace {
             metadata: None,
             writing,
             sections,
+            packages: packages::Packages::new(window, cx),
             trusted: true,
             trust_pending: false,
             sidebar_open: true,
@@ -279,6 +283,7 @@ impl Workspace {
         self.trusted = false;
         self.trust_pending = false;
         self.history = History::new(document);
+        self.package_document_replaced(cx);
         self.sections = SectionTree::new(self.history.document(), window, cx);
         self.writing = WritingState::new(
             self.history.document(),
@@ -901,6 +906,7 @@ impl Render for Workspace {
                         ),
                     ),
             )
+            .children(self.package_warning(cx))
             .child(
                 StatusBar::new()
                     .left(self.projects.status(self.history.document()))

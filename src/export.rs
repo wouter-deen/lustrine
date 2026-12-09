@@ -148,6 +148,10 @@ fn publish(
     })
 }
 
+pub(crate) fn tex_binary() -> Result<PathBuf, String> {
+    Tex::load().map(|tex| tex.binary)
+}
+
 struct Tex {
     binary: PathBuf,
     path: OsString,
@@ -528,6 +532,36 @@ mod tests {
         });
         assert!(error.contains("compilation exceeded"), "{error}");
         assert!(!error.contains("did not shut down"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires TeX Live with the new-project default packages, xcolor, and microtype"]
+    fn real_lualatex_managed_packages() {
+        use crate::document::{BlockKind, Document};
+
+        let mut document = Document::new();
+        document.packages.get_mut("hyperref").unwrap().extend([
+            ("urlcolor".into(), "cyan".into()),
+            ("bookmarksdepth".into(), "2".into()),
+        ]);
+        document.packages.insert(
+            "xcolor".into(),
+            [("dvipsnames".into(), "true".into())].into(),
+        );
+        document.packages.insert(
+            "microtype".into(),
+            [("expansion".into(), "false".into())].into(),
+        );
+        document.blocks[0].kind = BlockKind::RawLatex;
+        document.blocks[0].text =
+            r"\textcolor{RoyalBlue}{Managed color.} \href{https://example.com}{Web link.}".into();
+        let source = document.generate().source;
+        assert!(source.find("{xcolor}").unwrap() < source.find("{hyperref}").unwrap());
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("packages.pdf");
+        pdf(&source, &dest, false).unwrap();
+        assert!(fs::read(dest).unwrap().starts_with(b"%PDF-"));
     }
 
     #[cfg(unix)]

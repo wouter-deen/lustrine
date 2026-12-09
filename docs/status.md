@@ -2,6 +2,26 @@
 
 **Phase 3 / v0.2.0 is ready for operator review.** This is a working-tree build based on `825a736`, not a new commit or tag. Launch with `cargo run --locked` and follow the [v0.2.0 review walkthrough](development.md#v020-review-walkthrough). The v0.3.0 gate remains closed.
 
+## New-project packages and dialog motion
+
+- New blank projects manage `amsmath`, `biblatex` with `sorting=none`, `graphicx`, and `hyperref` with `colorlinks=true,allcolors=blue`. Existing projects keep their package settings. Managed and content-required `amsmath` loads precede `unicode-math`; BibLaTeX and Hyperref options can be changed in Settings. Package configuration dialogs no longer animate in or out.
+- On Apple Silicon macOS, formatting, `git diff --check`, strict Clippy, editor diagnostics, the locked build, **160 standard tests**, **13 opt-in TeX/preview/export tests**, and the installed completion catalog test passed. The real preview and PDF export tests loaded the new defaults. An initial standard run hit a project-history UI timing assertion that passed on rerun. An eight-second launch smoke test initialized isolated SQLite state. No manual visual walkthrough or other platform check was run.
+
+## Package Store search and older TeX Live releases
+
+- The store opens with a search field. Typing loads the catalog and filters results by name or description; Return retries or refreshes. If the configured mirror is for a newer release, Lustrine looks up the installed release’s verified historic archive without changing the saved mirror. The install confirmation identifies the archive when used, and installation stays tied to the same TeX tree and repository source.
+- On Apple Silicon macOS, the catalog test passed with the default TeX Live 2022 install (**7,871 archive entries**) and with TeX Live 2026 (**8,330 entries** from the configured repository). Formatting, `git diff --check`, strict Clippy, editor diagnostics, the locked build, **159 standard tests**, **13 opt-in TeX/preview/export tests**, and the installed completion catalog test passed. Headless GPUI covered search and retry; the install command was tested with a fixture. An eight-second launch smoke test initialized isolated SQLite state. No live package install, manual visual walkthrough, or other platform check was run.
+
+## Package names and configuration dialog
+
+- Settings displays package names without `.sty` suffixes, including **Hyperref**. **Configure…** opens a Kit dialog instead of expanding the list row. Changes remain immediate and undoable. Search still accepts a `.sty` filename.
+- On Apple Silicon macOS, formatting, `git diff --check`, strict Clippy, editor diagnostics, the locked build, **158 standard tests**, **13 opt-in TeX/preview/export tests**, and the installed completion catalog test passed. The headless GPUI test exercised opening the dialog, editing an option, and closing with **Done**. An eight-second launch smoke test initialized isolated SQLite state. No manual visual walkthrough or other platform check was run.
+
+## Package Store and document package settings
+
+- The third rail tab browses and installs from the selected TeX Live repository after confirmation. Settings lists locally discoverable `.sty` files, manages per-document packages, and provides visual options for `xcolor`, `microtype`, and `hyperref`. Managed settings are undoable, persist in project and recovery files, and drive preview and export. The app warns about missing packages and suspends conflicting managed loads without rewriting the custom preamble.
+- On Apple Silicon macOS, formatting, `git diff --check`, strict Clippy, editor diagnostics, the locked build, **157 standard tests**, **13 opt-in TeX/preview/export tests**, and the installed completion catalog test passed. The verified network catalog test passed with TeX Live 2026. The default TeX Live 2022 install detected a release mismatch against the current mirror. Install confirmation/cancellation and a test package-manager command were covered without modifying the host's read-only TeX trees. No live install, manual visual walkthrough, or other platform check was run. An eight-second launch smoke test initialized isolated SQLite state.
+
 ## Full-width outline and background menu
 
 - Outline rows fill the sidebar and start flush at the top. The Add button remains in its padded footer. Right-clicking empty outline space offers **Add section**, which adds a top-level section regardless of the current selection. Row menus still target the clicked row.

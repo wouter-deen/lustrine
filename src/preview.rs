@@ -456,6 +456,51 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires rtex 0.0.9 and TeX Live with the new-project default packages and xcolor"]
+    async fn real_pipeline_applies_managed_package_preamble_changes() {
+        use crate::document::{BlockKind, Document};
+
+        let mut document = Document::new();
+        document.blocks[0].kind = BlockKind::RawLatex;
+        document.blocks[0].text =
+            r"\ifcsname color@RoyalBlue\endcsname Managed package enabled.\else Default layout.\fi"
+                .into();
+        let (source, input) = watch::channel(Source {
+            revision: 1,
+            text: document.generate().source,
+        });
+        let (output, mut rx) = mpsc::channel(8);
+        let worker = tokio::spawn(run(input, output));
+        let laid_out = |frame: &Frame| {
+            matches!(
+                frame.timing,
+                Timing::Layout {
+                    converged: true,
+                    ..
+                }
+            )
+        };
+        let before = frame(&mut rx, laid_out).await;
+        document.packages.insert(
+            "xcolor".into(),
+            [("dvipsnames".into(), "true".into())].into(),
+        );
+        source.send_replace(Source {
+            revision: 2,
+            text: document.generate().source,
+        });
+        let after = frame(&mut rx, |frame| frame.revision == 2 && laid_out(frame)).await;
+        let (Drawing::Native(original), Drawing::Native(updated)) =
+            (&before.pages[0].drawing, &after.pages[0].drawing)
+        else {
+            panic!("expected a native frame before and after the edit");
+        };
+        assert!(!Arc::ptr_eq(original, updated));
+        drop(source);
+        worker.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     #[ignore = "requires rtex 0.0.9 and provisioned TeX Live"]
     async fn real_pipeline_replaces_a_live_row_and_reuses_the_other_page() {
         let sample = include_str!("../fixtures/realtime.tex");
