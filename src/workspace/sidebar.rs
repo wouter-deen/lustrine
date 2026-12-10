@@ -102,7 +102,7 @@ impl Workspace {
             .flex_col()
             .bg(cx.theme().sidebar);
         match self.sidebar_panel {
-            SidebarPanel::Outline if self.history.document().latex_project.is_some() => pane.child(
+            SidebarPanel::Outline if self.history.document().latex_project.as_ref().is_some_and(|bundle| bundle.footer().is_none()) => pane.child(
                 div().p_3().flex().flex_col().gap_2()
                     .child(Label::new("Imported LaTeX project"))
                     .child(Label::new("Edit the entry file directly. Companion files are kept unchanged. Set layout and packages in the LaTeX source.")),

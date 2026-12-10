@@ -11,7 +11,11 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use uuid::Uuid;
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+mod graphics;
+mod outline;
 
 use crate::document::{Block, BlockKind, Document, MAX_SOURCE_BYTES, latex_entry};
 
@@ -26,6 +30,8 @@ const MAX_DEPTH: usize = 32;
 pub(crate) struct Bundle {
     main: String,
     files: BTreeMap<String, Contents>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outline: Option<outline::Outline>,
 }
 
 #[derive(Deserialize)]
@@ -33,13 +39,15 @@ pub(crate) struct Bundle {
 struct BundleData {
     main: String,
     files: BTreeMap<String, Contents>,
+    #[serde(default)]
+    outline: Option<outline::Outline>,
 }
 
 impl TryFrom<BundleData> for Bundle {
     type Error = String;
 
     fn try_from(data: BundleData) -> Result<Self, String> {
-        Self::new(data.main, data.files)
+        Self::new(data.main, data.files, data.outline)
     }
 }
 
@@ -68,7 +76,11 @@ impl<'de> Deserialize<'de> for Contents {
 }
 
 impl Bundle {
-    fn new(main: String, files: BTreeMap<String, Contents>) -> Result<Self, String> {
+    fn new(
+        main: String,
+        files: BTreeMap<String, Contents>,
+        outline: Option<outline::Outline>,
+    ) -> Result<Self, String> {
         if !is_tex_path(&main) {
             return Err("The LaTeX entry point must be a .tex file.".into());
         }
@@ -85,11 +97,35 @@ impl Bundle {
         for path in files.keys() {
             register_path(path, &mut paths)?;
         }
-        Ok(Self { main, files })
+        if let Some(outline) = &outline
+            && (outline.headings.len() > crate::document::MAX_BLOCKS
+                || outline.footer.len()
+                    + outline
+                        .headings
+                        .values()
+                        .map(|heading| heading.options.len() + heading.title.len())
+                        .sum::<usize>()
+                    > MAX_SOURCE_BYTES)
+        {
+            return Err("The imported section metadata exceeds the LaTeX source limit.".into());
+        }
+        Ok(Self {
+            main,
+            files,
+            outline,
+        })
     }
 
     pub(crate) fn main(&self) -> &str {
         &self.main
+    }
+
+    pub(crate) fn footer(&self) -> Option<&str> {
+        self.outline.as_ref().map(|outline| outline.footer.as_str())
+    }
+
+    pub(crate) fn heading(&self, id: Uuid) -> Option<&outline::Heading> {
+        self.outline.as_ref()?.headings.get(&id)
     }
 
     pub(crate) fn stage(&self, root: &Path, source: &str) -> io::Result<()> {
@@ -156,14 +192,22 @@ pub(crate) fn import(path: &Path) -> Result<Document, String> {
         .or_else(|| Path::new(&main).file_stem().and_then(|stem| stem.to_str()))
         .unwrap_or("Imported project")
         .to_owned();
-    let bundle = Arc::new(Bundle::new(main, files)?);
+    let (blocks, outline) = if let Some((blocks, outline)) = outline::project(&source, &files) {
+        (blocks, Some(outline))
+    } else {
+        (
+            vec![Block {
+                text: source,
+                ..Block::new(BlockKind::RawLatex)
+            }],
+            None,
+        )
+    };
+    let bundle = Arc::new(Bundle::new(main, files, outline)?);
     let mut document = Document::new();
     document.title = title;
     document.packages.clear();
-    document.blocks = vec![Block {
-        text: source,
-        ..Block::new(BlockKind::RawLatex)
-    }];
+    document.blocks = blocks;
     document.latex_project = Some(bundle);
     document.validate()?;
     Ok(document)
@@ -428,6 +472,108 @@ mod tests {
             zip.write_all(bytes).unwrap();
         }
         zip.finish().unwrap();
+    }
+
+    #[test]
+    fn projects_active_inputs_and_heading_syntax_into_native_sections() {
+        let input = tempfile::tempdir().unwrap();
+        let archive = input.path().join("Project.zip");
+        let main = br"\documentclass{article}
+\input{preamble}
+\begin{document}
+\input{titlepage}
+\input{Sections/first}
+\input{Sections/second.tex}
+\section*{Afterword}
+Last text.
+\printbibliography[]
+\end{document}";
+        let first = br"\section[Short]{Long \& {styled}}
+Parent text.
+\begin{verbatim}
+\section{False heading}
+\end{verbatim}
+\input{Sections/child}
+";
+        let child = br"\subsection{Nested}
+Nested text.
+\subsubsection{Deep}
+Deep text.";
+        write_zip(
+            &archive,
+            &[
+                ("main.tex", main),
+                ("preamble.tex", br"\usepackage{biblatex}"),
+                ("titlepage.tex", b"Title material."),
+                ("Sections/first.tex", first),
+                ("Sections/child.tex", child),
+                ("Sections/second.tex", b"\\section{Second}\nSecond text."),
+                ("Sections/unused.tex", br"\section{Unused duplicate}"),
+            ],
+        );
+        let mut document = import(&archive).unwrap();
+        let headings: Vec<_> = document
+            .blocks
+            .iter()
+            .filter(|b| {
+                matches!(
+                    b.kind,
+                    BlockKind::Heading | BlockKind::Subheading | BlockKind::Subsubheading
+                )
+            })
+            .map(|b| (b.id, b.kind, b.text.clone()))
+            .collect();
+        assert_eq!(
+            headings
+                .iter()
+                .map(|(_, kind, text)| (*kind, text.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (BlockKind::Heading, "Long & {styled}"),
+                (BlockKind::Subheading, "Nested"),
+                (BlockKind::Subsubheading, "Deep"),
+                (BlockKind::Heading, "Second"),
+                (BlockKind::Heading, "Afterword"),
+            ]
+        );
+        assert!(
+            document
+                .section_source(None)
+                .unwrap()
+                .contains(r"\input{titlepage}")
+        );
+        let parent = document.section_source(Some(headings[0].0)).unwrap();
+        assert!(parent.contains("Parent text."));
+        assert!(parent.contains("False heading"));
+        assert!(!parent.contains("Nested text."));
+        let generated = document.generate().source;
+        assert!(generated.contains(r"\section[Short]{Long \& {styled}}"));
+        assert!(generated.contains(r"\section*{Afterword}"));
+        assert!(!generated.contains(r"\input{Sections/"));
+        assert!(!generated.contains("Unused duplicate"));
+        assert!(
+            !document
+                .section_source(Some(headings[4].0))
+                .unwrap()
+                .contains("printbibliography")
+        );
+        assert!(
+            document.replace_section_source(Some(headings[1].0), "\nChanged nested text.\n".into())
+        );
+        document
+            .blocks
+            .iter_mut()
+            .find(|block| block.id == headings[0].0)
+            .unwrap()
+            .text = "Renamed & safe".into();
+        let path = input.path().join("Saved.lus");
+        storage::save_project(&path, &document, false).unwrap();
+        let reopened = storage::load_project(&path).unwrap();
+        assert_eq!(reopened, document);
+        let edited = reopened.generate().source;
+        assert!(edited.contains(r"\section[Short]{Renamed \& safe}"));
+        assert!(edited.contains("Changed nested text."));
+        assert!(edited.ends_with("\\printbibliography[]\n\\end{document}"));
     }
 
     #[test]

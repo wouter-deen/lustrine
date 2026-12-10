@@ -40,9 +40,9 @@ pub(crate) fn latex_zip(source: &str, bundle: &Bundle, path: &Path) -> Result<()
     publish(path, false, |output| bundle.write_zip(output, source))
 }
 
-/// Compile only source the caller has marked as trusted. Shell escape is disabled, but LuaLaTeX
-/// is not sandboxed and can still access files as the current user. As with [`latex`], leave
-/// `replace` false unless replacement of this exact path was confirmed.
+/// Compile only source the caller has marked as trusted. Shell escape is disabled, but neither
+/// LuaLaTeX nor Biber is sandboxed. As with [`latex`], leave `replace` false unless replacement
+/// of this exact path was confirmed.
 pub(crate) fn pdf(
     source: &str,
     bundle: Option<&Bundle>,
@@ -75,8 +75,17 @@ pub(crate) fn pdf(
     let (project, main, output) = if let Some(bundle) = bundle {
         let project = root.join("project");
         let output = root.join("output");
+        let prefix = bundle.graphics_preamble();
+        let source = if prefix.is_empty() {
+            std::borrow::Cow::Borrowed(source)
+        } else {
+            std::borrow::Cow::Owned(format!(
+                "{prefix}{}",
+                source.strip_prefix('\u{feff}').unwrap_or(source)
+            ))
+        };
         fs::create_dir(&project)
-            .and_then(|()| bundle.stage(&project, source))
+            .and_then(|()| bundle.stage(&project, &source))
             .and_then(|()| bundle.stage_output_dirs(&output))
             .map_err(|error| {
                 format!("Cannot prepare the imported project for PDF export: {error}")
@@ -97,8 +106,13 @@ pub(crate) fn pdf(
     let compiled = output.join(main_file).with_extension("pdf");
     let entry = Path::new(".").join(main);
     runtime.block_on(async {
+        if let Some(bundle) = bundle {
+            bundle.prepare_graphics(&project).await?;
+        }
         let deadline = Instant::now() + COMPILE_TIMEOUT;
-        for pass in 1..=PASSES {
+        let mut passes = PASSES;
+        let mut pass = 1;
+        while pass <= passes {
             if pass > 1 {
                 // Keep reference data, but do not mistake a PDF from an earlier pass for new output.
                 match fs::remove_file(&compiled) {
@@ -111,12 +125,27 @@ pub(crate) fn pdf(
                     }
                 }
             }
-            compile_pass(
+            run_tool(
                 &mut tex.command(&root, &project, &output, entry.as_os_str()),
-                pass,
+                &format!("LuaLaTeX pass {pass}/{passes}"),
                 deadline,
             )
             .await?;
+            if pass == 1 && bundle.is_some() {
+                // The separate, initially empty output directory excludes archived .bcf files.
+                let control = compiled.with_extension("bcf");
+                if has_local_bibliography(&control, &project)? {
+                    run_tool(
+                        &mut tex.biber_command(&root, &project, &output, &control)?,
+                        "Biber",
+                        deadline,
+                    )
+                    .await?;
+                    // Read the new .bbl, then resolve references produced while reading it.
+                    passes += 1;
+                }
+            }
+            pass += 1;
         }
         Ok(())
     })?;
@@ -129,6 +158,83 @@ pub(crate) fn pdf(
         }
         Ok(())
     })
+}
+
+fn has_local_bibliography(control: &Path, project: &Path) -> Result<bool, String> {
+    let read_error = |e| {
+        format!(
+            "Cannot read the Biber control file {}: {e}",
+            control.display()
+        )
+    };
+    let metadata = match control.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(read_error(e)),
+    };
+    if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
+        return Err("The Biber control file must be a regular file no larger than 32 MiB.".into());
+    }
+    let mut xml = String::new();
+    File::open(control)
+        .map_err(read_error)?
+        .take(MAX_FILE_BYTES + 1)
+        .read_to_string(&mut xml)
+        .map_err(read_error)?;
+    if xml.len() as u64 > MAX_FILE_BYTES || xml.contains("<!DOCTYPE") {
+        return Err("Unsupported Biber control file (oversized or contains a DTD).".into());
+    }
+
+    // Biber can fetch remote data itself. Accept only the standard biblatex records for
+    // plain, bundled BibTeX files; this is not a general XML parser or an untrusted-source sandbox.
+    let unsupported = || {
+        "PDF export with Biber requires local, bundled BibTeX files named by plain relative paths (no URLs or globs).".to_owned()
+    };
+    let mut found = false;
+    for (index, _) in xml.match_indices('<') {
+        let tag = &xml[index + 1..];
+        let name = tag
+            .split(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '/'))
+            .next()
+            .unwrap_or_default();
+        if name.rsplit(':').next() != Some("datasource") {
+            continue;
+        }
+        let (header, rest) = tag.split_once('>').ok_or_else(unsupported)?;
+        let attrs = header
+            .strip_prefix(r#"bcf:datasource type="file" datatype="bibtex""#)
+            .ok_or_else(unsupported)?;
+        if !attrs.split_ascii_whitespace().all(|attr| {
+            attr == r#"glob="false""#
+                || attr
+                    .strip_prefix("encoding=\"")
+                    .and_then(|value| value.strip_suffix('"'))
+                    .is_some_and(|value| {
+                        value
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                    })
+        }) {
+            return Err(unsupported());
+        }
+        let (source, close) = rest.split_once('<').ok_or_else(unsupported)?;
+        if !close.starts_with("/bcf:datasource>") || source.contains([':', '&', '\\', '\0']) {
+            return Err(unsupported());
+        }
+        let path = Path::new(source.trim());
+        if path.is_absolute()
+            || !project
+                .join(path)
+                .canonicalize()
+                .is_ok_and(|resolved| resolved.starts_with(project) && resolved.is_file())
+        {
+            return Err(format!(
+                "Biber bibliography file is not bundled with the imported project: {source:?}."
+            ));
+        }
+        found = true;
+    }
+    Ok(found)
 }
 
 fn check_source(source: &str) -> Result<(), String> {
@@ -245,17 +351,10 @@ impl Tex {
     }
 
     fn command(&self, root: &Path, project: &Path, output: &Path, main: &OsStr) -> Command {
-        let mut command = Command::new("/bin/sh");
+        let mut command = self.limited_command(root, project, output);
         let mut output_arg = OsString::from("-output-directory=");
         output_arg.push(output);
-        // Install a hard per-file limit before exec. The shell sees only fixed code; the binary
-        // path and arguments are separate words. sh implementations use 512- or 1024-byte blocks.
         command
-            .args([
-                "-c",
-                "ulimit -f 32768 || exit 125; exec \"$@\"",
-                "lustrine-export",
-            ])
             .arg(&self.binary)
             .args([
                 "-no-shell-escape",
@@ -265,7 +364,46 @@ impl Tex {
                 "-output-format=pdf",
             ])
             .arg(output_arg)
-            .arg(main)
+            .arg(main);
+        command
+    }
+
+    fn biber_command(
+        &self,
+        root: &Path,
+        project: &Path,
+        output: &Path,
+        control: &Path,
+    ) -> Result<Command, String> {
+        let binary = self.binary.with_file_name("biber");
+        if !is_executable(&binary) {
+            return Err(format!(
+                "This imported project requires Biber, but {} is not executable. Install Biber in the selected TeX Live distribution.",
+                binary.display()
+            ));
+        }
+        let mut command = self.limited_command(root, project, output);
+        // Biber finds the .bcf in the output directory and data files relative to the project.
+        // Pass a basename: older Biber versions prepend the output directory to its log path.
+        command
+            .arg(binary)
+            .args(["--noconf", "--output-directory"])
+            .arg(output)
+            .arg("--")
+            .arg(control.file_name().expect("generated control filename"));
+        Ok(command)
+    }
+
+    fn limited_command(&self, root: &Path, project: &Path, output: &Path) -> Command {
+        let mut command = Command::new("/bin/sh");
+        // Install a hard per-file limit before exec. The shell sees only fixed code; the binary
+        // path and arguments are separate words. sh implementations use 512- or 1024-byte blocks.
+        command
+            .args([
+                "-c",
+                "ulimit -f 32768 || exit 125; exec \"$@\"",
+                "lustrine-export",
+            ])
             .current_dir(project)
             .env_clear()
             .env("PATH", &self.path)
@@ -290,11 +428,15 @@ impl Tex {
     }
 }
 
-async fn compile_pass(command: &mut Command, pass: usize, deadline: Instant) -> Result<(), String> {
-    let (mut child, group) = spawn_grouped(command)
-        .map_err(|e| format!("Cannot launch LuaLaTeX for PDF export: {e}"))?;
-    let stdout = child.stdout.take().expect("LuaLaTeX stdout is piped");
-    let stderr = child.stderr.take().expect("LuaLaTeX stderr is piped");
+async fn run_tool(command: &mut Command, step: &str, deadline: Instant) -> Result<(), String> {
+    let failure = |error| format!("PDF export failed on {step}: {error}");
+    if Instant::now() >= deadline {
+        return Err(failure(timeout_message()));
+    }
+    let (mut child, group) =
+        spawn_grouped(command).map_err(|e| failure(format!("Cannot launch process: {e}")))?;
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let stderr = child.stderr.take().expect("stderr is piped");
     let mut out_tail = Vec::new();
     let mut err_tail = Vec::new();
     let result = timeout_at(deadline, async {
@@ -303,7 +445,7 @@ async fn compile_pass(command: &mut Command, pass: usize, deadline: Instant) -> 
                 child
                     .wait()
                     .await
-                    .map_err(|e| format!("Cannot wait for LuaLaTeX: {e}"))
+                    .map_err(|e| format!("Cannot wait for process: {e}"))
             },
             read_console(stdout, "stdout", &mut out_tail),
             read_console(stderr, "stderr", &mut err_tail),
@@ -313,21 +455,16 @@ async fn compile_pass(command: &mut Command, pass: usize, deadline: Instant) -> 
         } else if status.code() == Some(125) {
             Err("Cannot set the temporary TeX file size limit.".into())
         } else {
-            Err(format!("LuaLaTeX exited with {status}."))
+            Err(format!("Process exited with {status}."))
         }
     })
     .await
-    .unwrap_or_else(|_| {
-        Err(format!(
-            "PDF compilation exceeded {} seconds across both passes.",
-            COMPILE_TIMEOUT.as_secs()
-        ))
-    });
+    .unwrap_or_else(|_| Err(timeout_message()));
     // Kill the entire Unix process group, including on early stream errors and timeout.
     drop(group);
     if let Err(error) = result {
         let _ = child.start_kill();
-        let mut error = format!("PDF export failed on LuaLaTeX pass {pass}/{PASSES}: {error}");
+        let mut error = failure(error);
         for tail in [&out_tail, &err_tail] {
             let message = String::from_utf8_lossy(tail);
             if !message.trim().is_empty() {
@@ -336,11 +473,18 @@ async fn compile_pass(command: &mut Command, pass: usize, deadline: Instant) -> 
             }
         }
         if !matches!(timeout(REAP_TIMEOUT, child.wait()).await, Ok(Ok(_))) {
-            error.push_str("\nLuaLaTeX did not shut down cleanly.");
+            error.push_str("\nThe process did not shut down cleanly.");
         }
         return Err(error);
     }
     Ok(())
+}
+
+fn timeout_message() -> String {
+    format!(
+        "PDF compilation exceeded {} seconds across all steps.",
+        COMPILE_TIMEOUT.as_secs()
+    )
 }
 
 async fn read_console(
@@ -354,7 +498,7 @@ async fn read_console(
         let n = input
             .read(&mut buffer)
             .await
-            .map_err(|e| format!("Cannot read LuaLaTeX {name}: {e}"))?;
+            .map_err(|e| format!("Cannot read {name}: {e}"))?;
         if n == 0 {
             return Ok(());
         }
@@ -364,7 +508,7 @@ async fn read_console(
         total += n;
         if total > MAX_CONSOLE_BYTES {
             return Err(format!(
-                "LuaLaTeX {name} exceeded the {MAX_CONSOLE_BYTES}-byte limit."
+                "{name} exceeded the {MAX_CONSOLE_BYTES}-byte limit."
             ));
         }
     }
@@ -534,14 +678,14 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            compile_pass(
+            run_tool(
                 &mut tex.command(
                     temp.path(),
                     temp.path(),
                     temp.path(),
                     OsStr::new("main.tex"),
                 ),
-                1,
+                "LuaLaTeX pass 1/2",
                 Instant::now() + COMPILE_TIMEOUT,
             )
             .await
@@ -565,12 +709,101 @@ mod tests {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         let error = runtime.block_on(async {
-            compile_pass(&mut cmd, 1, Instant::now() + Duration::from_millis(100))
-                .await
-                .unwrap_err()
+            run_tool(
+                &mut cmd,
+                "Biber",
+                Instant::now() + Duration::from_millis(100),
+            )
+            .await
+            .unwrap_err()
         });
-        assert!(error.contains("compilation exceeded"), "{error}");
+        assert!(error.contains("Biber: PDF compilation exceeded"), "{error}");
         assert!(!error.contains("did not shut down"), "{error}");
+    }
+
+    #[test]
+    fn biber_control_requires_bundled_local_datasources() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().canonicalize().unwrap().join("project");
+        fs::create_dir_all(project.join("refs")).unwrap();
+        fs::write(project.join("refs/references.bib"), "").unwrap();
+        fs::write(temp.path().join("external.bib"), "").unwrap();
+        let control = temp.path().join("paper.bcf");
+        let write_control = |body: &str| {
+            fs::write(&control, format!("<bcf:bibdata>{body}</bcf:bibdata>")).unwrap();
+        };
+        let datasource = |name| {
+            format!(r#"<bcf:datasource type="file" datatype="bibtex">{name}</bcf:datasource>"#)
+        };
+
+        assert!(!has_local_bibliography(&control, &project).unwrap());
+        write_control("");
+        assert!(!has_local_bibliography(&control, &project).unwrap());
+        write_control(&datasource("refs/references.bib"));
+        assert!(has_local_bibliography(&control, &project).unwrap());
+        for name in [
+            "https://example.invalid/references.bib",
+            "http&#58;//example.invalid/refs.bib",
+            "../external.bib",
+            "missing.bib",
+        ] {
+            write_control(&format!(
+                "{}{}",
+                datasource("refs/references.bib"),
+                datasource(name)
+            ));
+            let error = has_local_bibliography(&control, &project).unwrap_err();
+            assert!(error.contains("Biber"), "{name}: {error}");
+        }
+        write_control(
+            r#"<bcf:datasource type="file" datatype="bibtex" glob="true">refs/*.bib</bcf:datasource>"#,
+        );
+        assert!(has_local_bibliography(&control, &project).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires TeX Live with compatible LuaLaTeX, biblatex, and Biber"]
+    fn real_biber_export_resolves_an_imported_bibliography() {
+        let input = tempfile::tempdir().unwrap();
+        let source = r#"\documentclass{article}
+\usepackage[backend=biber]{biblatex}
+\addbibresource{refs/references.bib}
+\AtEveryBibitem{\label{bib:fixture}}
+\begin{document}
+\pdfvariable compresslevel=0\relax
+A citation \cite{fixture}.
+\printbibliography
+\ifcsname r@bib:fixture\endcsname
+  \pdfextension literal direct {/LustrineBibliographyResolved BMC EMC}
+\fi
+\end{document}"#;
+        fs::create_dir(input.path().join("paper")).unwrap();
+        fs::create_dir(input.path().join("refs")).unwrap();
+        fs::write(input.path().join("paper/report.tex"), source).unwrap();
+        fs::write(
+            input.path().join("refs/references.bib"),
+            "@book{fixture, author={Ada Author}, title={Local Reference}, year={2026}}",
+        )
+        .unwrap();
+        let document = crate::latex_project::import(input.path()).unwrap();
+        drop(input);
+
+        let dest = tempfile::tempdir().unwrap();
+        let path = dest.path().join("bibliography.pdf");
+        pdf(
+            &document.generate().source,
+            document.latex_project.as_deref(),
+            &path,
+            false,
+        )
+        .unwrap();
+        let result = fs::read(path).unwrap();
+        let marker = b"/LustrineBibliographyResolved BMC EMC";
+        assert!(
+            result.windows(marker.len()).any(|bytes| bytes == marker),
+            "a bibliography entry and its post-Biber reference should both be resolved"
+        );
     }
 
     #[cfg(unix)]

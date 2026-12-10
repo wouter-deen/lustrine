@@ -78,9 +78,13 @@ pub(crate) async fn run_live(
     bundle: Option<&Bundle>,
 ) -> Result<(), String> {
     let mut stop_updates = updates.clone();
+    let graphics_preamble = bundle.map_or("", Bundle::graphics_preamble);
     let (initial_revision, initial_text) = {
         let source = updates.borrow_and_update();
-        (source.revision, guarded_source(&source.text))
+        (
+            source.revision,
+            guarded_source(&source.text, graphics_preamble),
+        )
     };
     let mut failure_revision = initial_revision;
     // The group must be killed before its temporary project is removed, including on cancellation.
@@ -93,6 +97,9 @@ pub(crate) async fn run_live(
         result = async {
             emit(&events, status(initial_revision, "Starting rtex…".into())).await?;
             let project = project.insert(TempProject::prepare_guarded(initial_text?, bundle)?);
+            if let Some(bundle) = bundle {
+                bundle.prepare_graphics(&project.project).await?;
+            }
             let (child, group) = project.start().await?;
             let (child, _) = server.insert((child, group));
             let mut wire = Wire::new(
@@ -101,8 +108,10 @@ pub(crate) async fn run_live(
                 &project.root,
                 &project.project,
             );
+            wire.use_layout_pdf = bundle.is_some();
             let mut dialogue = Dialogue::new(initial_revision, &events);
             dialogue.main = &project.main;
+            dialogue.graphics_preamble = graphics_preamble;
             let result = dialogue.run(&mut wire, &mut updates, &mut failure_revision).await;
             child.stdin = Some(wire.writer);
             result
@@ -145,6 +154,7 @@ fn status(revision: u64, message: String) -> LiveEvent {
 struct Dialogue<'a> {
     events: &'a mpsc::Sender<LiveEvent>,
     main: &'a str,
+    graphics_preamble: &'a str,
     revisions: BTreeMap<u64, u64>,
     server_revision: u64,
     last_client_update: u64,
@@ -162,6 +172,7 @@ impl<'a> Dialogue<'a> {
         Self {
             events,
             main: "main.tex",
+            graphics_preamble: "",
             revisions: BTreeMap::from([(1, revision)]),
             server_revision: 1,
             last_client_update: revision,
@@ -192,7 +203,7 @@ impl<'a> Dialogue<'a> {
                     if changed.is_err() { return Ok(()); }
                     let (revision, text) = {
                         let source = updates.borrow_and_update();
-                        (source.revision, guarded_source(&source.text))
+                        (source.revision, guarded_source(&source.text, self.graphics_preamble))
                     };
                     if revision <= self.last_client_update { continue; }
                     self.last_client_update = revision;
@@ -326,9 +337,10 @@ impl<'a> Dialogue<'a> {
                 let diagnostics = std::mem::take(&mut self.background_diagnostics);
                 if !stale && versions.source_revision == self.server_revision {
                     self.waiting_for_context = false;
-                    if !another_pass(&convergence) {
-                        self.layout_deadline = None;
-                    }
+                    // A real pass made progress. Large projects can need several passes and a
+                    // bibliography run; bound the wait for the next pass, not their combined time.
+                    self.layout_deadline =
+                        another_pass(&convergence).then(|| Instant::now() + SESSION_TIMEOUT);
                 }
                 let (pdf, pdf_problem) = match wire_event.pdf {
                     Some(Ok(pdf)) => (Some(pdf), None),
@@ -577,6 +589,7 @@ struct Wire<'a, R, W> {
     frame_deadline: Option<Instant>,
     root: &'a Path,
     project: &'a Path,
+    use_layout_pdf: bool,
 }
 
 impl<'a, R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Wire<'a, R, W> {
@@ -588,6 +601,7 @@ impl<'a, R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Wire<'a, R, W> {
             frame_deadline: None,
             root,
             project,
+            use_layout_pdf: false,
         }
     }
 
@@ -635,6 +649,22 @@ impl<'a, R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Wire<'a, R, W> {
                         // rtex only keeps the file for a few passes. Copy even if the command
                         // reply that maps this event to a client revision has not arrived yet.
                         Some(snapshot_pdf(self.root, self.project, Path::new(path)))
+                    }
+                    Event::LayoutUpdate {
+                        versions,
+                        compile: CompileStatus::Ok,
+                        convergence: Convergence::Converged,
+                        pages_total,
+                        ..
+                    } if self.use_layout_pdf && *pages_total > 0 => {
+                        // rtex 0.0.9 writes a versioned PDF even if it considers every
+                        // display list native. Lustrine can still need that same snapshot
+                        // for imported graphics or fonts its renderer doesn't handle.
+                        let path = self
+                            .root
+                            .join("build/bg")
+                            .join(format!("layout-{}.pdf", versions.layout_version));
+                        snapshot_pdf(self.root, self.project, &path).ok().map(Ok)
                     }
                     _ => None,
                 };

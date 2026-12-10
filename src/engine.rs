@@ -82,7 +82,11 @@ pub(crate) async fn fallback_pdf(
     source: &str,
     bundle: Option<&Bundle>,
 ) -> Result<std::sync::Arc<[u8]>, String> {
-    let project = TempProject::prepare_guarded(guarded_source(source)?, bundle)?;
+    let prefix = bundle.map_or("", Bundle::graphics_preamble);
+    let project = TempProject::prepare_guarded(guarded_source(source, prefix)?, bundle)?;
+    if let Some(bundle) = bundle {
+        bundle.prepare_graphics(&project.project).await?;
+    }
     check_version(project.config.command(&project.root, &project.project)).await?;
     let output = project.root.join("preview.pdf");
     let mut command = project.config.command(&project.root, &project.project);
@@ -118,7 +122,7 @@ pub(crate) async fn fallback_pdf(
     live::snapshot_pdf(&project.root, &project.project, &output)
 }
 
-fn guarded_source(source: &str) -> Result<String, String> {
+fn guarded_source(source: &str, graphics_preamble: &str) -> Result<String, String> {
     if source.len() > MAX_SOURCE_BYTES {
         return Err(format!(
             "TeX source exceeds the {MAX_SOURCE_BYTES}-byte limit."
@@ -126,6 +130,7 @@ fn guarded_source(source: &str) -> Result<String, String> {
     }
     Ok([
         PAGE_ORIGIN_GUARD,
+        graphics_preamble,
         source.strip_prefix('\u{feff}').unwrap_or(source),
     ]
     .concat())
@@ -142,7 +147,7 @@ struct TempProject {
 impl TempProject {
     #[cfg(test)]
     fn prepare(source: &str) -> Result<Self, String> {
-        Self::prepare_guarded(guarded_source(source)?, None)
+        Self::prepare_guarded(guarded_source(source, "")?, None)
     }
 
     fn prepare_guarded(source: String, bundle: Option<&Bundle>) -> Result<Self, String> {
@@ -193,6 +198,8 @@ impl TempProject {
             .arg("--project")
             .arg(&self.project)
             .arg(format!("--main={}", self.main))
+            .arg("--build")
+            .arg(self.root.join("build"))
             .args([
                 "--pass-timeout-ms",
                 PASS_TIMEOUT_MS,

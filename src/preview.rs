@@ -520,6 +520,92 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires a trusted local AMAS ZIP (LUSTRINE_AMAS_ZIP), rtex, TeX Live/Biber, and Ghostscript"]
+    async fn real_amas_import_previews_and_exports_after_lus_round_trip() {
+        use crate::{document::BlockKind, export, latex_project, storage};
+
+        let path = std::env::var_os("LUSTRINE_AMAS_ZIP")
+            .expect("set LUSTRINE_AMAS_ZIP to the trusted sample archive");
+        let doc = latex_project::import(std::path::Path::new(&path)).unwrap();
+        assert_eq!(
+            doc.blocks
+                .iter()
+                .filter(|block| block.kind == BlockKind::Heading)
+                .map(|block| block.text.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "Introduction",
+                "Related Work",
+                "System Architecture and Design",
+                "Experimental Setup",
+                "Results and Analysis",
+                "Discussion",
+                "Conclusion",
+                "AI statement",
+            ]
+        );
+        assert!(
+            doc.blocks
+                .iter()
+                .any(|block| block.kind == BlockKind::Subsubheading && block.text == "Pathfinding")
+        );
+        let dest = tempfile::tempdir().unwrap();
+        let project = dest.path().join("AMAS.lus");
+        storage::save_checked(&project, &doc, None).unwrap();
+        let doc = storage::load_project(&project).unwrap();
+        let text = doc.generate().source;
+        let (source, input) = watch::channel(Source {
+            revision: 1,
+            text: text.clone(),
+        });
+        let (output, mut rx) = mpsc::channel(8);
+        let bundle = doc.latex_project.clone();
+        let worker =
+            tokio::spawn(async move { run_project(input, output, bundle.as_deref()).await });
+        let laid_out = tokio::time::timeout(Duration::from_secs(120), async {
+            while let Some(update) = rx.recv().await {
+                match update {
+                    Update::Frame(frame) => {
+                        if let Timing::Layout { converged, wall_ms } = frame.timing {
+                            eprintln!(
+                                "AMAS layout: {} pages, {wall_ms} ms, converged={converged}",
+                                frame.pages.len()
+                            );
+                            if converged {
+                                return frame;
+                            }
+                        }
+                    }
+                    Update::Status { message, .. } => eprintln!("{message}"),
+                    _ => (),
+                }
+            }
+            panic!("the AMAS preview stopped before a converged layout");
+        })
+        .await
+        .expect("AMAS preview did not converge within 120 seconds");
+        assert!(laid_out.pages.len() >= 26);
+        for (index, page) in laid_out.pages.iter().enumerate() {
+            if let Drawing::Unavailable(reason) = &page.drawing {
+                panic!("AMAS preview page {} is unavailable: {reason}", index + 1);
+            }
+        }
+        eprintln!("AMAS preview: {} rendered pages", laid_out.pages.len());
+        drop(source);
+        worker.await.unwrap().unwrap();
+
+        let pdf = dest.path().join("AMAS.pdf");
+        tokio::task::spawn_blocking(move || {
+            export::pdf(&text, doc.latex_project.as_deref(), &pdf, false).unwrap();
+            let bytes = std::fs::read(&pdf).unwrap();
+            assert!(bytes.starts_with(b"%PDF-"));
+            eprintln!("AMAS PDF export: {} bytes", bytes.len());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     #[ignore = "requires rtex 0.0.9 and TeX Live"]
     async fn real_pipeline_previews_imported_entry_and_companion_file() {
         let input_dir = tempfile::tempdir().unwrap();

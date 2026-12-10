@@ -80,7 +80,7 @@ cargo run --locked
 The standard test suite covers document, storage, and preview behavior without requiring external TeX tools. With rtex, TeX Live, and Ghostscript configured, run the real-engine opt-in suite:
 
 ```sh
-cargo test --locked -- --ignored --skip real_rtex_typing_pipeline --skip real_rtex_blank_startup --skip installed_tex_catalog --skip real_package_repository_catalog --test-threads=2
+cargo test --locked -- --ignored --skip real_amas_import --skip real_rtex_typing_pipeline --skip real_rtex_blank_startup --skip installed_tex_catalog --skip real_package_repository_catalog --test-threads=2
 ```
 
 This suite covers real rtex rendering and updates, fallback, and the workspace sample. It also checks the preview-independent whole-document `.tex` and PDF export workflow and runs `real_lualatex_export` to check two-pass reference resolution and preservation of an existing PDF when compilation fails. To run just that test on Unix with TeX Live (no rtex or Ghostscript required):
@@ -112,8 +112,13 @@ This is a test plan, not a verification report. Use disposable files and a separ
 ### Importing a LaTeX project
 
 1. Choose **File → Import LaTeX Project…** and select a folder or ZIP. A single wrapping directory in a ZIP is unwrapped. Lustrine looks for a UTF-8 `.tex` file with a literal `\documentclass` or `\begin{document}`. It prefers the shallowest location, then `main.tex`, then a file that starts the document body over one that only declares the class. If the choice is still ambiguous, rename the entry file to `main.tex` or put the intended project in its own folder.
-2. The editor shows the entry file verbatim. Edit the class, preamble, layout, and packages in the source rather than in Document Settings. Other files (including `\input` files, styles, images, and bibliographies) are bundled unchanged, not editable in this view. The build uses the selected project root for relative paths; absolute and external dependencies are not copied. ZIPs can use stored or deflate compression. Links and unsafe paths are rejected; `.git`, `.DS_Store`, and `__MACOSX` are skipped. Imports are bounded to 4,096 entries, a 2 MiB entry source, 24 MiB of companion files, and a 64 MiB input ZIP. The existing live preview limit is 256 KiB for the entry source.
-3. Cancel the preview trust prompt to verify that import and Save require no TeX execution. Choose **Save**, cancel the Save dialog once, then save a new `.lus`. Change a line and Save again; only the `.lus` should change. Move the original folder or ZIP away and reopen the saved copy. On trusted input, confirm preview and PDF export can still resolve relative files. Check that **Export LaTeX…** writes a ZIP with the edited entry and unchanged companions.
+2. Open the **Document outline** to edit literal `\section`, `\subsection`, and `\subsubsection` bodies. Lustrine follows standalone `\input{relative/path}` lines in the document body when the imported fragment contains sections. It preserves heading numbering, optional short titles, and LaTeX markup on unchanged titles. The root shows the entry's preamble and leading source; the trailing bibliography command and document end stay outside movable sections. `\include`, macro-generated headings, and other companion files remain LaTeX source or bundled files. If there are no recognized sections, edit the original entry source directly. Edit layout and packages in LaTeX rather than in Document Settings.
+
+    The build uses the selected project root for relative paths; absolute and external dependencies are not copied. ZIPs can use stored or deflate compression. Links and unsafe paths are rejected; `.git`, `.DS_Store`, and `__MACOSX` are skipped. Imports are bounded to 4,096 entries, 2 MiB of editable/generated source, 24 MiB of companion files, and a 64 MiB input ZIP. Live preview accepts up to 256 KiB of generated entry source.
+
+3. Cancel the preview trust prompt to verify that import and Save require no TeX execution. Choose **Save**, cancel the Save dialog once, then save a new `.lus`. Edit a nested section and Save again; only the `.lus` should change. Move the original folder or ZIP away and reopen the saved copy. On trusted input, confirm preview and PDF export resolve relative files. EPS graphics referenced with their extension can be converted in the temporary build using Ghostscript, without enabling shell escape. PDF export runs Biber from the selected TeX Live installation when an imported project uses a local bundled BibTeX bibliography with BibLaTeX. **Export LaTeX…** writes a ZIP with the edited entry source and the original companions.
+
+    The private AMAS sample is not checked in. To repeat the end-to-end import, `.lus` reopen, preview, and PDF export test, set `LUSTRINE_AMAS_ZIP` to the absolute path of the trusted archive and run `cargo test --locked real_amas_import -- --ignored --nocapture`.
 
 ### Package Store walkthrough
 

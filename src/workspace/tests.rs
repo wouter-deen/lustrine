@@ -2405,6 +2405,61 @@ fn imported_latex_is_untrusted_and_first_save_prompts_for_a_lus_copy(app: &mut T
 }
 
 #[gpui::test]
+fn imported_outline_selects_and_edits_nested_source(app: &mut TestAppContext) {
+    let input = tempfile::tempdir().unwrap();
+    std::fs::write(
+        input.path().join("main.tex"),
+        "\\documentclass{article}\n\\begin{document}\n\\input{methods}\n\\end{document}",
+    )
+    .unwrap();
+    std::fs::write(
+        input.path().join("methods.tex"),
+        "\\section{Methods}\nParent text.\n\\subsection{Data}\nNested text.",
+    )
+    .unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(app, px(1200.), data.path());
+    cx.update(|window, cx| workspace.update(cx, |view, cx| view.import_latex_project(window, cx)));
+    app.simulate_path_prompt_response(|_| Some(vec![input.path().to_path_buf()]));
+    wait_for_file_idle(&workspace, &mut cx);
+    decline_preview(app, &workspace, &mut cx);
+    let methods = bounds(&mut cx, "outline-heading-1");
+    cx.simulate_click(methods.center(), Modifiers::default());
+    cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        assert_eq!(
+            view.section_name_input().read(cx).text().to_string(),
+            "Methods"
+        );
+        assert_eq!(
+            view.source_editor().read(cx).text().to_string().trim(),
+            "Parent text."
+        );
+    });
+    let nested = bounds(&mut cx, "outline-heading-3");
+    cx.simulate_click(nested.center(), Modifiers::default());
+    cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        assert_eq!(
+            view.section_name_input().read(cx).text().to_string(),
+            "Data"
+        );
+        assert_eq!(
+            view.source_editor().read(cx).text().to_string().trim(),
+            "Nested text."
+        );
+    });
+    cx.simulate_input("Edited");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let generated = workspace.read(cx).history.document().generate().source;
+        assert!(generated.contains("Edited"));
+        assert!(generated.contains(r"\subsection{Data}"));
+        assert!(generated.ends_with(r"\end{document}"));
+    });
+}
+
+#[gpui::test]
 fn legacy_extension_opens_and_saves_in_place_but_save_as_writes_lus(app: &mut TestAppContext) {
     let data = tempfile::tempdir().unwrap();
     let legacy = data.path().join("Legacy.lustrine");

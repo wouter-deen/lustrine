@@ -385,16 +385,26 @@ impl Document {
             ));
         }
 
-        if self.latex_project.is_some()
-            && !matches!(
-                self.blocks.as_slice(),
-                [Block {
-                    kind: BlockKind::RawLatex,
-                    ..
-                }]
-            )
-        {
-            return Err("An imported LaTeX project must have one editable entry file.".into());
+        if let Some(bundle) = &self.latex_project {
+            if bundle.footer().is_none() {
+                if !matches!(
+                    self.blocks.as_slice(),
+                    [Block {
+                        kind: BlockKind::RawLatex,
+                        ..
+                    }]
+                ) {
+                    return Err(
+                        "An unstructured LaTeX import must have one editable entry file.".into(),
+                    );
+                }
+            } else if self
+                .blocks
+                .iter()
+                .any(|block| block.kind != BlockKind::RawLatex && !is_section_heading(block.kind))
+            {
+                return Err("Imported LaTeX sections must use source and heading blocks.".into());
+            }
         }
 
         let mut bytes = 0usize;
@@ -511,12 +521,29 @@ impl Document {
         out: &mut Output<'_>,
         mut map: impl FnMut(Uuid, Range<usize>),
     ) -> fmt::Result {
-        if self.latex_project.is_some() {
-            if let Some(block) = self.blocks.first() {
-                out.write_str(&block.text)?;
-                map(block.id, 0..block.text.len());
+        if let Some(bundle) = &self.latex_project {
+            for block in &self.blocks {
+                let start = out.len;
+                if let Some(command) = heading_command(block.kind) {
+                    if let Some(original) = bundle.heading(block.id) {
+                        write!(out, "\\{command}{}{{", original.options)?;
+                        if block.text == original.label() {
+                            out.write_str(&original.title)?;
+                        } else {
+                            write_marked_plain(out, &block.text, &block.marks)?;
+                        }
+                        out.write_char('}')?;
+                    } else if !plain_empty(&block.text) {
+                        write!(out, "\n\\{command}*{{")?;
+                        write_marked_plain(out, &block.text, &block.marks)?;
+                        out.write_str("}\n")?;
+                    }
+                } else {
+                    out.write_str(&block.text)?;
+                }
+                map(block.id, start..out.len);
             }
-            return Ok(());
+            return out.write_str(bundle.footer().unwrap_or(""));
         }
         let size = self.settings.font_size.class_option();
         writeln!(out, r"\documentclass[{size}]{{article}}")?;
@@ -733,7 +760,7 @@ fn literal_package_names(mut list: &str) -> impl Iterator<Item = &str> {
 
 // `source` starts just after the backslash. Consume a control word or one
 // control symbol so an escaped percent, bracket or brace doesn't act on its own.
-fn take_tex_command<'a>(source: &mut &'a str) -> &'a str {
+pub(crate) fn take_tex_command<'a>(source: &mut &'a str) -> &'a str {
     let end = source
         .find(|c: char| !c.is_ascii_alphabetic())
         .unwrap_or(source.len());
@@ -747,14 +774,14 @@ fn take_tex_command<'a>(source: &mut &'a str) -> &'a str {
     command
 }
 
-fn after_tex_comment(source: &str) -> &str {
+pub(crate) fn after_tex_comment(source: &str) -> &str {
     source.find(['\r', '\n']).map_or("", |end| {
         let newline = &source[end..];
         newline.strip_prefix("\r\n").unwrap_or(&newline[1..])
     })
 }
 
-fn skip_tex_argument_space(source: &mut &str) {
+pub(crate) fn skip_tex_argument_space(source: &mut &str) {
     loop {
         *source = source.trim_start_matches([' ', '\t', '\r', '\n']);
         match source.strip_prefix('%') {
@@ -764,7 +791,11 @@ fn skip_tex_argument_space(source: &mut &str) {
     }
 }
 
-fn take_tex_argument<'a>(source: &mut &'a str, open: char, close: char) -> Option<&'a str> {
+pub(crate) fn take_tex_argument<'a>(
+    source: &mut &'a str,
+    open: char,
+    close: char,
+) -> Option<&'a str> {
     let start = source.strip_prefix(open)?;
     *source = start;
     let mut group_depth = 0usize;
@@ -788,7 +819,7 @@ fn take_tex_argument<'a>(source: &mut &'a str, open: char, close: char) -> Optio
     None
 }
 
-fn strip_tex_comments(mut source: &str) -> Cow<'_, str> {
+pub(crate) fn strip_tex_comments(mut source: &str) -> Cow<'_, str> {
     if !source.contains('%') {
         return Cow::Borrowed(source);
     }
@@ -810,10 +841,16 @@ fn strip_tex_comments(mut source: &str) -> Cow<'_, str> {
 }
 
 fn is_section_heading(kind: BlockKind) -> bool {
-    matches!(
-        kind,
-        BlockKind::Heading | BlockKind::Subheading | BlockKind::Subsubheading
-    )
+    heading_command(kind).is_some()
+}
+
+fn heading_command(kind: BlockKind) -> Option<&'static str> {
+    match kind {
+        BlockKind::Heading => Some("section"),
+        BlockKind::Subheading => Some("subsection"),
+        BlockKind::Subsubheading => Some("subsubsection"),
+        _ => None,
+    }
 }
 
 fn project_section_body(blocks: &[Block]) -> Cow<'_, str> {
@@ -883,12 +920,7 @@ fn write_blocks(
             BlockKind::Heading | BlockKind::Subheading | BlockKind::Subsubheading
                 if !plain_empty(&block.text) =>
             {
-                let command = match block.kind {
-                    BlockKind::Heading => "section",
-                    BlockKind::Subheading => "subsection",
-                    BlockKind::Subsubheading => "subsubsection",
-                    _ => unreachable!(),
-                };
+                let command = heading_command(block.kind).expect("section heading");
                 write!(out, "\\{command}*{{")?;
                 write_marked_plain(out, &block.text, &block.marks)?;
                 out.write_char('}')?;
