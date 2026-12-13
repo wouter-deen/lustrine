@@ -6,21 +6,22 @@ use std::{
 };
 
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, EntityId, EntityInputHandler as _, Focusable as _,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point, Styled as _,
-    Subscription, Task, Window,
+    App, AppContext as _, Bounds, Context, DragMoveEvent, Entity, EntityId,
+    EntityInputHandler as _, ExternalPaths, Focusable as _, InteractiveElement as _, IntoElement,
+    ParentElement as _, Pixels, Point, Styled as _, Subscription, Task, Window,
     base::input::{
         Backspace, DisplayPoint, Enter, IndentInline, InputEditsEvent, Redo, RopeExt as _, Undo,
     },
+    canvas,
     component::{
-        Disableable as _, Sizable as _,
+        ActiveTheme as _, Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Editor, EditorState, Input, InputEvent, InputState, Textarea},
         label::Label,
     },
-    div,
+    div, fill,
     prelude::FluentBuilder as _,
-    px, relative,
+    px, relative, size,
 };
 use uuid::Uuid;
 
@@ -28,6 +29,7 @@ use crate::document::{Block, BlockKind, Document, MAX_SOURCE_BYTES};
 
 use super::{
     EditTarget, Workspace,
+    assets::{AssetDrag, asset_insertion},
     citation_picker::valid_citation_key,
     latex_catalog::{Catalog, InstalledCatalog, project_sources},
     latex_completion::{LatexCompletion, accepted_completion},
@@ -84,6 +86,7 @@ pub(super) struct WritingState {
     undo: VecDeque<SelectionStep>,
     redo: VecDeque<SelectionStep>,
     typing: Option<(Field, usize, Instant)>,
+    drop_caret: Option<(Point<Pixels>, Bounds<Pixels>)>,
 }
 
 impl WritingState {
@@ -103,6 +106,7 @@ impl WritingState {
             undo: VecDeque::new(),
             redo: VecDeque::new(),
             typing: None,
+            drop_caret: None,
         }
     }
 
@@ -266,6 +270,13 @@ fn section_name(document: &Document, section: Option<Uuid>) -> String {
     name.replace(['\n', '\r', '\t'], " ")
 }
 
+pub(super) struct SourceDrop {
+    editor: EntityId,
+    revision: u64,
+    before: Bookmark,
+    offset: usize,
+}
+
 fn source_drop_offset(
     editor: &mut EditorState,
     position: Point<Pixels>,
@@ -372,6 +383,66 @@ impl Workspace {
         }
     }
 
+    fn locate_source_drop(
+        &mut self,
+        editor_id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(SourceDrop, Option<Bounds<Pixels>>)> {
+        if self.target != EditTarget::Body
+            || self.projects.edits_blocked()
+            || self.source_editor().entity_id() != editor_id
+        {
+            return None;
+        }
+        let before = self.body_bookmark(cx);
+        let text = &self.writing.editors.source_text;
+        let position = window.mouse_position();
+        let (offset, caret) = self.source_editor().update(cx, |editor, cx| {
+            if !editor.is_editable()
+                || editor.marked_text_range(window, cx).is_some()
+                || !editor.text().bytes().eq(text.bytes())
+            {
+                return None;
+            }
+            let offset = source_drop_offset(editor, position, window, cx)?;
+            Some((offset, editor.range_to_bounds(&(offset..offset))))
+        })?;
+        text.is_char_boundary(offset).then_some((
+            SourceDrop {
+                editor: editor_id,
+                revision: self.source_revision,
+                before,
+                offset,
+            },
+            caret,
+        ))
+    }
+
+    pub(super) fn source_drop_caret(&self, cx: &App) -> Option<(Point<Pixels>, Bounds<Pixels>)> {
+        self.writing.drop_caret.filter(|_| cx.has_active_drag())
+    }
+
+    fn show_source_drop(
+        &mut self,
+        editor: EntityId,
+        allowed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let caret = if allowed {
+            self.locate_source_drop(editor, window, cx)
+                .and_then(|(_, caret)| caret)
+                .map(|caret| (window.mouse_position(), caret))
+        } else {
+            None
+        };
+        if self.writing.drop_caret != caret {
+            self.writing.drop_caret = caret;
+            cx.notify();
+        }
+    }
+
     fn drop_reference(
         &mut self,
         editor_id: EntityId,
@@ -379,31 +450,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.target != EditTarget::Body
-            || self.projects.edits_blocked()
-            || self.source_editor().entity_id() != editor_id
-        {
-            return;
-        }
-        let before = self.body_bookmark(cx);
-        let Some(mut text) = self.history.document().section_source(before.section) else {
-            return;
-        };
-        if text != self.writing.editors.source_text {
-            return;
-        }
-        let position = window.mouse_position();
-        let offset = self.source_editor().update(cx, |editor, cx| {
-            if !editor.is_editable()
-                || editor.marked_text_range(window, cx).is_some()
-                || !editor.text().bytes().eq(text.bytes())
-            {
-                // The layout must describe the committed source, not a queued edit or preedit.
-                return None;
-            }
-            source_drop_offset(editor, position, window, cx)
-        });
-        let Some(offset) = offset.filter(|&offset| text.is_char_boundary(offset)) else {
+        let Some((target, _)) = self.locate_source_drop(editor_id, window, cx) else {
             return;
         };
         let DropCitation {
@@ -421,15 +468,57 @@ impl Workspace {
         if !valid_citation_key(&key) {
             return;
         }
-        let citation = format!(r"\cite{{{key}}}");
-        if text.len() + citation.len() > MAX_SOURCE_BYTES {
+        let attached = bundle.is_some();
+        if self.insert_source_drop(target, &format!(r"\cite{{{key}}}"), bundle, window, cx)
+            && attached
+        {
+            self.refresh_reference_preview(needs_trust, window, cx);
+        }
+    }
+
+    pub(super) fn insert_source_drop(
+        &mut self,
+        target: SourceDrop,
+        insertion: &str,
+        bundle: Option<std::sync::Arc<crate::latex_project::Bundle>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let SourceDrop {
+            editor,
+            revision,
+            before,
+            offset,
+        } = target;
+        let Some(mut text) = self.history.document().section_source(before.section) else {
+            return false;
+        };
+        if self.target != EditTarget::Body
+            || self.projects.edits_blocked()
+            || self.source_revision != revision
+            || self.selected_section() != before.section
+            || self.source_editor().entity_id() != editor
+            || text != self.writing.editors.source_text
+            || !text.is_char_boundary(offset)
+            || !self.source_editor().update(cx, |editor, cx| {
+                editor.is_editable()
+                    && editor.marked_text_range(window, cx).is_none()
+                    && editor.text().bytes().eq(text.bytes())
+            })
+        {
+            self.projects.notice =
+                Some("The source changed before the drop completed. Try again.".into());
+            cx.notify();
+            return false;
+        }
+        if text.len() + insertion.len() > MAX_SOURCE_BYTES {
             self.projects.notice = Some("The section exceeds the 2 MiB document limit.".into());
             cx.notify();
-            return;
+            return false;
         }
-        text.insert_str(offset, &citation);
+        text.insert_str(offset, insertion);
         let section = before.section;
-        let caret = offset + citation.len();
+        let caret = offset + insertion.len();
         let after = Bookmark {
             selection: Selection {
                 range: caret..caret,
@@ -437,7 +526,6 @@ impl Workspace {
             },
             ..before.clone()
         };
-        let attached = bundle.is_some();
         if self.commit_edit(
             |document| {
                 if document.replace_section_source(section, text.clone())
@@ -450,16 +538,15 @@ impl Workspace {
             false,
             cx,
         ) {
-            if attached {
-                self.refresh_reference_preview(needs_trust, window, cx);
-            }
             // set_value updates Kit without sending a second edit event to history.
             self.source_editor()
                 .update(cx, |editor, cx| editor.set_value(text.as_str(), window, cx));
             self.writing.editors.source_text = text;
             self.apply_section_selection(&after, true, window, cx);
             self.record_after(after);
+            return true;
         }
+        false
     }
 
     fn body_bookmark(&self, cx: &App) -> Bookmark {
@@ -1015,6 +1102,7 @@ impl Workspace {
     }
 
     pub(super) fn history_step(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let previous = self.history.document().latex_project.clone();
         if self.projects.edits_blocked()
             || !(if redo {
                 self.history.redo()
@@ -1041,7 +1129,14 @@ impl Workspace {
         self.settings_panel
             .sync(self.history.document().settings, window, cx);
         self.document_changed(cx);
-        self.recheck_preview_bundle(window, cx);
+        if crate::latex_project::Bundle::same_assets(
+            previous.as_deref(),
+            self.history.document().latex_project.as_deref(),
+        ) {
+            self.recheck_preview_bundle(window, cx);
+        } else {
+            self.pause_for_asset_trust(cx);
+        }
         self.restore_editor(bookmark, window, cx);
     }
 
@@ -1163,11 +1258,63 @@ impl Workspace {
                         .flex_1()
                         .min_h_0()
                         .when(!readonly, |source| {
-                            source.on_drop(cx.listener(
-                                move |view, drag: &ReferenceDrag, window, cx| {
-                                    view.drop_reference(editor_id, drag, window, cx);
-                                },
-                            ))
+                            source
+                                .on_drag_move(cx.listener(
+                                    move |view, _: &DragMoveEvent<ReferenceDrag>, window, cx| {
+                                        view.show_source_drop(editor_id, true, window, cx);
+                                    },
+                                ))
+                                .on_drag_move(cx.listener(
+                                    move |view, event: &DragMoveEvent<AssetDrag>, window, cx| {
+                                        let allowed = view.has_asset_drag(event.drag(cx));
+                                        view.show_source_drop(editor_id, allowed, window, cx);
+                                    },
+                                ))
+                                .on_drag_move(cx.listener(
+                                    move |view,
+                                          event: &DragMoveEvent<ExternalPaths>,
+                                          window,
+                                          cx| {
+                                        view.show_source_drop(
+                                            editor_id,
+                                            !event.drag(cx).paths().is_empty(),
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                ))
+                                .on_drop(cx.listener(
+                                    move |view, drag: &ReferenceDrag, window, cx| {
+                                        view.drop_reference(editor_id, drag, window, cx);
+                                    },
+                                ))
+                                .on_drop(cx.listener(move |view, drag: &AssetDrag, window, cx| {
+                                    if view.has_asset_drag(drag)
+                                        && let Some((target, _)) =
+                                            view.locate_source_drop(editor_id, window, cx)
+                                    {
+                                        match asset_insertion(&drag.path) {
+                                            Ok(source) => {
+                                                view.insert_source_drop(
+                                                    target, &source, None, window, cx,
+                                                );
+                                            }
+                                            Err(error) => {
+                                                view.projects.notice = Some(error);
+                                                cx.notify();
+                                            }
+                                        }
+                                    }
+                                }))
+                                .on_drop(cx.listener(
+                                    move |view, paths: &ExternalPaths, window, cx| {
+                                        if let Some((target, _)) =
+                                            view.locate_source_drop(editor_id, window, cx)
+                                        {
+                                            view.drop_asset_files(paths, Some(target), window, cx);
+                                        }
+                                    },
+                                ))
                         })
                         .capture_action(cx.listener(|view, _: &Backspace, window, cx| {
                             view.track_completion_backspace(window, cx);
@@ -1207,6 +1354,33 @@ impl Workspace {
                                     });
                                     true
                                 }),
+                        )
+                        .when_some(
+                            self.source_drop_caret(cx).filter(|_| !readonly),
+                            |source, (mouse, caret)| {
+                                let color = cx.theme().foreground;
+                                source.relative().child(
+                                    canvas(
+                                        |_, _, _| (),
+                                        move |bounds, (), window, cx| {
+                                            if cx.has_active_drag()
+                                                && window.mouse_position() == mouse
+                                                && bounds.contains(&caret.origin)
+                                            {
+                                                window.paint_quad(fill(
+                                                    Bounds::new(
+                                                        caret.origin,
+                                                        size(px(2.), caret.size.height),
+                                                    ),
+                                                    color,
+                                                ));
+                                            }
+                                        },
+                                    )
+                                    .absolute()
+                                    .inset_0(),
+                                )
+                            },
                         ),
                 )
             })

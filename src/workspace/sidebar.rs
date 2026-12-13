@@ -21,9 +21,10 @@ pub(super) enum SidebarPanel {
     Settings,
     PackageStore,
     References,
+    Assets,
 }
 
-const RAIL_BUTTONS: [(SidebarPanel, &str, &str, IconName); 4] = [
+const RAIL_BUTTONS: [(SidebarPanel, &str, &str, IconName); 5] = [
     (
         SidebarPanel::Outline,
         "outline-tab",
@@ -47,6 +48,12 @@ const RAIL_BUTTONS: [(SidebarPanel, &str, &str, IconName); 4] = [
         "references-tab",
         "Reference manager",
         IconName::BookOpen,
+    ),
+    (
+        SidebarPanel::Assets,
+        "assets-tab",
+        "Assets",
+        IconName::Folder,
     ),
 ];
 
@@ -116,7 +123,7 @@ impl Workspace {
             SidebarPanel::Outline if self.history.document().imported_latex().is_some_and(|bundle| bundle.footer().is_none()) => pane.child(
                 div().p_3().flex().flex_col().gap_2()
                     .child(Label::new("Imported LaTeX project"))
-                    .child(Label::new("Edit the entry file directly. Manage bundled BibTeX in References. Set layout and packages in the LaTeX source.")),
+                    .child(Label::new("Edit the entry file directly. Manage bundled files in Assets and BibTeX in References. Set layout and packages in the LaTeX source.")),
             ),
             SidebarPanel::Outline => pane.child(self.sections.render(
                 self.history.document(),
@@ -127,6 +134,7 @@ impl Workspace {
             SidebarPanel::Settings => pane.child(self.document_settings(cx)),
             SidebarPanel::PackageStore => pane.child(self.package_store(cx)),
             SidebarPanel::References => pane.child(self.reference_manager(cx)),
+            SidebarPanel::Assets => pane.child(self.assets_panel(cx)),
         }
     }
 }

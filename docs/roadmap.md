@@ -29,6 +29,8 @@ Passing checks does not approve v0.3.0.
 
 Review paste-to-library lookup for DOI, publisher, and news links; dragging a reference into the editor; device-local and document-owned BibTeX; manual entry; duplicate handling; the citation picker; and style and bibliography output. The [References walkthrough](development.md#references-walkthrough) covers both native and imported projects. This milestone does not add broader styling or academic authoring features.
 
+**Assets** is a separately requested follow-up at this boundary. It manages embedded non-BibTeX files alongside References, including folder and ZIP imports. See the [Assets walkthrough](development.md#assets-walkthrough). This does not open the broader Academic Alpha release.
+
 ## v0.1.0 — Document Foundation (completed; Phase 2 history)
 
 Phase 2 replaced the scratch buffer with a structured document model testable independently of GPUI. Its scope included stable document and block IDs, metadata and settings, basic block editing with transactions, undo/redo and revisions, and deterministic LaTeX with a managed preamble, package requirements and source mapping. It also covered versioned portable projects, SQLite recents and migrations, New/Open/Save/Save As, atomic saves, separate autosaved recovery drafts and basic LaTeX/PDF export. Temporary compilation files stayed separate from the user's project.

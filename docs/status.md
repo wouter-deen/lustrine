@@ -1,5 +1,15 @@
 # Status
 
+## Assets and reference drag-and-drop
+
+- Finder file drops onto Assets bundle files without editing source. Finder file drops onto the editor bundle the files and insert LaTeX in one undo step; dragging an existing asset inserts its use without copying it. The editor displays a drop caret for incoming files, existing assets, and reference rows.
+- On Apple Silicon macOS 27.2.1, formatting, strict Clippy, editor diagnostics, `git diff --check`, the locked build, **237 standard tests**, the opt-in live citation preview regression, and an isolated five-second launch smoke check passed. GPUI tests simulated native file-drop events and verified caret placement, insertion beside Unicode text, and undo. Manual Finder dragging and other platforms were not checked.
+
+## Assets — operator review
+
+- Assets embeds non-BibTeX files in the portable project bundle, with add, preview, replace, move, literal LaTeX usage locations, and warnings for paths not found in the bundle. Moving an asset does not rewrite LaTeX. References continues to manage `.bib` companions. Folder and ZIP regression coverage verifies that assets and references coexist; the native import test adds a file through Assets, removes its original, then checks the saved `.lus`.
+- On Apple Silicon macOS 27.2.1, formatting, strict Clippy, editor diagnostics, `git diff --check`, the locked build, **236 standard tests**, **26 opt-in real-engine tests**, and an isolated five-second launch smoke check passed. One earlier standard run failed to find `project-history` in the sidebar test; it passed on rerun. The private AMAS sample, manual visual walkthrough, external network tests, benchmarks, and other platforms were not checked in this pass.
+
 ## Flower app icon
 
 - Fixed opaque black pixels inside the rounded corners by copying the grayscale mask into the alpha channel explicitly. The macOS icon now uses a separate continuous-corner outline. Unpacked all 10 macOS representations and decoded all 11 Windows and 8 Linux images. On the 128 px macOS and Linux icons, pixels inside the canvas inset but outside the plate now have zero alpha. Formatting, strict Clippy, editor diagnostics, all 233 standard tests, the locked build, and a five-second launch smoke check passed. The live Dock appearance, Windows/Linux launchers, and TeX integration tests were not checked for this icon change.

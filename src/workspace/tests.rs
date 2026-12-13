@@ -2350,6 +2350,11 @@ fn imported_latex_is_untrusted_and_first_save_prompts_for_a_lus_copy(app: &mut T
     let entry = input.path().join("paper.tex");
     std::fs::write(&entry, source).unwrap();
     std::fs::write(input.path().join("part.tex"), "Companion text.").unwrap();
+    std::fs::write(
+        input.path().join("sources.bib"),
+        "@book{test,title={Imported}}\n",
+    )
+    .unwrap();
     let data = tempfile::tempdir().unwrap();
     let (workspace, mut cx) = open_workspace(app, px(1200.), data.path());
     cx.update(|window, cx| {
@@ -2368,6 +2373,38 @@ fn imported_latex_is_untrusted_and_first_save_prompts_for_a_lus_copy(app: &mut T
     });
     wait_for_file_idle(&workspace, &mut cx);
     decline_preview(app, &workspace, &mut cx);
+    let assets_tab = bounds(&mut cx, "assets-tab");
+    cx.simulate_click(assets_tab.center(), Modifiers::default());
+    assert!(cx.debug_bounds("assets-panel").is_some());
+    let table = data.path().join("table.csv");
+    std::fs::write(&table, b"x,y\n1,2\n").unwrap();
+    let add = bounds(&mut cx, "add-asset");
+    cx.simulate_click(add.center(), Modifiers::default());
+    assert!(app.did_prompt_for_paths());
+    app.simulate_path_prompt_response(|_| Some(vec![table.clone()]));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.run_until_parked();
+        if workspace.read_with(&cx, |view, _| {
+            view.history
+                .document()
+                .imported_latex()
+                .unwrap()
+                .asset("table.csv")
+                .is_some()
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "asset was not added to the import"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    std::fs::remove_file(table).unwrap();
+    let references_tab = bounds(&mut cx, "references-tab");
+    cx.simulate_click(references_tab.center(), Modifiers::default());
+    assert!(cx.debug_bounds("reference-manager").is_some());
     cx.update(|window, cx| {
         workspace.update(cx, |view, cx| {
             assert!(view.projects.path.is_none());
@@ -2405,7 +2442,23 @@ fn imported_latex_is_untrusted_and_first_save_prompts_for_a_lus_copy(app: &mut T
     assert!(!app.did_prompt_for_new_path());
     wait_for_file_idle(&workspace, &mut cx);
     let reopened = storage::load_project(&saved).unwrap();
-    assert_eq!(reopened.latex_project.as_ref().unwrap().main(), "paper.tex");
+    let bundle = reopened.latex_project.as_ref().unwrap();
+    assert_eq!(bundle.main(), "paper.tex");
+    assert_eq!(
+        bundle.assets().map(|(path, _)| path).collect::<Vec<_>>(),
+        ["part.tex", "table.csv"]
+    );
+    assert_eq!(
+        bundle.asset("table.csv").as_deref(),
+        Some(&b"x,y\n1,2\n"[..])
+    );
+    assert_eq!(
+        bundle
+            .bibtex_files()
+            .map(|(path, _)| path)
+            .collect::<Vec<_>>(),
+        ["sources.bib"]
+    );
     assert_eq!(
         reopened.generate().source,
         source.replace("article", "report")
@@ -2501,6 +2554,127 @@ fn library_import_attaches_a_document_copy_and_inserts_a_citation(app: &mut Test
 }
 
 #[gpui::test]
+fn external_files_and_asset_rows_drop_at_the_source_caret(app: &mut TestAppContext) {
+    use gpui::{ExternalPaths, FileDropEvent};
+
+    let data = tempfile::tempdir().unwrap();
+    let input = tempfile::tempdir().unwrap();
+    let png = |name| {
+        let path = input.path().join(name);
+        image::RgbaImage::new(1, 1).save(&path).unwrap();
+        path
+    };
+    let first = png("first.png");
+    let second = png("second.png");
+    let (workspace, mut cx) = open_workspace(app, px(1200.), data.path());
+    let original = "A line.\né second line.";
+    let offset = original.find(" second").unwrap();
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            let mut document = Document::new();
+            document.replace_section_source(None, original.into());
+            view.replace_document(document, window, cx);
+        })
+    });
+    let tab = bounds(&mut cx, "assets-tab");
+    cx.simulate_click(tab.center(), Modifiers::default());
+    let panel = bounds(&mut cx, "assets-panel").center();
+    cx.simulate_event(FileDropEvent::Entered {
+        position: panel,
+        paths: ExternalPaths([first].into_iter().collect()),
+    });
+    cx.simulate_event(FileDropEvent::Submit { position: panel });
+    let wait = |cx: &mut VisualTestContext, path| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            if workspace.read_with(cx, |view, _| {
+                view.history
+                    .document()
+                    .latex_project
+                    .as_ref()
+                    .is_some_and(|bundle| bundle.asset(path).is_some())
+            }) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "file was not bundled: {path}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait(&mut cx, "first.png");
+    let caret = cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        assert_eq!(
+            view.history.document().section_source(None).as_deref(),
+            Some(original)
+        );
+        view.source_editor()
+            .read(cx)
+            .range_to_bounds(&(offset..offset))
+            .unwrap()
+    });
+    let position = caret.center();
+    start_section_drag(&mut cx, "asset-row-0");
+    cx.simulate_mouse_move(position, MouseButton::Left, Modifiers::default());
+    cx.update(|_, cx| {
+        assert_eq!(
+            workspace.read(cx).source_drop_caret(cx),
+            Some((position, caret))
+        )
+    });
+    cx.simulate_mouse_move(panel, MouseButton::Left, Modifiers::default());
+    cx.update(|_, cx| assert!(workspace.read(cx).source_drop_caret(cx).is_none()));
+    cx.simulate_mouse_move(position, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::default());
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            assert!(view.source_drop_caret(cx).is_none());
+            assert_eq!(
+                view.history.document().section_source(None).unwrap(),
+                original.replace(" second", r"\includegraphics{first.png} second")
+            );
+            view.history_step(false, window, cx);
+        })
+    });
+    cx.simulate_event(FileDropEvent::Entered {
+        position,
+        paths: ExternalPaths([second].into_iter().collect()),
+    });
+    cx.simulate_event(FileDropEvent::Pending { position });
+    cx.update(|_, cx| {
+        assert_eq!(
+            workspace.read(cx).source_drop_caret(cx),
+            Some((position, caret))
+        )
+    });
+    cx.simulate_event(FileDropEvent::Submit { position });
+    wait(&mut cx, "second.png");
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            assert!(view.source_drop_caret(cx).is_none());
+            assert_eq!(
+                view.history.document().section_source(None).unwrap(),
+                original.replace(" second", r"\includegraphics{second.png} second")
+            );
+            view.history_step(false, window, cx);
+            assert!(
+                view.history
+                    .document()
+                    .latex_project
+                    .as_ref()
+                    .unwrap()
+                    .asset("second.png")
+                    .is_none()
+            );
+            assert_eq!(
+                view.history.document().section_source(None).as_deref(),
+                Some(original)
+            );
+        })
+    });
+}
+
+#[gpui::test]
 fn paste_saved_link_and_drag_attaches_and_cites_at_the_drop_point(app: &mut TestAppContext) {
     use crate::{latex_project::MANAGED_BIBTEX, reference_library};
 
@@ -2545,6 +2719,13 @@ fn paste_saved_link_and_drag_attaches_and_cites_at_the_drop_point(app: &mut Test
     });
     start_section_drag(&mut cx, "reference-entry-0");
     cx.simulate_mouse_move(drop, MouseButton::Left, Modifiers::default());
+    cx.update(|_, cx| {
+        let (_, caret) = workspace
+            .read(cx)
+            .source_drop_caret(cx)
+            .expect("reference drop caret");
+        assert_eq!(caret.center(), drop);
+    });
     cx.simulate_mouse_up(drop, MouseButton::Left, Modifiers::default());
     cx.run_until_parked();
     let expected = before.replace(" appears", r"\cite{story} appears");

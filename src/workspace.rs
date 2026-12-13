@@ -2,6 +2,7 @@ use std::{cell::RefCell, rc::Rc, sync::Arc, thread};
 
 use tokio::sync::{mpsc, oneshot, watch};
 
+mod assets;
 mod citation_picker;
 mod document_settings;
 mod latex_catalog;
@@ -72,6 +73,7 @@ pub(crate) struct Workspace {
     sections: SectionTree,
     packages: packages::Packages,
     references: references::References,
+    assets: assets::Assets,
     settings_panel: SettingsPanel,
     trusted: bool,
     trust_pending: bool,
@@ -177,6 +179,7 @@ impl Workspace {
             sections,
             packages: packages::Packages::new(window, cx),
             references: references::References::new(window, cx),
+            assets: assets::Assets::new(window, cx),
             trusted: true,
             trust_pending: false,
             sidebar_open: true,
@@ -310,6 +313,7 @@ impl Workspace {
         }
         self.history = History::new(document);
         self.references = references::References::new(window, cx);
+        self.assets = assets::Assets::new(window, cx);
         if self.sidebar_open && self.sidebar_panel == SidebarPanel::References {
             self.sync_references();
         }

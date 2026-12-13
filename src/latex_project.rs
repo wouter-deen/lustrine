@@ -14,7 +14,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use uuid::Uuid;
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
+mod assets;
 mod graphics;
+
+pub(crate) use assets::read_asset;
 mod outline;
 
 use crate::document::{Block, BlockKind, Document, MAX_SOURCE_BYTES, latex_entry};
@@ -128,13 +131,8 @@ impl Bundle {
                 "Bibliography style is set in the source of an imported LaTeX project.".into(),
             );
         }
-        if generated_entry
-            && (main != GENERATED_MAIN
-                || outline.is_some()
-                || files.is_empty()
-                || files.keys().any(|path| !is_bibtex_path(path)))
-        {
-            return Err("A generated LaTeX bundle can contain only BibTeX companions.".into());
+        if generated_entry && (main != GENERATED_MAIN || outline.is_some() || files.is_empty()) {
+            return Err("Invalid generated LaTeX bundle.".into());
         }
         if !is_tex_path(&main) {
             return Err("The LaTeX entry point must be a .tex file.".into());
@@ -776,6 +774,8 @@ Deep text.";
         fs::write(input.path().join("paper.tex"), MAIN).unwrap();
         fs::write(input.path().join("parts/text.tex"), b"Included text").unwrap();
         fs::write(input.path().join("picture.bin"), BINARY).unwrap();
+        let bib = b"@book{sample,title={Sample}}";
+        fs::write(input.path().join("sources.bib"), bib).unwrap();
         let archive = input.path().join("Overleaf.zip");
         write_zip(
             &archive,
@@ -783,6 +783,7 @@ Deep text.";
                 ("Overleaf/paper.tex", MAIN.as_bytes()),
                 ("Overleaf/parts/text.tex", b"Included text"),
                 ("Overleaf/picture.bin", BINARY),
+                ("Overleaf/sources.bib", bib),
                 ("__MACOSX/._Overleaf", b"ignored"),
             ],
         );
@@ -801,6 +802,9 @@ Deep text.";
         let reopened = storage::load_project(&path).unwrap();
         assert_eq!(reopened, document);
         let bundle = reopened.latex_project.as_deref().unwrap();
+        assert_eq!(bundle.asset("picture.bin").as_deref(), Some(BINARY));
+        assert_eq!(bundle.bibtex_file("sources.bib"), Some(bib.as_slice()));
+        assert!(bundle.asset("sources.bib").is_none());
         let source = reopened.generate().source;
         let archive = dest.path().join("Export.zip");
         export::latex_zip(&source, bundle, &archive).unwrap();

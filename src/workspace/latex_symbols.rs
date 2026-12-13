@@ -85,6 +85,59 @@ pub(super) fn literal_inputs(source: &str, mut emit: impl FnMut(&str)) {
     }
 }
 
+/// Scan common literal file arguments without expanding TeX.
+pub(super) fn asset_paths(source: &str, mut emit: impl FnMut(&str, &str, usize)) {
+    let mut cursor = Cursor { rest: source };
+    while !cursor.rest.is_empty() {
+        cursor.skip_trivia();
+        let offset = source.len() - cursor.rest.len();
+        let Some(token) = cursor.next() else { break };
+        let Token::Control(command) = token else {
+            continue;
+        };
+        match command {
+            "verb" => cursor.skip_verb(),
+            "begin" => cursor.skip_literal_environment(),
+            "string" | "meaning" => {
+                cursor.next();
+            }
+            "detokenize" => cursor.groups(1),
+            "includegraphics" | "input" | "include" | "lstinputlisting" | "verbatiminput"
+            | "inputminted" | "addbibresource" | "bibliography" | "DTLloaddb"
+            | "csvautotabular" | "csvreader" | "includesvg" | "includepdf" => {
+                cursor.eat(Token::Char('*'));
+                cursor.options(2);
+                if matches!(command, "inputminted" | "DTLloaddb") {
+                    cursor.groups(1);
+                }
+                cursor.skip_trivia();
+                let filename_char = |ch: char| {
+                    !ch.is_control() && !matches!(ch, '\\' | '{' | '}' | '%' | '#' | '$' | '~')
+                };
+                let path = if command == "input" && !cursor.rest.starts_with('{') {
+                    Some(cursor.take_while(|ch| filename_char(ch) && !ch.is_whitespace()))
+                } else {
+                    cursor.braced_literal(filename_char)
+                };
+                if let Some(path) = path {
+                    if command == "bibliography" {
+                        for path in path
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|path| !path.is_empty())
+                        {
+                            emit(command, path, offset);
+                        }
+                    } else if !path.trim().is_empty() {
+                        emit(command, path.trim(), offset);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn declaration<'a>(
     control: &str,
     expanded: bool,
