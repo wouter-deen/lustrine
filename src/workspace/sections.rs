@@ -204,7 +204,7 @@ impl SectionTree {
                 })
                 .h_8()
                 .pl_2()
-                .rounded_lg()
+                .rounded(cx.theme().radius)
                 .child(
                     div()
                         .flex()
@@ -222,6 +222,7 @@ impl SectionTree {
                                     .debug_selector(|| format!("section-disclosure-{index}"))
                                     .ghost()
                                     .xsmall()
+                                    .rounded(cx.theme().radius_full())
                                     .icon(if entry.is_expanded() {
                                         IconName::ChevronDown
                                     } else {

@@ -25,7 +25,7 @@ use gpui_kit::{
     WindowOptions, actions,
     base::Root,
     component::{Theme, TitleBar},
-    px, rgb, size, transparent_black,
+    px, rgb, rgba, size, transparent_black,
 };
 
 use workspace::Workspace;
@@ -54,13 +54,22 @@ struct SidebarMaterial(bool);
 impl Global for SidebarMaterial {}
 
 impl SidebarMaterial {
-    fn system() -> Self {
+    fn for_window(blur_allowed: bool, active: bool, fullscreen: bool) -> Self {
+        Self(blur_allowed && active && !fullscreen)
+    }
+
+    fn system(window: &Window) -> Self {
         #[cfg(all(target_os = "macos", not(test)))]
-        let enabled = !objc2_app_kit::NSWorkspace::sharedWorkspace()
+        let blur_allowed = !objc2_app_kit::NSWorkspace::sharedWorkspace()
             .accessibilityDisplayShouldReduceTransparency();
         #[cfg(not(all(target_os = "macos", not(test))))]
-        let enabled = false;
-        Self(enabled)
+        let blur_allowed = false;
+
+        Self::for_window(
+            blur_allowed,
+            window.is_window_active(),
+            window.is_fullscreen() || window.is_simple_fullscreen(),
+        )
     }
 
     fn window_background(&self) -> WindowBackgroundAppearance {
@@ -78,19 +87,88 @@ pub(crate) fn sidebar_material_enabled(cx: &App) -> bool {
         .is_some_and(|material| material.0)
 }
 
-fn apply_sidebar_root_background(root: &mut Root, cx: &App) {
-    // Explicit Root styles win over Kit's opaque plugin background. Clearing the
-    // override restores the current Kit theme when native blur is disabled.
-    root.style().background = sidebar_material_enabled(cx).then(|| transparent_black().into());
-}
-
 fn sync_sidebar_material(root: &mut Root, window: &mut Window, cx: &mut Context<Root>) {
-    let material = SidebarMaterial::system();
+    let material = SidebarMaterial::system(window);
     if material.0 != sidebar_material_enabled(cx) {
         window.set_background_appearance(material.window_background());
+        // Clear Kit's opaque Root fill only while the native material is active.
+        root.style().background = material.0.then(|| transparent_black().into());
         cx.set_global(material);
-        apply_sidebar_root_background(root, cx);
         window.refresh();
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_sidebar {
+    use super::{Context, Root, Window, sync_sidebar_material};
+    use objc2::{AnyThread, DefinedClass as _, define_class, msg_send, rc::Retained, sel};
+    use objc2_app_kit::{
+        NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification, NSWorkspace,
+        NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
+    };
+    use objc2_foundation::{NSNotification, NSNotificationCenter, NSObject};
+    use tokio::sync::mpsc;
+
+    define_class!(
+        // SAFETY: NSObject has no subclassing requirements and the only ivar is thread-safe.
+        #[unsafe(super = NSObject)]
+        #[thread_kind = AnyThread]
+        #[name = "LustrineSidebarMaterialObserver"]
+        #[ivars = mpsc::Sender<()>]
+        struct MaterialObserver;
+
+        impl MaterialObserver {
+            #[unsafe(method(sidebarEnvironmentChanged:))]
+            fn environment_changed(&self, _: &NSNotification) {
+                // A single queued wakeup lets GPUI read the latest state on its own thread.
+                let _ = self.ivars().try_send(());
+            }
+        }
+    );
+
+    pub(super) fn observe(window: &Window, cx: &mut Context<Root>) {
+        let (sender, mut changes) = mpsc::channel(1);
+        let observer = MaterialObserver::alloc().set_ivars(sender);
+        // SAFETY: The object was allocated above with its Rust ivars initialized.
+        let observer: Retained<MaterialObserver> = unsafe { msg_send![super(observer), init] };
+        let windows = NSNotificationCenter::defaultCenter();
+        let workspace = NSWorkspace::sharedWorkspace().notificationCenter();
+        // SAFETY: The selector takes a notification and the observer stays alive until Root releases it.
+        unsafe {
+            for name in [
+                NSWindowDidEnterFullScreenNotification,
+                NSWindowDidExitFullScreenNotification,
+            ] {
+                windows.addObserver_selector_name_object(
+                    &observer,
+                    sel!(sidebarEnvironmentChanged:),
+                    Some(name),
+                    None,
+                );
+            }
+            workspace.addObserver_selector_name_object(
+                &observer,
+                sel!(sidebarEnvironmentChanged:),
+                Some(NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification),
+                None,
+            );
+        }
+        cx.on_release(move |_, _| {
+            // SAFETY: This is the same observer registered above and it is still retained here.
+            unsafe {
+                windows.removeObserver(&observer);
+                workspace.removeObserver(&observer);
+            }
+        })
+        .detach();
+        cx.spawn_in(window, async move |root, cx| {
+            while changes.recv().await.is_some() {
+                if root.update_in(cx, sync_sidebar_material).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 }
 
@@ -206,15 +284,21 @@ fn apply_workspace_palette(cx: &mut App) {
         let inset = color(0xf5f6f6, 0x18181b);
         let border = color(0xe8eaea, 0x27272a);
         let hover = color(0xf0f1f1, 0x27272a);
-        let hover_overlay = hover.opacity(0.76);
-        let selected = color(0xe7e9e9, 0x3f3f46).opacity(0.78);
+        // Shade the surface in light mode and lift it in dark mode, instead of
+        // blending a near-match that disappears over some blurred backdrops.
+        let hover_overlay: Hsla = rgba(if dark { 0xffffff16 } else { 0x00000010 }).into();
+        let selected: Hsla = rgba(if dark { 0xffffff28 } else { 0x0000001c }).into();
         let text = color(0x202426, 0xfafafa);
 
         theme.background = surface;
         theme.foreground = text;
         theme.popover = color(0xffffff, 0x18181b);
         theme.popover_foreground = text;
-        theme.sidebar = inset;
+        theme.sidebar = if cfg!(target_os = "macos") {
+            color(0xfafbfb, 0x18181b)
+        } else {
+            inset
+        };
         theme.sidebar_border = border;
         theme.sidebar_foreground = color(0x505658, 0xe4e4e7);
         theme.sidebar_accent = hover_overlay;
@@ -227,7 +311,12 @@ fn apply_workspace_palette(cx: &mut App) {
         theme.input = color(0xdfe2e2, 0x3f3f46);
         theme.muted = hover;
         theme.muted_foreground = color(0x696f72, 0xa1a1aa);
-        theme.accent = hover_overlay;
+        // Kit's ghost buttons halve accent opacity for dark hover states.
+        theme.accent = hover_overlay.alpha(if dark {
+            hover_overlay.a * 2.
+        } else {
+            hover_overlay.a
+        });
         theme.accent_foreground = text;
         theme.colors.list = surface;
         theme.list_hover = hover_overlay;
@@ -239,7 +328,7 @@ fn apply_workspace_palette(cx: &mut App) {
         theme.secondary = hover;
         theme.secondary_foreground = text;
         theme.secondary_hover = selected;
-        theme.secondary_active = color(0xe7e9e9, 0x3f3f46);
+        theme.secondary_active = selected;
         theme.button_secondary = theme.secondary;
         theme.button_secondary_foreground = theme.secondary_foreground;
         theme.button_secondary_hover = theme.secondary_hover;
@@ -274,9 +363,8 @@ fn main() {
             cx.set_quit_mode(QuitMode::LastWindowClosed);
             configure_menus(cx);
 
-            let material = SidebarMaterial::system();
             let mut options = WindowOptions {
-                window_background: material.window_background(),
+                window_background: WindowBackgroundAppearance::Opaque,
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
                     size(px(1280.), px(800.)),
@@ -289,7 +377,6 @@ fn main() {
                 titlebar.title = Some("Lustrine".into());
             }
 
-            cx.set_global(material);
             let mut workspace_view = None;
             match cx.open_window(options, |window, cx| {
                 sync_theme(window, cx);
@@ -306,14 +393,15 @@ fn main() {
                         sync_sidebar_material(root, window, cx);
                     })
                     .detach();
-                    cx.observe_window_activation(window, |root, window, cx| {
-                        if window.is_window_active() {
-                            sync_sidebar_material(root, window, cx);
-                        }
-                    })
-                    .detach();
+                    cx.observe_window_activation(window, sync_sidebar_material)
+                        .detach();
+                    cx.observe_window_bounds(window, sync_sidebar_material)
+                        .detach();
+                    // A native fullscreen transition can finish after the last bounds update.
+                    #[cfg(target_os = "macos")]
+                    macos_sidebar::observe(window, cx);
                     let mut root = Root::new(workspace, window, cx);
-                    apply_sidebar_root_background(&mut root, cx);
+                    sync_sidebar_material(&mut root, window, cx);
                     root
                 })
             }) {
@@ -335,14 +423,39 @@ fn main() {
 #[cfg(test)]
 #[gpui::test]
 fn sidebar_material_is_disabled_in_tests(cx: &mut gpui::TestAppContext) {
+    let window = cx.add_window(|_, _| gpui::Empty);
     cx.update(|cx| {
-        assert!(!sidebar_material_enabled(cx));
-        let material = SidebarMaterial::system();
-        assert_eq!(
-            material.window_background(),
-            WindowBackgroundAppearance::Opaque
-        );
-        cx.set_global(material);
-        assert!(!sidebar_material_enabled(cx));
+        window
+            .update(cx, |_, window, cx| {
+                assert!(!sidebar_material_enabled(cx));
+                assert_eq!(
+                    SidebarMaterial::system(window).window_background(),
+                    WindowBackgroundAppearance::Opaque,
+                );
+            })
+            .unwrap();
     });
+}
+
+#[cfg(test)]
+#[test]
+fn sidebar_blurs_only_in_an_active_windowed_window_when_allowed() {
+    use WindowBackgroundAppearance::{Blurred, Opaque};
+
+    for blur_allowed in [false, true] {
+        for active in [false, true] {
+            for fullscreen in [false, true] {
+                let expected = match (blur_allowed, active, fullscreen) {
+                    (true, true, false) => Blurred,
+                    _ => Opaque,
+                };
+                assert_eq!(
+                    SidebarMaterial::for_window(blur_allowed, active, fullscreen)
+                        .window_background(),
+                    expected,
+                    "allowed={blur_allowed}, active={active}, fullscreen={fullscreen}"
+                );
+            }
+        }
+    }
 }

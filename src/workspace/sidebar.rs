@@ -6,7 +6,6 @@ use gpui_kit::{
         ActiveTheme as _, Disableable as _, Icon, Placement, Selectable as _, Sizable as _,
         TitleBar,
         button::{Button, ButtonVariants as _},
-        sidebar::SidebarToggleButton,
     },
     div,
     prelude::FluentBuilder as _,
@@ -75,19 +74,28 @@ pub(super) fn sidebar_background(cx: &App) -> Hsla {
 
 impl Workspace {
     fn sidebar_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div().debug_selector(|| "sidebar-toggle".into()).child(
-            SidebarToggleButton::new()
-                .collapsed(!self.sidebar_open)
-                .accessibility_label(if self.sidebar_open {
-                    "Hide sidebar"
+        Button::new("sidebar-toggle")
+            .debug_selector(|| "sidebar-toggle".into())
+            .ghost()
+            .small()
+            .rounded(cx.theme().radius_full())
+            .icon(
+                Icon::new(if self.sidebar_open {
+                    IconName::PanelLeftClose
                 } else {
-                    "Show sidebar"
+                    IconName::PanelLeftOpen
                 })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.sidebar_open = !this.sidebar_open;
-                    cx.notify();
-                })),
-        )
+                .size_4(),
+            )
+            .accessibility_label(if self.sidebar_open {
+                "Hide sidebar"
+            } else {
+                "Show sidebar"
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.sidebar_open = !this.sidebar_open;
+                cx.notify();
+            }))
     }
 
     fn project_controls(&self, compact: bool, cx: &mut Context<Self>) -> Div {
@@ -102,7 +110,11 @@ impl Workspace {
             Button::new("project-actions")
                 .debug_selector(|| "project-actions".into())
                 .ghost()
-                .when(compact, |button| button.icon(IconName::Ellipsis))
+                .when(compact, |button| {
+                    button
+                        .rounded(cx.theme().radius_full())
+                        .icon(IconName::Ellipsis)
+                })
                 .when(!compact, |button| {
                     button
                         .w_full()
@@ -114,11 +126,6 @@ impl Workspace {
                         .dropdown_caret(true)
                 })
                 .accessibility_label(format!("Project actions for {title}"))
-                .tooltip(if compact {
-                    format!("Project actions for {title}")
-                } else {
-                    title.to_owned()
-                })
                 .disabled(busy),
             move |_, cx| project_menu(&workspace, cx),
         );
@@ -133,6 +140,7 @@ impl Workspace {
         let search = Button::new("search-outline")
             .debug_selector(|| "search-outline".into())
             .ghost()
+            .rounded(cx.theme().radius_full())
             .icon(IconName::Search)
             .text_color(cx.theme().muted_foreground)
             .accessibility_label("Find a section")
@@ -208,10 +216,10 @@ impl Workspace {
                     Button::new(id)
                         .debug_selector(move || id.into())
                         .ghost()
-                        .rounded(cx.theme().radius)
                         .accessibility_label(label)
                         .when(compact, |button| {
                             button
+                                .rounded(cx.theme().radius_full())
                                 .icon(icon)
                                 .tooltip(label)
                                 .tooltip_placement(Placement::Right)
@@ -232,7 +240,6 @@ impl Workspace {
                         .text_color(color)
                         .selected(selected)
                         .toggled(selected)
-                        .when(selected, |button| button.bg(cx.theme().list_active))
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.navigate_page(page, window, cx)
                         }));
@@ -340,10 +347,165 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::DESTINATIONS;
-    use crate::app_assets::AppAssets;
-    use gpui::{AssetSource as _, SvgRenderer};
-    use std::sync::Arc;
+    use super::*;
+    use crate::{SidebarMaterial, app_assets::AppAssets, apply_workspace_palette};
+    use gpui::{
+        AppContext as _, AssetSource as _, Background, Bounds, Modifiers, SvgRenderer,
+        TestAppContext, VisualTestContext, WindowBounds, WindowOptions, point, rgb, size,
+    };
+    use gpui_kit::component::{Theme, ThemeMode};
+    use std::{sync::Arc, time::Duration};
+
+    #[gpui::test]
+    fn sidebar_solid_light_color_and_dark_fallback_preserve_native_tint(app: &mut TestAppContext) {
+        app.update(|cx| {
+            gpui_kit::init(cx);
+            let light = if cfg!(target_os = "macos") {
+                0xfafbfb
+            } else {
+                0xf5f6f6
+            };
+            for (mode, hex, alpha) in [
+                (ThemeMode::Light, light, 0.90),
+                (ThemeMode::Dark, 0x18181b, 0.94),
+            ] {
+                Theme::change(mode, None, cx);
+                apply_workspace_palette(cx);
+                let solid = Hsla::from(rgb(hex));
+                cx.set_global(SidebarMaterial(false));
+                assert_eq!(sidebar_background(cx), solid);
+                cx.set_global(SidebarMaterial(true));
+                assert_eq!(sidebar_background(cx), solid.opacity(alpha));
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn sidebar_paints_shared_highlights_with_round_icon_buttons(app: &mut TestAppContext) {
+        let data = tempfile::tempdir().unwrap();
+        app.background_executor.allow_parking();
+        let (window, _) = app.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(1200.), px(760.)),
+                    ))),
+                    ..WindowOptions::default()
+                },
+                cx,
+                |window, cx| {
+                    cx.new(|cx| {
+                        Workspace::with_projects(
+                            super::super::Projects::in_directory(data.path().to_path_buf()),
+                            super::super::InstalledCatalog::default(),
+                            window,
+                            cx,
+                        )
+                    })
+                },
+            )
+            .unwrap()
+        });
+        let mut cx = VisualTestContext::from_window(window, app);
+        let marker = Hsla::from(rgb(0x7a135e));
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            cx.update(|_, cx| {
+                cx.set_reduce_motion(true);
+                Theme::change(mode, None, cx);
+                apply_workspace_palette(cx);
+                Theme::global_mut(cx).tokens.popover = marker.into();
+            });
+            cx.run_until_parked();
+
+            let hover = cx.update(|_, cx| cx.theme().list_hover);
+            let selected = cx.update(|_, cx| cx.theme().list_active);
+            assert!(0. < hover.a && hover.a < selected.a && selected.a < 1.);
+            for collapsed in [false, true] {
+                if collapsed {
+                    let toggle = cx.debug_bounds("sidebar-toggle").unwrap();
+                    cx.simulate_click(toggle.center(), Modifiers::default());
+                } else {
+                    let disclosure = cx.debug_bounds("section-disclosure-0").unwrap();
+                    cx.simulate_mouse_move(disclosure.center(), None, Modifiers::default());
+                    assert_eq!(disclosure.size.width, disclosure.size.height);
+                    assert_highlight(&mut cx, disclosure, hover, disclosure.size.height / 2.);
+
+                    let heading = cx.debug_bounds("outline-heading-4").unwrap();
+                    cx.simulate_mouse_move(heading.center(), None, Modifiers::default());
+                    assert_highlight(&mut cx, heading, hover, px(8.));
+                    let root = cx.debug_bounds("current-document").unwrap();
+                    assert_highlight(&mut cx, root, selected, px(8.));
+                    cx.simulate_click(heading.center(), Modifiers::default());
+                    assert_highlight(&mut cx, heading, selected, px(8.));
+                }
+
+                for (id, round) in [
+                    ("sidebar-toggle", true),
+                    ("search-outline", true),
+                    ("project-actions", collapsed),
+                    ("references-tab", collapsed),
+                ] {
+                    let bounds = cx.debug_bounds(id).unwrap();
+                    let radius = if round {
+                        assert_eq!(bounds.size.width, bounds.size.height, "{id}");
+                        bounds.size.height / 2.
+                    } else {
+                        px(8.)
+                    };
+                    cx.simulate_mouse_move(bounds.center(), None, Modifiers::default());
+                    assert_highlight(&mut cx, bounds, hover, radius);
+                    if id == "project-actions" {
+                        cx.executor().advance_clock(Duration::from_secs(1));
+                        cx.run_until_parked();
+                        cx.update(|window, cx| {
+                            let _ = window.draw(cx);
+                            assert!(
+                                !window
+                                    .painted_quads()
+                                    .iter()
+                                    .any(|quad| quad.background == marker.into())
+                            );
+                        });
+                    }
+                }
+                let editor = cx.debug_bounds("editor-tab").unwrap();
+                let radius = if collapsed {
+                    editor.size.height / 2.
+                } else {
+                    px(8.)
+                };
+                assert_highlight(&mut cx, editor, selected, radius);
+            }
+
+            let toggle = cx.debug_bounds("sidebar-toggle").unwrap();
+            cx.simulate_click(toggle.center(), Modifiers::default());
+            let root = cx.debug_bounds("current-document").unwrap();
+            cx.simulate_click(root.center(), Modifiers::default());
+        }
+    }
+
+    fn assert_highlight(
+        cx: &mut VisualTestContext,
+        bounds: Bounds<Pixels>,
+        color: Hsla,
+        radius: Pixels,
+    ) {
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let scale = window.scale_factor();
+            let background = Background::from(color);
+            assert!(
+                window.painted_quads().iter().any(|quad| {
+                    quad.bounds == bounds.scale(scale)
+                        && quad.background == background
+                        && quad.corner_radii.top_left == radius.scale(scale)
+                }),
+                "missing fill {color:?} with radius {radius:?} at {bounds:?}"
+            );
+        });
+    }
 
     #[test]
     fn sidebar_icons_render_from_application_assets() {

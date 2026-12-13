@@ -328,7 +328,8 @@ impl Workspace {
                         notice,
                     })) => {
                         let document = *document;
-                        let generated = matches!(origin, Origin::New | Origin::Sample);
+                        let preview_without_prompt =
+                            matches!(origin, Origin::New | Origin::Sample | Origin::Open(_));
                         let imported = matches!(origin, Origin::Import);
                         let needs_save = matches!(origin, Origin::Recovery | Origin::Import);
                         this.projects.path = if let Origin::Open(path) = origin {
@@ -349,8 +350,9 @@ impl Workspace {
                             this.schedule_autosave(cx);
                         }
                         this.projects.refresh_lists(cx);
-                        // Only app-generated documents are trusted on creation.
-                        this.trusted = generated;
+                        // Explicitly opening a saved project opts into preview. Import
+                        // and recovery still require confirmation before running TeX.
+                        this.trusted = preview_without_prompt;
                         this.request_live_preview(window, cx);
                     }
                     Ok(None) => (),

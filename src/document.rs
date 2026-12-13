@@ -290,32 +290,34 @@ fn validate_marks(block: &Block, index: usize, bytes: &mut usize) -> Result<(), 
 }
 
 impl Document {
+    pub(crate) const DEFAULT_PACKAGES: [&str; 6] = [
+        "amsmath", "babel", "biblatex", "csquotes", "graphicx", "hyperref",
+    ];
+
     pub(crate) fn new() -> Self {
         Self {
             id: Uuid::new_v4(),
             title: String::new(),
             author: String::new(),
             settings: Settings::default(),
-            packages: BTreeMap::from([
-                ("amsmath".into(), BTreeMap::new()),
-                (
-                    "babel".into(),
-                    BTreeMap::from([("language".into(), "english".into())]),
-                ),
-                (
-                    "biblatex".into(),
-                    BTreeMap::from([("sorting".into(), "none".into())]),
-                ),
-                ("csquotes".into(), BTreeMap::new()),
-                ("graphicx".into(), BTreeMap::new()),
-                (
-                    "hyperref".into(),
-                    BTreeMap::from([
-                        ("colorlinks".into(), "true".into()),
-                        ("allcolors".into(), "blue".into()),
-                    ]),
-                ),
-            ]),
+            packages: Self::DEFAULT_PACKAGES
+                .into_iter()
+                .map(|name| {
+                    let options: &[(&str, &str)] = match name {
+                        "babel" => &[("language", "english")],
+                        "biblatex" => &[("sorting", "none")],
+                        "hyperref" => &[("colorlinks", "true"), ("allcolors", "blue")],
+                        _ => &[],
+                    };
+                    (
+                        name.into(),
+                        options
+                            .iter()
+                            .map(|&(key, value)| (key.into(), value.into()))
+                            .collect(),
+                    )
+                })
+                .collect(),
             preamble: String::new(),
             blocks: vec![Block::new(BlockKind::Paragraph)],
             latex_project: None,

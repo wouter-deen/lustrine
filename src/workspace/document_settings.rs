@@ -1,6 +1,6 @@
 use gpui_kit::{
-    App, AppContext as _, Context, Div, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, Styled as _, Subscription, Window,
+    App, AppContext as _, Context, Div, ElementId, Entity, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _,
@@ -287,6 +287,7 @@ impl Workspace {
         let busy = self.projects.edits_blocked();
         let advanced = self.settings_panel.advanced;
         let page_layout = settings_card(
+            "page-layout",
             "Page layout",
             "Start with a preset or choose the paper size and orientation independently.",
             cx,
@@ -350,6 +351,7 @@ impl Workspace {
         .children(self.settings_panel.error_label(cx, |field| field.is_none()));
 
         let margins = settings_card(
+            "margins",
             "Margins",
             "Set the space between the body text and the paper edges.",
             cx,
@@ -412,15 +414,20 @@ impl Workspace {
             field.is_some_and(|field| field != NumberField::BodySize)
         }));
 
-        let typography = settings_card("Typography", "Set the size of normal text (6–36 pt).", cx)
-            .w(px(216.))
-            .max_w_full()
-            .flex_grow_1()
-            .child(self.number_control(NumberField::BodySize))
-            .children(
-                self.settings_panel
-                    .error_label(cx, |field| field == Some(NumberField::BodySize)),
-            );
+        let typography = settings_card(
+            "typography",
+            "Typography",
+            "Set the size of normal text (6–36 pt).",
+            cx,
+        )
+        .w(px(216.))
+        .max_w_full()
+        .flex_grow_1()
+        .child(self.number_control(NumberField::BodySize))
+        .children(
+            self.settings_panel
+                .error_label(cx, |field| field == Some(NumberField::BodySize)),
+        );
 
         div()
             .id("document-settings")
@@ -480,7 +487,7 @@ impl Workspace {
             NumberField::Left => ("cm", "Left margin in centimeters"),
             NumberField::Right => ("cm", "Right margin in centimeters"),
         };
-        settings_field(field.label(), NUMBER_CONTROL_WIDTH).child(
+        settings_field(field.id(), field.label(), NUMBER_CONTROL_WIDTH).child(
             div().debug_selector(move || field.id().into()).child(
                 NumberInput::new(&self.settings_panel.inputs[field as usize])
                     .accessibility_label(accessible)
@@ -505,7 +512,7 @@ impl Workspace {
             .find_map(|&(option, name)| (Some(option) == current).then_some(name))
             .unwrap_or("Customized");
         let weak = cx.entity().downgrade();
-        settings_field(label, PAGE_CONTROL_WIDTH).child(
+        settings_field(id, label, PAGE_CONTROL_WIDTH).child(
             Button::new(id)
                 .debug_selector(move || id.into())
                 .w_full()
@@ -534,7 +541,12 @@ impl Workspace {
     }
 }
 
-fn settings_card(title: &'static str, description: &'static str, cx: &App) -> Div {
+fn settings_card(
+    id: &'static str,
+    title: &'static str,
+    description: &'static str,
+    cx: &App,
+) -> Div {
     div()
         .min_w_0()
         .flex()
@@ -549,12 +561,12 @@ fn settings_card(title: &'static str, description: &'static str, cx: &App) -> Di
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(Label::new(title).font_weight(FontWeight::SEMIBOLD))
+                .child(settings_label(id, title).font_weight(FontWeight::SEMIBOLD))
                 .child(settings_hint(description, cx)),
         )
 }
 
-fn settings_field(label: &'static str, width: Pixels) -> Div {
+fn settings_field(id: &'static str, label: &'static str, width: Pixels) -> Div {
     div()
         .w(width)
         .max_w_full()
@@ -562,7 +574,16 @@ fn settings_field(label: &'static str, width: Pixels) -> Div {
         .flex()
         .flex_col()
         .gap_1()
-        .child(Label::new(label).text_sm().font_weight(FontWeight::MEDIUM))
+        .child(
+            settings_label(id, label)
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM),
+        )
+}
+
+fn settings_label(id: &'static str, text: &'static str) -> Label {
+    // These helpers render multiple labels at the same call site under unkeyed parents.
+    Label::new(text).id((ElementId::from(id), "label"))
 }
 
 fn settings_hint(text: &'static str, cx: &App) -> Div {
@@ -570,4 +591,44 @@ fn settings_hint(text: &'static str, cx: &App) -> Div {
         .text_sm()
         .text_color(cx.theme().muted_foreground)
         .child(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use gpui::{Element as _, RenderOnce as _, Role, TestAppContext, accesskit};
+
+    use super::*;
+
+    #[gpui::test]
+    fn settings_labels_have_distinct_accessibility_ids(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let cx = cx.add_empty_window();
+        cx.update(|window, cx| {
+            let mut ids = HashSet::new();
+            let labels = [
+                ("page-layout", "Page layout"),
+                ("margins", "Margins"),
+                ("typography", "Typography"),
+                ("page-preset", "Preset"),
+                ("paper-size", "Paper size"),
+                ("page-orientation", "Orientation"),
+            ];
+            for (id, text) in labels
+                .into_iter()
+                .chain(NumberField::ALL.map(|field| (field.id(), field.label())))
+            {
+                let label = settings_label(id, text).render(window, cx).into_element();
+                assert!(
+                    ids.insert(label.id().expect("label ID")),
+                    "duplicate ID for {text}"
+                );
+                assert_eq!(label.a11y_role(), Some(Role::Label));
+                let mut node = accesskit::Node::new(Role::Label);
+                label.write_a11y_info(&mut node);
+                assert_eq!(node.value(), Some(text));
+            }
+        });
+    }
 }

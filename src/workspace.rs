@@ -76,6 +76,7 @@ const WORKSPACE_RADIUS: Pixels = px(20.);
 pub(crate) struct Workspace {
     history: History,
     projects: Projects,
+    launcher_history: launcher::LauncherHistory,
     screen: Screen,
     target: EditTarget,
     metadata: Option<(Entity<TextareaState>, Subscription)>,
@@ -207,6 +208,7 @@ impl Workspace {
             settings_panel: SettingsPanel::new(document.settings, window, cx),
             history: History::new(document),
             projects,
+            launcher_history: launcher::LauncherHistory::default(),
             screen,
             target: EditTarget::Body,
             metadata: None,
@@ -600,6 +602,7 @@ impl Workspace {
                 Button::new("undo-document")
                     .ghost()
                     .icon(IconName::Undo2)
+                    .rounded(cx.theme().radius_full())
                     .accessibility_label("Undo document edit")
                     .tooltip("Undo document edit")
                     .disabled(busy || !self.history.can_undo())
@@ -611,6 +614,7 @@ impl Workspace {
                 Button::new("redo-document")
                     .ghost()
                     .icon(IconName::Redo2)
+                    .rounded(cx.theme().radius_full())
                     .accessibility_label("Redo document edit")
                     .tooltip("Redo document edit")
                     .disabled(busy || !self.history.can_redo())
@@ -812,6 +816,7 @@ impl Workspace {
                     .ghost()
                     .small()
                     .icon(IconName::Minus)
+                    .rounded(cx.theme().radius_full())
                     .accessibility_label("Zoom out")
                     .disabled(self.zoom == 0)
                     .on_click(cx.listener(move |this, _, _, cx| this.zoom_to(down, cx))),
@@ -829,6 +834,7 @@ impl Workspace {
                     .ghost()
                     .small()
                     .icon(IconName::Plus)
+                    .rounded(cx.theme().radius_full())
                     .accessibility_label("Zoom in")
                     .disabled(up == ZOOM.len())
                     .on_click(cx.listener(move |this, _, _, cx| this.zoom_to(up, cx))),

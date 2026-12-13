@@ -1,4 +1,10 @@
-use std::{cell::RefCell, collections::BTreeMap, io::Cursor, path::Path, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    io::Cursor,
+    path::Path,
+    sync::{Arc, Weak},
+};
 
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Div, Entity, EntityId, ExternalPaths, FontWeight,
@@ -80,7 +86,7 @@ impl AssetDrag {
                                 .asset_for_row(&row)
                                 .is_some_and(|current| Arc::ptr_eq(&current, &bytes))
                         {
-                            this.select_asset(row.path.clone(), cx);
+                            this.select_asset(row.path.clone(), window, cx);
                             this.preview_asset(bytes.clone(), window, cx);
                         }
                     });
@@ -117,9 +123,12 @@ pub(super) fn asset_insertion(path: &str) -> Result<String, String> {
 }
 
 pub(super) struct Assets {
-    destination: Entity<InputState>,
+    // Recreated on project switch; also scopes drags and async file work to this project.
+    move_destination: Entity<InputState>,
+    grid: bool,
     selected: Option<String>,
     preview: Option<(Arc<[u8]>, Preview)>,
+    thumbnails: RefCell<Thumbnails>,
     status: Option<AssetStatus>,
     picking: bool,
     audit: RefCell<Option<(u64, Audit)>>,
@@ -128,10 +137,12 @@ pub(super) struct Assets {
 impl Assets {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         Self {
-            destination: cx
+            move_destination: cx
                 .new(|cx| InputState::new(window, cx).placeholder("e.g. figures/plot.png")),
+            grid: false,
             selected: None,
             preview: None,
+            thumbnails: RefCell::default(),
             status: None,
             picking: false,
             audit: RefCell::new(None),
@@ -232,26 +243,35 @@ fn preview_image_format(bytes: &[u8]) -> Option<ImageFormat> {
     }
 }
 
+fn decode_asset_image(
+    bytes: &[u8],
+    format: ImageFormat,
+    width: u32,
+    height: u32,
+) -> Option<Arc<RenderImage>> {
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(80 * 1024 * 1024);
+    reader.limits(limits);
+    let mut pixels = reader.decode().ok()?.thumbnail(width, height).to_rgba8();
+    for pixel in pixels.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    Some(Arc::new(RenderImage::new([Frame::new(pixels)])))
+}
+
 fn preview(bytes: &[u8]) -> Preview {
     if let Some(format) = preview_image_format(bytes) {
-        let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
-        let mut limits = Limits::default();
-        limits.max_image_width = Some(4096);
-        limits.max_image_height = Some(4096);
-        limits.max_alloc = Some(80 * 1024 * 1024);
-        reader.limits(limits);
-        return match reader.decode() {
-            Ok(image) => {
-                let mut pixels = image.thumbnail(640, 480).to_rgba8();
-                for pixel in pixels.pixels_mut() {
-                    pixel.0.swap(0, 2);
-                }
-                Preview::Image(Arc::new(RenderImage::new([Frame::new(pixels)])))
-            }
-            Err(_) => Preview::Text(
-                "Image preview unavailable (invalid, unsupported, or too large).".into(),
-            ),
-        };
+        return decode_asset_image(bytes, format, 640, 480).map_or_else(
+            || {
+                Preview::Text(
+                    "Image preview unavailable (invalid, unsupported, or too large).".into(),
+                )
+            },
+            Preview::Image,
+        );
     }
     let prefix = &bytes[..bytes.len().min(4096)];
     let text = match std::str::from_utf8(prefix) {
@@ -276,10 +296,80 @@ fn preview(bytes: &[u8]) -> Preview {
     Preview::Text("No in-app preview for this file format.".into())
 }
 
+// Bound automatic work and decoded storage even for large imports. The detail Preview action
+// remains available for files outside this budget.
+const MAX_THUMBNAILS: usize = 64;
+
+struct Thumbnail {
+    source: Arc<[u8]>,
+    image: Option<Arc<RenderImage>>,
+}
+
+impl Thumbnail {
+    fn decode(source: Arc<[u8]>, format: ImageFormat) -> Self {
+        let image = decode_asset_image(&source, format, 256, 160);
+        Self { source, image }
+    }
+}
+
+#[derive(Default)]
+struct Thumbnails {
+    snapshot: Option<Weak<Bundle>>,
+    entries: BTreeMap<String, Thumbnail>,
+    loading: bool,
+}
+
+impl Thumbnails {
+    fn refresh(&mut self, bundle: &Arc<Bundle>) -> Vec<(String, Arc<[u8]>, ImageFormat)> {
+        let snapshot = Arc::downgrade(bundle);
+        if self.loading
+            || self
+                .snapshot
+                .as_ref()
+                .is_some_and(|last| last.ptr_eq(&snapshot))
+        {
+            return Vec::new();
+        }
+        self.snapshot = Some(snapshot);
+        let mut previous = std::mem::take(&mut self.entries);
+        let mut pending = Vec::new();
+        let candidates = bundle.assets().filter_map(|(path, bytes)| {
+            let format = preview_image_format(bytes).filter(ImageFormat::reading_enabled)?;
+            Some((path, bytes, format))
+        });
+        for (path, bytes, format) in candidates.take(MAX_THUMBNAILS) {
+            if let Some(entry) = previous.remove(path)
+                && std::ptr::eq(entry.source.as_ref(), bytes)
+            {
+                self.entries.insert(path.to_owned(), entry);
+            } else if let Some(source) = bundle.asset(path) {
+                pending.push((path.to_owned(), source, format));
+            }
+        }
+        self.loading = !pending.is_empty();
+        pending
+    }
+
+    fn finish(&mut self, entries: impl IntoIterator<Item = (String, Thumbnail)>) {
+        self.entries.extend(entries);
+        self.loading = false;
+    }
+
+    fn image(&self, path: &str, bytes: &[u8]) -> Option<Arc<RenderImage>> {
+        let entry = self.entries.get(path)?;
+        // A replace can land while a previous snapshot's batch is still in flight.
+        if std::ptr::eq(entry.source.as_ref(), bytes) {
+            entry.image.clone()
+        } else {
+            None
+        }
+    }
+}
+
 impl Workspace {
     pub(super) fn asset_drag(&self, path: String) -> AssetDrag {
         AssetDrag {
-            project: self.assets.destination.entity_id(),
+            project: self.assets.move_destination.entity_id(),
             path,
         }
     }
@@ -289,7 +379,7 @@ impl Workspace {
     }
 
     fn asset_for_row(&self, row: &AssetDrag) -> Option<Arc<[u8]>> {
-        if self.assets.destination.entity_id() != row.project {
+        if self.assets.move_destination.entity_id() != row.project {
             return None;
         }
         self.history
@@ -321,7 +411,7 @@ impl Workspace {
         }
         let paths = paths.paths().to_vec();
         let into_source = target.is_some();
-        let generation = self.assets.destination.clone();
+        let generation = self.assets.move_destination.clone();
         let snapshot = self.history.document().latex_project.clone();
         let original = snapshot.clone();
         let executor = cx.background_executor().clone();
@@ -351,7 +441,7 @@ impl Workspace {
                 })
                 .await;
             let _ = view.update_in(cx, |this, window, cx| {
-                if this.assets.destination != generation {
+                if this.assets.move_destination != generation {
                     return;
                 }
                 this.assets.picking = false;
@@ -371,8 +461,7 @@ impl Workspace {
                         };
                         if applied {
                             this.pause_for_asset_trust(cx);
-                            this.assets.selected = Some(last);
-                            this.assets.preview = None;
+                            this.select_asset(last, window, cx);
                             if !into_source {
                                 this.assets.status = Some(ASSET_SAVE_HINT);
                             }
@@ -410,6 +499,7 @@ impl Workspace {
         old: Option<&str>,
         dest: String,
         bytes: Option<Vec<u8>>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let result = Bundle::update_asset(
@@ -422,8 +512,7 @@ impl Workspace {
             Ok(bundle) => {
                 if self.edit(|doc| doc.latex_project = Some(bundle), cx) {
                     self.pause_for_asset_trust(cx);
-                    self.assets.selected = Some(dest);
-                    self.assets.preview = None;
+                    self.select_asset(dest, window, cx);
                     Some(ASSET_SAVE_HINT)
                 } else {
                     None
@@ -440,8 +529,7 @@ impl Workspace {
         }
         self.assets.picking = true;
         self.assets.status = None;
-        let input = self.assets.destination.clone();
-        let destination = input.read(cx).value().trim().to_string();
+        let generation = self.assets.move_destination.clone();
         let snapshot = self.history.document().latex_project.clone();
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -474,8 +562,8 @@ impl Workspace {
                 }
             }
             .await;
-            let _ = view.update_in(cx, |this, _, cx| {
-                if this.assets.destination != input {
+            let _ = view.update_in(cx, |this, window, cx| {
+                if this.assets.move_destination != generation {
                     return;
                 }
                 this.assets.picking = false;
@@ -487,14 +575,8 @@ impl Workspace {
                                 &this.history.document().latex_project,
                             ) =>
                     {
-                        let dest = old.clone().unwrap_or({
-                            if destination.is_empty() {
-                                name
-                            } else {
-                                destination
-                            }
-                        });
-                        this.apply_asset(old.as_deref(), dest, Some(bytes), cx);
+                        let dest = old.clone().unwrap_or(name);
+                        this.apply_asset(old.as_deref(), dest, Some(bytes), window, cx);
                     }
                     Ok(Some(_)) => {
                         this.assets.status = Some(AssetStatus::Error(
@@ -510,7 +592,12 @@ impl Workspace {
         .detach();
     }
 
-    fn select_asset(&mut self, path: String, cx: &mut Context<Self>) {
+    fn select_asset(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.assets.selected.as_deref() != Some(&path) {
+            self.assets.move_destination.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+            });
+        }
         self.assets.selected = Some(path);
         self.assets.preview = None;
         self.assets.status = None;
@@ -519,7 +606,7 @@ impl Workspace {
 
     fn preview_asset(&mut self, bytes: Arc<[u8]>, window: &mut Window, cx: &mut Context<Self>) {
         let selected = self.assets.selected.clone();
-        let input = self.assets.destination.clone();
+        let generation = self.assets.move_destination.clone();
         let executor = cx.background_executor().clone();
         self.assets.status = Some(AssetStatus::Info("Loading preview…"));
         cx.notify();
@@ -527,7 +614,7 @@ impl Workspace {
             let sample = bytes.clone();
             let decoded = executor.spawn(async move { preview(&sample) }).await;
             let _ = view.update_in(cx, |this, _, cx| {
-                if this.assets.destination == input && this.assets.selected == selected {
+                if this.assets.move_destination == generation && this.assets.selected == selected {
                     this.assets.preview = Some((bytes, decoded));
                     this.assets.status = None;
                     cx.notify();
@@ -537,8 +624,38 @@ impl Workspace {
         .detach();
     }
 
+    fn load_asset_thumbnails(&self, bundle: &Arc<Bundle>, cx: &Context<Self>) {
+        let pending = self.assets.thumbnails.borrow_mut().refresh(bundle);
+        if pending.is_empty() {
+            return;
+        }
+        let generation = self.assets.move_destination.entity_id();
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |view, cx| {
+            let entries = executor
+                .spawn(async move {
+                    pending
+                        .into_iter()
+                        .map(|(path, source, format)| (path, Thumbnail::decode(source, format)))
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = view.update(cx, |this, cx| {
+                if this.assets.move_destination.entity_id() != generation {
+                    return;
+                }
+                this.assets.thumbnails.get_mut().finish(entries);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn assets_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let document = self.history.document();
+        if let Some(bundle) = &document.latex_project {
+            self.load_asset_thumbnails(bundle, cx);
+        }
         let bundle = document.latex_project.as_deref();
         let selected = self
             .assets
@@ -558,24 +675,35 @@ impl Workspace {
             .into_iter()
             .flat_map(Bundle::assets)
             .collect::<Vec<_>>();
+        let grid = self.assets.grid;
         let mut content = div().flex().flex_col().gap_4().pb_4();
         if files.is_empty() {
             content = content
                 .children(self.asset_status(cx))
-                .child(self.empty_assets(busy, cx))
-                .child(self.asset_destination(None, busy, cx));
+                .child(self.empty_assets(busy, cx));
         } else {
             let count = files.len();
-            let list = asset_card(cx).flex_basis(px(236.)).flex_grow_1().child(
-                div()
-                    .max_h(px(336.))
-                    .overflow_y_scrollbar()
-                    .id("bundled-asset-rows")
-                    .p_2()
-                    .children(files.into_iter().enumerate().map(|(index, (path, bytes))| {
-                        self.asset_file_row(index, path, bytes.len(), busy, cx)
-                    })),
-            );
+            let files = asset_card(cx)
+                .flex_basis(px(if grid { 352. } else { 236. }))
+                .flex_grow_1()
+                .child(
+                    div()
+                        .max_h(px(336.))
+                        .overflow_y_scrollbar()
+                        .id("bundled-asset-rows")
+                        .child(
+                            div()
+                                .flex()
+                                .p_2()
+                                .when(grid, |grid| grid.flex_wrap().gap_2())
+                                .when(!grid, |list| list.flex_col())
+                                .children(files.into_iter().enumerate().map(
+                                    |(index, (path, bytes))| {
+                                        self.asset_file_row(index, path, bytes, busy, cx)
+                                    },
+                                )),
+                        ),
+                );
             content = content
                 .child(
                     div()
@@ -598,21 +726,28 @@ impl Workspace {
                                     cx,
                                 )),
                         )
-                        .child(self.add_asset_button(busy, cx)),
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(self.asset_view_button(cx))
+                                .child(self.add_asset_button(busy, cx)),
+                        ),
                 )
                 .children(self.asset_status(cx))
-                .child(self.asset_destination(selected.as_ref().map(|(path, _)| *path), busy, cx))
                 .child(
                     div()
                         .flex()
                         .flex_wrap()
                         .items_start()
                         .gap_4()
-                        .child(list)
+                        .child(files)
                         .child(self.asset_details(selected, audit, busy, cx)),
                 )
                 .child(asset_hint(
-                    "Drag a file row over Editor in the sidebar, then drop it in Source.",
+                    "Drag a bundled file over Editor in the sidebar, then drop it in Source.",
                     cx,
                 ));
         }
@@ -651,6 +786,23 @@ impl Workspace {
             .overflow_y_scrollbar()
             .id("assets-panel")
             .child(content)
+    }
+
+    fn asset_view_button(&self, cx: &Context<Self>) -> Button {
+        let (label, icon) = if self.assets.grid {
+            ("List view", IconName::List)
+        } else {
+            ("Grid view", IconName::LayoutGrid)
+        };
+        Button::new("toggle-asset-view")
+            .debug_selector(|| "toggle-asset-view".into())
+            .label(label)
+            .icon(icon)
+            .outline()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.assets.grid = !this.assets.grid;
+                cx.notify();
+            }))
     }
 
     fn add_asset_button(&self, busy: bool, cx: &Context<Self>) -> Button {
@@ -732,12 +884,14 @@ impl Workspace {
         &self,
         index: usize,
         path: &str,
-        size: usize,
+        bytes: &[u8],
         busy: bool,
         cx: &Context<Self>,
     ) -> gpui_kit::AnyElement {
         let (folder, name) = path.rsplit_once('/').unwrap_or(("Project root", path));
+        let grid = self.assets.grid;
         let selected = self.assets.selected.as_deref() == Some(path);
+        let visual = self.asset_visual(path, bytes, grid, cx);
         let path = path.to_owned();
         let drag = self.asset_drag(path.clone());
         let context = drag.clone();
@@ -750,6 +904,14 @@ impl Workspace {
             .items_center()
             .gap_1()
             .rounded_md()
+            .when(grid, |tile| {
+                tile.relative()
+                    .w(px(150.))
+                    .max_w_full()
+                    .flex_shrink_0()
+                    .border_1()
+                    .border_color(cx.theme().border)
+            })
             .when(selected, |row| row.bg(cx.theme().list_active))
             .on_drag(drag, |drag, _, _, cx| drag.drag_preview(cx))
             .child(
@@ -757,7 +919,8 @@ impl Workspace {
                     .debug_selector(move || format!("asset-row-{index}"))
                     .flex_1()
                     .min_w_0()
-                    .h(px(48.))
+                    .h(px(if grid { 128. } else { 48. }))
+                    .when(grid, |button| button.px_2())
                     .ghost()
                     .selected(selected)
                     .when(selected, |button| button.bg(cx.theme().list_active))
@@ -768,33 +931,60 @@ impl Workspace {
                             .flex()
                             .flex_1()
                             .min_w_0()
-                            .items_center()
-                            .gap_3()
+                            .when(grid, |tile| tile.flex_col().gap_1())
+                            .when(!grid, |row| row.items_center().gap_3())
                             .text_left()
-                            .child(icon_tile(IconName::FileText, cx))
+                            .child(visual)
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .child(asset_heading(name.to_owned()).truncate())
-                                    .child(asset_hint(folder.to_owned(), cx).truncate()),
+                                    .child(asset_hint(folder.to_owned(), cx).truncate())
+                                    .when(grid, |label| {
+                                        label.child(asset_hint(asset_size(bytes.len()), cx))
+                                    }),
                             )
-                            .child(asset_hint(asset_size(size), cx).flex_shrink_0()),
+                            .when(!grid, |row| {
+                                row.child(asset_hint(asset_size(bytes.len()), cx).flex_shrink_0())
+                            }),
                     )
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.select_asset(path.clone(), cx)),
-                    ),
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_asset(path.clone(), window, cx)
+                    })),
             )
-            .child(menu_button(
-                Button::new(("asset-actions", index))
-                    .ghost()
-                    .small()
-                    .icon(IconName::Ellipsis)
-                    .accessibility_label(format!("Actions for {name}"))
-                    .tooltip("File actions"),
-                move |_, cx| more.menu(&more_view, busy, cx),
-            ));
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .when(grid, |actions| actions.absolute().top_1().right_1())
+                    .child(menu_button(
+                        Button::new(("asset-actions", index))
+                            .ghost()
+                            .small()
+                            .when(grid, |button| button.bg(cx.theme().background))
+                            .icon(IconName::Ellipsis)
+                            .rounded(cx.theme().radius_full())
+                            .accessibility_label(format!("Actions for {name}"))
+                            .tooltip("File actions"),
+                        move |_, cx| more.menu(&more_view, busy, cx),
+                    )),
+            );
         context_menu(row, move |_, cx| context.menu(&view, busy, cx))
+    }
+
+    fn asset_visual(&self, path: &str, bytes: &[u8], grid: bool, cx: &Context<Self>) -> Div {
+        let thumbnail = self.assets.thumbnails.borrow().image(path, bytes);
+        match thumbnail {
+            Some(image) => div()
+                .size(px(34.))
+                .flex_shrink_0()
+                .rounded_md()
+                .overflow_hidden()
+                .bg(cx.theme().muted)
+                .child(img(image).size_full()),
+            None => icon_tile(asset_icon(path), cx),
+        }
+        .when(grid, |visual| visual.w_full().h(px(64.)))
     }
 
     fn asset_details(
@@ -842,7 +1032,7 @@ impl Workspace {
                 .flex()
                 .items_center()
                 .gap_3()
-                .child(icon_tile(IconName::FileText, cx))
+                .child(self.asset_visual(path, &bytes, false, cx))
                 .child(
                     div()
                         .flex_1()
@@ -903,6 +1093,7 @@ impl Workspace {
                 })
             },
         )
+        .child(self.asset_destination(path, busy, cx))
         .child(match audit.used.get(path) {
             Some(locations) => uses.children(locations.iter().cloned().enumerate().map(
                 |(index, location)| {
@@ -916,54 +1107,52 @@ impl Workspace {
         })
     }
 
-    fn asset_destination(&self, selected: Option<&str>, busy: bool, cx: &Context<Self>) -> Div {
-        asset_card(cx)
+    fn asset_destination(&self, path: &str, busy: bool, cx: &Context<Self>) -> Div {
+        let asset = self.asset_drag(path.to_owned());
+        div()
+            .debug_selector(|| "move-asset-controls".into())
             .flex()
             .flex_col()
             .gap_2()
-            .p_3()
-            .child(asset_heading("Relative path"))
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .pt_3()
+            .child(asset_heading("Move or rename"))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .gap_2()
+                    .child(div().flex_basis(px(200.)).flex_grow_1().min_w_0().child(
+                        Input::new(&self.assets.move_destination).aria_label("New relative path"),
+                    ))
                     .child(
-                        div()
-                            .flex_basis(px(200.))
-                            .flex_grow_1()
-                            .min_w_0()
-                            .child(Input::new(&self.assets.destination).aria_label("Relative path")),
-                    )
-                    .when_some(selected, |row, path| {
-                        let move_path = path.to_owned();
-                        row.child(
-                            Button::new("move-asset")
-                                .label("Move to Relative Path")
-                                .outline()
-                                .disabled(busy)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let dest =
-                                        this.assets.destination.read(cx).value().trim().to_string();
-                                    if !this.projects.edits_blocked()
-                                        && !this.assets.picking
-                                        && dest != move_path
-                                    {
-                                        this.apply_asset(Some(&move_path), dest, None, cx);
-                                    }
-                                })),
-                        )
-                    }),
+                        Button::new("move-asset")
+                            .debug_selector(|| "move-asset".into())
+                            .label("Move to Relative Path")
+                            .outline()
+                            .disabled(busy)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let dest = this
+                                    .assets
+                                    .move_destination
+                                    .read(cx)
+                                    .value()
+                                    .trim()
+                                    .to_string();
+                                if !this.projects.edits_blocked()
+                                    && !this.assets.picking
+                                    && this.assets.selected.as_deref() == Some(asset.path.as_str())
+                                    && this.has_asset_drag(&asset)
+                                    && dest != asset.path
+                                {
+                                    this.apply_asset(Some(&asset.path), dest, None, window, cx);
+                                }
+                            })),
+                    ),
             )
-            .child(asset_hint(
-                if selected.is_some() {
-                    "Set a path for Add File or move the selected file. Moving does not update LaTeX source."
-                } else {
-                    "Optional for Add File. Leave blank to use the file’s original name."
-                },
-                cx,
-            ))
+            .child(asset_hint("Moving does not update LaTeX source.", cx))
     }
 }
 
@@ -989,6 +1178,22 @@ fn asset_hint(text: impl Into<gpui_kit::SharedString>, cx: &Context<Workspace>) 
         .child(text.into())
 }
 
+fn asset_icon(path: &str) -> IconName {
+    match asset_format(path).as_str() {
+        "PNG" | "JPG" | "JPEG" | "GIF" | "WEBP" | "SVG" | "EPS" | "BMP" | "TIFF" => {
+            IconName::FileImage
+        }
+        "TEX" | "STY" | "CLS" | "LTX" | "TIKZ" | "LUA" | "PY" | "JSON" | "XML" => {
+            IconName::FileCode
+        }
+        "CSV" | "TSV" | "XLS" | "XLSX" | "ODS" => IconName::FileSpreadsheet,
+        "PDF" | "TXT" | "MD" | "RTF" | "DOC" | "DOCX" => IconName::FileText,
+        "OTF" | "TTF" | "WOFF" | "WOFF2" => IconName::FileType,
+        "ZIP" | "GZ" | "TAR" | "7Z" => IconName::FileArchive,
+        _ => IconName::File,
+    }
+}
+
 fn asset_format(path: &str) -> String {
     Path::new(path)
         .extension()
@@ -1009,24 +1214,25 @@ fn asset_size(bytes: usize) -> String {
 mod tests {
     use super::*;
 
-    #[gpui::test]
-    fn management_row_menus_act_on_the_clicked_item(app: &mut gpui::TestAppContext) {
-        use gpui::{Modifiers, MouseButton, VisualTestContext, WindowOptions};
-        use gpui_kit::component::WindowExt as _;
-
-        app.background_executor.allow_parking();
-        let data = tempfile::tempdir().unwrap();
+    fn test_png() -> Vec<u8> {
         let mut png = Cursor::new(Vec::new());
         image::RgbaImage::new(1, 1)
             .write_to(&mut png, ImageFormat::Png)
             .unwrap();
-        let assets = Bundle::update_asset(
-            None,
-            None,
-            "figures/plot.png".into(),
-            Some(png.into_inner()),
-        )
-        .unwrap();
+        png.into_inner()
+    }
+
+    #[gpui::test]
+    fn management_row_menus_act_on_the_clicked_item(app: &mut gpui::TestAppContext) {
+        use gpui::{
+            Bounds, Modifiers, MouseButton, VisualTestContext, WindowBounds, WindowOptions, size,
+        };
+        use gpui_kit::component::WindowExt as _;
+
+        app.background_executor.allow_parking();
+        let data = tempfile::tempdir().unwrap();
+        let assets =
+            Bundle::update_asset(None, None, "figures/plot.png".into(), Some(test_png())).unwrap();
         let assets = Bundle::update_asset(
             Some(&assets),
             None,
@@ -1046,7 +1252,15 @@ mod tests {
         let root = data.path().to_path_buf();
         let (window, workspace) = app.update(|cx| {
             gpui_kit::init(cx);
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(1200.), px(760.)),
+                    cx,
+                ))),
+                ..WindowOptions::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| {
                     let mut view = Workspace::with_projects(
                         super::super::Projects::in_directory(root),
@@ -1080,9 +1294,23 @@ mod tests {
         };
 
         click(&mut cx, "assets-tab");
+        let first = cx.debug_bounds("asset-row-0").unwrap();
+        let second = cx.debug_bounds("asset-row-1").unwrap();
+        assert_eq!(first.origin.x, second.origin.x);
+        assert!(first.origin.y < second.origin.y);
+        assert!(cx.debug_bounds("move-asset-controls").is_none());
         click(&mut cx, "asset-row-1");
+        assert!(cx.debug_bounds("move-asset-controls").is_some());
         choose(&mut cx, "asset-row-0", "down enter");
         assert_eq!(clipboard(), "figures/plot.png");
+        workspace.read_with(&cx, |view, _| {
+            assert_eq!(view.assets.selected.as_deref(), Some("notes.txt"));
+        });
+        click(&mut cx, "toggle-asset-view");
+        let first = cx.debug_bounds("asset-row-0").unwrap();
+        let second = cx.debug_bounds("asset-row-1").unwrap();
+        assert_eq!(first.origin.y, second.origin.y);
+        assert!(first.origin.x < second.origin.x);
         workspace.read_with(&cx, |view, _| {
             assert_eq!(view.assets.selected.as_deref(), Some("notes.txt"));
         });
@@ -1092,11 +1320,92 @@ mod tests {
             assert!(matches!(view.assets.preview, Some((_, Preview::Image(_)))));
         });
 
+        click(&mut cx, "toggle-asset-view");
+        workspace.read_with(&cx, |view, _| {
+            assert!(!view.assets.grid);
+            assert_eq!(view.assets.selected.as_deref(), Some("figures/plot.png"));
+        });
+        let set_move_path = |cx: &mut VisualTestContext, path: &str| {
+            cx.update(|window, cx| {
+                let input = workspace.read(cx).assets.move_destination.clone();
+                input.update(cx, |input, cx| input.set_value(path, window, cx));
+            });
+        };
+        let csv = data.path().join("table.csv");
+        std::fs::write(&csv, b"x,y\n1,2\n").unwrap();
+        set_move_path(&mut cx, "data/other.csv");
+        click(&mut cx, "add-asset");
+        assert!(app.did_prompt_for_paths());
+        app.simulate_path_prompt_response(|_| Some(vec![csv]));
+        cx.run_until_parked();
+        workspace.read_with(&cx, |view, _| {
+            let bundle = view.history.document().latex_project.as_ref().unwrap();
+            assert!(bundle.asset("table.csv").is_some());
+            assert!(bundle.asset("data/other.csv").is_none());
+        });
+        set_move_path(&mut cx, "data/other.csv");
+        click(&mut cx, "move-asset");
+        workspace.read_with(&cx, |view, _| {
+            let bundle = view.history.document().latex_project.as_ref().unwrap();
+            assert!(bundle.asset("table.csv").is_none());
+            assert_eq!(
+                bundle.asset("data/other.csv").as_deref(),
+                Some(&b"x,y\n1,2\n"[..])
+            );
+        });
+
         click(&mut cx, "references-tab");
         choose(&mut cx, "reference-entry-1", "down enter");
         assert_eq!(clipboard(), "second");
         choose(&mut cx, "reference-entry-1", "down down enter");
         cx.update(|window, cx| assert!(window.has_active_dialog(cx)));
+    }
+
+    #[test]
+    fn thumbnails_bound_work_and_cache_successes_and_failures_by_contents() {
+        let path = "a.png";
+        let png = test_png();
+        let broken = png[..8].to_vec();
+        let mut bundle = Bundle::update_asset(None, None, path.into(), Some(png.clone())).unwrap();
+        for index in 0..MAX_THUMBNAILS {
+            bundle = Bundle::update_asset(
+                Some(&bundle),
+                None,
+                format!("z-{index:02}.png"),
+                Some(broken.clone()),
+            )
+            .unwrap();
+        }
+        let mut cache = Thumbnails::default();
+        let pending = cache.refresh(&bundle);
+        assert_eq!(pending.len(), MAX_THUMBNAILS);
+        assert!(cache.refresh(&bundle).is_empty());
+        cache.finish(
+            pending
+                .into_iter()
+                .map(|(path, source, format)| (path, Thumbnail::decode(source, format))),
+        );
+        let bytes = bundle.asset(path).unwrap();
+        let first = cache.image(path, &bytes).unwrap();
+        let invalid = bundle.asset("z-00.png").unwrap();
+        assert!(cache.image("z-00.png", &invalid).is_none());
+        assert!(
+            !cache
+                .entries
+                .contains_key(&format!("z-{:02}.png", MAX_THUMBNAILS - 1))
+        );
+
+        let bundle =
+            Bundle::update_asset(Some(&bundle), None, "notes.txt".into(), Some(vec![0])).unwrap();
+        assert!(cache.refresh(&bundle).is_empty());
+        assert!(Arc::ptr_eq(&first, &cache.image(path, &bytes).unwrap()));
+
+        let replaced =
+            Bundle::update_asset(Some(&bundle), Some(path), path.into(), Some(broken)).unwrap();
+        assert!(cache.image(path, &replaced.asset(path).unwrap()).is_none());
+        let pending = cache.refresh(&replaced);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].0, path);
     }
 
     #[test]

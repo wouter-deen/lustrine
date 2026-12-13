@@ -26,7 +26,7 @@ use super::{
     sidebar::WorkspacePage,
 };
 use crate::{
-    document::PackageSource,
+    document::{Document, PackageSource},
     package_options::{OptionKind, PackageOption, options_for, valid_package_name},
 };
 
@@ -538,6 +538,7 @@ impl Workspace {
             || self.packages.document_generation != target.document_generation
             || document.imported_latex().is_some()
             || document.packages.contains_key(&target.name) == enabled
+            || (!enabled && Document::DEFAULT_PACKAGES.contains(&target.name.as_str()))
             || (enabled
                 && (!valid_package_name(&target.name)
                     || self.packages.is_installed(&target.name) != Some(true)
@@ -689,7 +690,7 @@ impl Workspace {
                         } else if document.packages.is_empty() {
                             "No packages have been added to this document. Use Manage installed to enable one."
                         } else {
-                            "Uncheck a managed package to disable it for this document."
+                            "Uncheck an added package to disable it. Default packages stay enabled."
                         },
                         cx,
                     )
@@ -860,6 +861,7 @@ impl Workspace {
         let document = self.history.document();
         let enabled = document.packages.contains_key(name);
         let installed = self.packages.is_installed(name);
+        let locked_default = enabled && Document::DEFAULT_PACKAGES.contains(&name);
         let valid = valid_package_name(name);
         let busy = self.projects.edits_blocked();
         let status = match (source, enabled) {
@@ -872,6 +874,7 @@ impl Workspace {
             (Some(PackageSource::BuiltIn), false) => Some("Loaded by Lustrine"),
             (Some(PackageSource::Manual), false) => Some("Loaded by custom preamble"),
             (None, _) if !valid => Some("Unsupported package name"),
+            (None, _) if locked_default => Some("Included by default"),
             _ => None,
         };
         let in_enabled_view = matches!(list, List::Enabled);
@@ -905,7 +908,9 @@ impl Workspace {
             .when(!in_enabled_view, |checkbox| checkbox.small())
             .label(shown_name.to_owned())
             .accessibility_label(match status {
-                Some(status) if !in_enabled_view => format!("{shown_name}: {status}"),
+                Some(status) if !in_enabled_view || locked_default => {
+                    format!("{shown_name}: {status}")
+                }
                 _ if enabled && source.is_some() => {
                     format!("Managed entry for {shown_name}")
                 }
@@ -915,7 +920,10 @@ impl Workspace {
                 checkbox.tooltip(status)
             })
             .checked(enabled || source.is_some())
-            .disabled(busy || (!enabled && (!valid || source.is_some() || installed != Some(true))))
+            .disabled(
+                busy || locked_default
+                    || (!enabled && (!valid || source.is_some() || installed != Some(true))),
+            )
             .on_change(move |checked, _, cx| {
                 let _ = toggle.update(cx, |view, cx| {
                     view.set_package_enabled(&toggle_target, *checked, cx)
@@ -1311,6 +1319,7 @@ fn pager<T>(
             .child(
                 Button::new("previous-page")
                     .icon(IconName::ChevronLeft)
+                    .rounded(cx.theme().radius_full())
                     .accessibility_label(format!("Previous page: {}", list.search_label()))
                     .disabled(index == 0)
                     .on_click(move |_, _, cx| {
@@ -1327,6 +1336,7 @@ fn pager<T>(
             .child(
                 Button::new("next-page")
                     .icon(IconName::ChevronRight)
+                    .rounded(cx.theme().radius_full())
                     .accessibility_label(format!("Next page: {}", list.search_label()))
                     .disabled(index + 1 == page.count)
                     .on_click(move |_, _, cx| {
@@ -1491,6 +1501,7 @@ fn integer_controls(
     let step = |id, icon, label: &'static str, to: Option<u8>| {
         Button::new(id)
             .icon(icon)
+            .rounded(cx.theme().radius_full())
             .accessibility_label(format!("{label} {name}"))
             .disabled(busy || to.is_none())
             .on_click(cx.listener(move |dialog, _, _, cx| {
@@ -1858,5 +1869,34 @@ mod tests {
                 assert!(!view.history.document().packages.contains_key("xcolor"));
             })
         });
+
+        let defaults = Document::new();
+        let expected = defaults.packages.clone();
+        cx.update(|window, cx| {
+            workspace.update(cx, |view, cx| {
+                view.replace_document(defaults, window, cx);
+                view.packages.installed = Load::Ready(expected.keys().cloned().collect());
+                view.packages
+                    .installed_search
+                    .input
+                    .update(cx, |input, cx| {
+                        input.set_value("babel", window, cx);
+                    });
+                view.active_page = WorkspacePage::Packages;
+                for name in Document::DEFAULT_PACKAGES {
+                    view.set_package_enabled(&view.package_target(name), false, cx);
+                }
+                assert_eq!(view.history.document().packages, expected);
+            });
+        });
+        cx.run_until_parked();
+        let babel = cx.debug_bounds("enabled-package-check-babel").unwrap();
+        cx.simulate_click(babel.center(), Modifiers::default());
+        assert!(cx.debug_bounds("options-package-babel").is_some());
+        let manage = cx.debug_bounds("manage-installed-packages").unwrap();
+        cx.simulate_click(manage.center(), Modifiers::default());
+        let babel = cx.debug_bounds("installed-package-check-babel").unwrap();
+        cx.simulate_click(babel.center(), Modifiers::default());
+        cx.update(|_, cx| assert_eq!(workspace.read(cx).history.document().packages, expected));
     }
 }

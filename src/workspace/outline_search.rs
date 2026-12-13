@@ -77,17 +77,37 @@ struct OutlineEntry {
     title: String,
     filename: Option<String>,
     kind: OutlineKind,
+    lowercase_source: String,
 }
 
 impl OutlineEntry {
-    fn matches(&self, query: &str) -> bool {
-        query.is_empty()
-            || self.title.to_lowercase().contains(query)
+    fn matches_label(&self, query: &str) -> bool {
+        self.title.to_lowercase().contains(query)
             || self
                 .filename
                 .as_ref()
                 .is_some_and(|name| name.to_lowercase().contains(query))
     }
+}
+
+struct OutlineResult {
+    entry_index: usize,
+    source_only: bool,
+}
+
+fn search_entries(entries: &[OutlineEntry], query: &str) -> Vec<OutlineResult> {
+    let query = query.trim().to_lowercase();
+    entries
+        .iter()
+        .enumerate()
+        .filter_map(|(entry_index, entry)| {
+            let label_match = entry.matches_label(&query);
+            (label_match || entry.lowercase_source.contains(&query)).then_some(OutlineResult {
+                entry_index,
+                source_only: !label_match,
+            })
+        })
+        .collect()
 }
 
 fn outline_entries(document: &Document, path: Option<&Path>) -> Vec<OutlineEntry> {
@@ -104,6 +124,11 @@ fn outline_entries(document: &Document, path: Option<&Path>) -> Vec<OutlineEntry
         title: title.into(),
         filename: filename.filter(|name| *name != title).map(str::to_owned),
         kind: OutlineKind::Document,
+        // Index what the source editor displays, not the generated document.
+        lowercase_source: document
+            .section_source(None)
+            .unwrap_or_default()
+            .to_lowercase(),
     };
     std::iter::once(root)
         .chain(document.blocks.iter().filter_map(|block| {
@@ -119,6 +144,10 @@ fn outline_entries(document: &Document, path: Option<&Path>) -> Vec<OutlineEntry
                 title: title.into(),
                 filename: None,
                 kind,
+                lowercase_source: document
+                    .section_source(Some(block.id))
+                    .unwrap_or_default()
+                    .to_lowercase(),
             })
         }))
         .collect()
@@ -143,7 +172,7 @@ struct OutlineSearch {
     workspace: WeakEntity<Workspace>,
     target: OutlineTarget,
     entries: Vec<OutlineEntry>,
-    matches: Vec<usize>,
+    matches: Vec<OutlineResult>,
     selected: Option<IndexPath>,
     _workspace_updates: Subscription,
 }
@@ -155,10 +184,9 @@ impl OutlineSearch {
             .is_some_and(|view| self.target.is_current(view.read(cx)))
     }
 
-    fn entry(&self, index: IndexPath) -> Option<&OutlineEntry> {
-        self.matches
-            .get(index.row)
-            .map(|&entry| &self.entries[entry])
+    fn result(&self, index: IndexPath) -> Option<(&OutlineEntry, &OutlineResult)> {
+        let result = self.matches.get(index.row)?;
+        Some((&self.entries[result.entry_index], result))
     }
 }
 
@@ -179,14 +207,7 @@ impl ListDelegate for OutlineSearch {
         window: &mut Window,
         cx: &mut Context<ListState<Self>>,
     ) -> Task<()> {
-        let query = query.trim().to_lowercase();
-        self.matches.clear();
-        self.matches.extend(
-            self.entries
-                .iter()
-                .enumerate()
-                .filter_map(|(index, entry)| entry.matches(&query).then_some(index)),
-        );
+        self.matches = search_entries(&self.entries, query);
         // Kit's initial selection is based on the previous render's row count.
         // Reset it against the new results, including when leaving an empty list.
         cx.defer_in(window, |list, window, cx| {
@@ -203,7 +224,7 @@ impl ListDelegate for OutlineSearch {
         _: &mut Window,
         cx: &mut Context<ListState<Self>>,
     ) -> Option<ListItem> {
-        let entry = self.entry(index)?;
+        let (entry, result) = self.result(index)?;
         let selector = entry.section.map_or_else(
             || "outline-search-root".into(),
             |id| format!("outline-search-result-{id}"),
@@ -213,10 +234,15 @@ impl ListDelegate for OutlineSearch {
             None => entry.title.clone(),
         };
         let kind = entry.kind.label();
+        let detail = if result.source_only {
+            format!("{kind} · Source match")
+        } else {
+            kind.into()
+        };
         Some(
             ListItem::new(selector.clone())
                 .debug_selector(move || selector)
-                .accessibility_label(format!("{label}, {kind}"))
+                .accessibility_label(format!("{label}, {detail}"))
                 .h(px(32.))
                 .pl(px(entry.kind.indent()))
                 .rounded_md()
@@ -229,7 +255,7 @@ impl ListDelegate for OutlineSearch {
                         .pl_2()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child(kind),
+                        .child(detail),
                 ),
         )
     }
@@ -240,7 +266,7 @@ impl ListDelegate for OutlineSearch {
         cx: &mut Context<ListState<Self>>,
     ) -> impl gpui_kit::IntoElement {
         let (selector, message) = if self.is_current(cx) {
-            ("outline-search-empty", "No titles match your search.")
+            ("outline-search-empty", "No matches in this document.")
         } else {
             (
                 "outline-search-unavailable",
@@ -265,7 +291,7 @@ impl ListDelegate for OutlineSearch {
     }
 
     fn confirm(&mut self, _: bool, window: &mut Window, cx: &mut Context<ListState<Self>>) {
-        let Some(entry) = self.selected.and_then(|index| self.entry(index)) else {
+        let Some((entry, _)) = self.selected.and_then(|index| self.result(index)) else {
             return;
         };
         let section = entry.section;
@@ -294,9 +320,9 @@ impl Workspace {
         let workspace = cx.entity();
         let document = self.history.document();
         let scope = if document.imported_latex().is_some() {
-            "Search the document title, main .tex filename, and section headings in this project."
+            "Search titles, source, and the main .tex filename in this document."
         } else {
-            "Search the document title and section headings in this project only."
+            "Search titles and source in this document."
         };
         let entries = outline_entries(document, self.projects.path.as_deref());
         let target = OutlineTarget {
@@ -308,7 +334,7 @@ impl Workspace {
                 OutlineSearch {
                     workspace: workspace.downgrade(),
                     target,
-                    matches: (0..entries.len()).collect(),
+                    matches: search_entries(&entries, ""),
                     entries,
                     selected: None,
                     _workspace_updates: cx.observe(&workspace, |_, _, cx| cx.notify()),
@@ -328,7 +354,7 @@ impl Workspace {
             dialog
                 .centered()
                 .entrance(DialogEntrance::None)
-                .title("Find a section")
+                .title("Search document")
                 .child(
                     div()
                         .id("outline-search")
@@ -347,7 +373,7 @@ impl Workspace {
                             div()
                                 .debug_selector(|| "outline-search-results".into())
                                 .h(px(264.).min(window.viewport_size().height * 0.44))
-                                .child(List::new(&list).search_placeholder("Search titles…")),
+                                .child(List::new(&list).search_placeholder("Search document…")),
                         ),
                 )
         });
@@ -356,51 +382,172 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use gpui::{Bounds, Modifiers, TestAppContext, VisualTestContext, WindowBounds, WindowOptions};
+
     use super::*;
-    use crate::document::Block;
+    use crate::{
+        document::Block,
+        workspace::{InstalledCatalog, Projects},
+    };
+
+    fn hits(entries: &[OutlineEntry], query: &str) -> Vec<(Option<Uuid>, bool)> {
+        search_entries(entries, query)
+            .into_iter()
+            .map(|result| (entries[result.entry_index].section, result.source_only))
+            .collect()
+    }
 
     #[test]
-    fn only_root_and_heading_titles_are_searchable_in_document_order() {
+    fn searches_titles_and_immediate_source_in_document_order() {
+        use BlockKind::*;
+
         let mut document = Document::new();
         document.title = "Writing Notes".into();
+        document.preamble = "% preambleonly".into();
         document.blocks = [
-            (BlockKind::RawLatex, "needle in body"),
-            (BlockKind::Heading, " Première Étude "),
-            (BlockKind::Subheading, "   "),
-            (BlockKind::Subsubheading, "Detailed Results"),
+            (RawLatex, "needle in front matter"),
+            (Heading, " Première Étude "),
+            (RawLatex, "parent body"),
+            (Subheading, "   "),
+            (Paragraph, "Café & tea"),
+            (Subsubheading, "Detailed Results"),
+            (RawLatex, "needle in deepest scope\nneedle again"),
+            (Heading, "Appendix"),
+            (RawLatex, "sibling body"),
         ]
         .map(|(kind, text)| Block {
             text: text.into(),
             ..Block::new(kind)
         })
         .into();
-
+        let [parent, child, deepest, sibling] = [1, 3, 5, 7].map(|i| Some(document.blocks[i].id));
         let entries = outline_entries(&document, None);
-        assert_eq!(
-            entries
-                .iter()
-                .map(|entry| entry.section)
-                .collect::<Vec<_>>(),
-            [
-                None,
-                Some(document.blocks[1].id),
-                Some(document.blocks[2].id),
-                Some(document.blocks[3].id)
-            ]
-        );
-        assert_eq!(entries[2].title, "Untitled subsection");
+
         for (query, expected) in [
-            ("notes", 1),
-            ("étude", 1),
-            ("detailed", 1),
-            ("needle", 0),
-            ("", 4),
+            ("NOTES", vec![(None, false)]),
+            (" ÉTUDE ", vec![(parent, false)]),
+            ("untitled subsection", vec![(child, false)]),
+            ("detailed", vec![(deepest, false)]),
+            ("parent body", vec![(parent, true)]),
+            (r"CAFÉ \& TEA", vec![(child, true)]),
+            ("deepest scope", vec![(deepest, true)]),
+            ("sibling body", vec![(sibling, true)]),
+            ("needle", vec![(None, true), (deepest, true)]),
+            ("preambleonly", vec![]),
+            (r"\documentclass", vec![]),
+            (
+                "  ",
+                vec![
+                    (None, false),
+                    (parent, false),
+                    (child, false),
+                    (deepest, false),
+                    (sibling, false),
+                ],
+            ),
         ] {
-            assert_eq!(
-                entries.iter().filter(|entry| entry.matches(query)).count(),
-                expected,
-                "{query:?}"
-            );
+            assert_eq!(hits(&entries, query), expected, "{query:?}");
         }
+    }
+
+    #[test]
+    fn imported_filename_and_displayed_source_are_searchable() {
+        let input = tempfile::tempdir().unwrap();
+        std::fs::write(
+            input.path().join("Fieldwork.tex"),
+            r"\documentclass{article}\begin{document}Front text\section{Methods}Imported body\end{document}",
+        )
+        .unwrap();
+        std::fs::write(input.path().join("unused.tex"), "not displayed").unwrap();
+        let mut document = crate::latex_project::import(input.path()).unwrap();
+        document.title = "Study notes".into();
+        let entries = outline_entries(&document, None);
+        let section = entries[1].section;
+        assert!(section.is_some());
+        assert_eq!(hits(&entries, "FIELDWORK.TEX"), [(None, false)]);
+        assert_eq!(hits(&entries, "front text"), [(None, true)]);
+        assert_eq!(hits(&entries, "imported body"), [(section, true)]);
+        assert!(hits(&entries, "not displayed").is_empty());
+        assert!(hits(&entries, r"\end{document}").is_empty());
+
+        document.title.clear();
+        let entries = outline_entries(&document, None);
+        assert_eq!(entries[0].title, "Fieldwork.tex");
+        assert_eq!(hits(&entries, "fieldwork.tex"), [(None, false)]);
+    }
+
+    #[gpui::test]
+    fn body_results_open_the_keyboard_selection_and_focus_source(app: &mut TestAppContext) {
+        let data = tempfile::tempdir().unwrap();
+        app.background_executor.allow_parking();
+        let (window, workspace) = app.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        gpui::point(px(0.), px(0.)),
+                        gpui::size(px(1200.), px(760.)),
+                    ))),
+                    ..WindowOptions::default()
+                },
+                cx,
+                |window, cx| {
+                    cx.new(|cx| {
+                        Workspace::build(
+                            Projects::in_directory(data.path().into()),
+                            InstalledCatalog::default(),
+                            Screen::Editing,
+                            window,
+                            cx,
+                        )
+                    })
+                },
+            )
+            .unwrap()
+        });
+        let mut cx = VisualTestContext::from_window(window, app);
+        cx.run_until_parked();
+        let nested = cx.update(|window, cx| {
+            workspace.update(cx, |view, cx| {
+                let mut document = Document::new();
+                document.blocks = [
+                    (BlockKind::RawLatex, "Unique phrase in front matter"),
+                    (BlockKind::Heading, "Methods"),
+                    (BlockKind::Subheading, "Results"),
+                    (BlockKind::RawLatex, "Unique phrase in subsection body"),
+                ]
+                .map(|(kind, text)| Block {
+                    text: text.into(),
+                    ..Block::new(kind)
+                })
+                .into();
+                let nested = document.blocks[2].id;
+                view.replace_document(document, window, cx);
+                window.activate_window();
+                nested
+            })
+        });
+        for selector in ["assets-tab", "search-outline"] {
+            let target = cx.debug_bounds(selector).unwrap();
+            cx.simulate_click(target.center(), Modifiers::default());
+        }
+        cx.simulate_input("UNIQUE PHRASE");
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("outline-search-root").is_some());
+        cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("outline-search").is_none());
+        assert!(cx.debug_bounds("section-source").is_some());
+        cx.update(|window, cx| {
+            let view = workspace.read(cx);
+            assert_eq!(view.selected_section(), Some(nested));
+            let source = view.source_editor().read(cx);
+            assert_eq!(source.value(), "Unique phrase in subsection body");
+            assert!(source.focus_handle(cx).is_focused(window));
+        });
     }
 }

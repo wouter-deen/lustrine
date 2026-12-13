@@ -1,5 +1,16 @@
 # Status
 
+## Collapsible project history
+
+- The Projects screen shows Recent projects before Recovery drafts. Each section starts with up to five entries, has its own collapse control, and offers Show all / Show fewer when more entries exist. History order, storage, and project actions are unchanged.
+- Formatting, strict Clippy, editor diagnostics, `git diff --check`, the locked build, **257 standard tests**, **26 opt-in TeX/preview/export tests**, and the installed completion catalog passed. A GPUI launcher test verifies section order, the five-entry limit, and independent collapse and expansion. An isolated six-second macOS launch initialized history without typesetting. Manual visual review and other platforms were not checked.
+
+## Full-text search, Settings accessibility, and workspace refinements
+
+- Sidebar search now finds titles and LaTeX source across the document root and each section. Explicit accessibility IDs fix a duplicate-node panic when opening Document Settings. On macOS, the sidebar is solid when inactive, fullscreen, or Reduce Transparency is enabled (`#fafbfb` in light mode); active windowed mode uses native blur. Navigation and outline highlights use translucent overlays, icon-only buttons are round, and the project-name menu no longer shows a tooltip.
+- Assets defaults to list view, with a grid option and file-type icons or raster thumbnails. Adds use the original filename at the project root; moving an existing asset still accepts a relative path. The six default packages present in a project cannot be unchecked, but remain configurable where supported. Older documents are not backfilled. Opening a saved project immediately starts live preview; LaTeX imports, recovery, and PDF export still confirm independently. Open saved projects only from sources you trust: LuaLaTeX is not sandboxed.
+- On Apple Silicon macOS 27.2.1, formatting, strict Clippy, editor diagnostics, `git diff --check`, the locked build, **256 standard tests**, **26 opt-in TeX/preview/export tests** (rtex 0.0.9 and TeX Live 2022), and the installed completion catalog passed. A GPUI test build with accessibility forced on reproduced the reported duplicate ID before the fix and opened and edited Settings after it. An isolated six-second `cargo run --locked` initialized project history without starting a typesetting process on the launcher. Screen capture and the native accessibility adapter were unavailable for manual verification, so live appearance, fullscreen transitions, and VoiceOver were not visually or manually checked. Other platforms, network checks, the private AMAS sample, and timing benchmarks were not run.
+
 ## Persistent outline and full-width workspace pages
 
 - The sidebar shows project actions and title search, five vertical destinations, and a persistent Outline when expanded. References, Assets, Document Settings, and Packages replace the Source/Preview split in the main area. Returning to Editor restores the selected section and split width. Imported Document Settings explains that layout is managed in LaTeX and links to the entry source. Drag a reference or asset row over Editor, then drop at the Source caret. The light palette uses cool near-white surfaces and a shared translucent selection. Project formats, native menus and material, and typesetting trust prompts are unchanged.

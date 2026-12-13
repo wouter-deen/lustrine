@@ -1050,6 +1050,7 @@ impl Workspace {
                     .debug_selector(|| "reference-actions".into())
                     .ghost()
                     .icon(IconName::Ellipsis)
+                    .rounded(cx.theme().radius_full())
                     .tooltip("More reference actions")
                     .accessibility_label("More reference actions")
                     .disabled(busy),
@@ -1489,6 +1490,7 @@ fn reference_row(
                 .flex_shrink_0()
                 .ghost()
                 .icon(IconName::Ellipsis)
+                .rounded(cx.theme().radius_full())
                 .tooltip("More actions")
                 .accessibility_label(format!("More actions for {}", entry.key)),
             move |_, _| actions_target.menu(&actions_view, editable),

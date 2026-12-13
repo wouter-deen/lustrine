@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use gpui_kit::{
-    AnyElement, ClipboardItem, Context, FontWeight, InteractiveElement as _, IntoElement,
+    AnyElement, ClipboardItem, Context, Div, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, Styled as _, WeakEntity, Window,
     assets::IconName,
     component::{
@@ -26,6 +26,25 @@ pub(super) enum Screen {
     Launcher,
     Editing,
     Browsing,
+}
+
+const HISTORY_PREVIEW_LIMIT: usize = 5;
+
+#[derive(Default)]
+pub(super) struct LauncherHistory {
+    sections: [HistorySection; 2],
+}
+
+#[derive(Clone, Copy, Default)]
+struct HistorySection {
+    collapsed: bool,
+    show_all: bool,
+}
+
+#[derive(Clone, Copy)]
+enum HistoryGroup {
+    Recent,
+    Recovery,
 }
 
 #[derive(Clone)]
@@ -213,20 +232,116 @@ impl Workspace {
                                 ),
                             )
                         })
+                        .child(self.launcher_history_section(HistoryGroup::Recent, cx))
                         .when(!self.projects.recoveries.is_empty(), |content| {
-                            content.child(self.launcher_recovery(cx))
+                            content.child(self.launcher_history_section(HistoryGroup::Recovery, cx))
                         })
-                        .child(self.launcher_recents(cx))
                         .child(self.launcher_sample(cx)),
                 ),
             )
     }
 
-    fn launcher_recents(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let section = project_section("Recent projects");
+    fn launcher_history_section(&self, group: HistoryGroup, cx: &mut Context<Self>) -> Div {
+        let (title, toggle_id, more_id, count) = match group {
+            HistoryGroup::Recent => (
+                "Recent projects",
+                "launcher-recents-toggle",
+                "launcher-recents-more",
+                self.projects.recents.len(),
+            ),
+            HistoryGroup::Recovery => (
+                "Recovery drafts",
+                "launcher-recovery-toggle",
+                "launcher-recovery-more",
+                self.projects.recoveries.len(),
+            ),
+        };
+        let state = self.launcher_history.sections[group as usize];
+        let header = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                Button::new(toggle_id)
+                    .debug_selector(move || toggle_id.into())
+                    .ghost()
+                    .flex_1()
+                    .accessibility_label(format!(
+                        "{} {title}",
+                        if state.collapsed {
+                            "Expand"
+                        } else {
+                            "Collapse"
+                        },
+                    ))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        let state = &mut view.launcher_history.sections[group as usize];
+                        state.collapsed = !state.collapsed;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .items_center()
+                            .gap_2()
+                            .text_left()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(
+                                Icon::new(if state.collapsed {
+                                    IconName::ChevronRight
+                                } else {
+                                    IconName::ChevronDown
+                                })
+                                .small(),
+                            )
+                            .child(title),
+                    ),
+            )
+            .when(
+                !state.collapsed && count > HISTORY_PREVIEW_LIMIT,
+                |header| {
+                    let label = if state.show_all {
+                        "Show fewer".into()
+                    } else {
+                        format!("Show all {count}")
+                    };
+                    header.child(
+                        Button::new(more_id)
+                            .debug_selector(move || more_id.into())
+                            .ghost()
+                            .small()
+                            .flex_shrink_0()
+                            .accessibility_label(format!("{label}: {title}"))
+                            .label(label)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                let state = &mut view.launcher_history.sections[group as usize];
+                                state.show_all = !state.show_all;
+                                cx.notify();
+                            })),
+                    )
+                },
+            );
+        project_list()
+            .gap_2()
+            .child(header)
+            .when(!state.collapsed, |section| {
+                let limit = if state.show_all {
+                    count
+                } else {
+                    HISTORY_PREVIEW_LIMIT
+                };
+                section.child(match group {
+                    HistoryGroup::Recent => self.launcher_recents(limit, cx),
+                    HistoryGroup::Recovery => self.launcher_recovery(limit, cx),
+                })
+            })
+    }
+
+    fn launcher_recents(&self, limit: usize, cx: &mut Context<Self>) -> Div {
         if self.projects.recents.is_empty() {
-            section.child(
-                div()
+            div()
                     .debug_selector(|| "launcher-empty".into())
                     .flex()
                     .items_center()
@@ -253,49 +368,49 @@ impl Workspace {
                                     cx,
                                 ))
                             }),
-                    ),
-            )
+                    )
         } else {
-            section.child(
-                project_list().children(self.projects.recents.iter().enumerate().map(
-                    |(index, recent)| {
-                        let is_current = self.screen == Screen::Browsing
-                            && self.projects.path.as_ref() == Some(&recent.path);
-                        self.launcher_list_row(
-                            index,
-                            project_title(&recent.title, Some(&recent.path)),
-                            LauncherProject::Recent {
-                                path: recent.path.clone(),
-                                is_current,
-                            },
-                            cx,
-                        )
-                    },
-                )),
-            )
+            project_list().children(self.projects.recents.iter().take(limit).enumerate().map(
+                |(index, recent)| {
+                    let is_current = self.screen == Screen::Browsing
+                        && self.projects.path.as_ref() == Some(&recent.path);
+                    self.launcher_list_row(
+                        index,
+                        project_title(&recent.title, Some(&recent.path)),
+                        LauncherProject::Recent {
+                            path: recent.path.clone(),
+                            is_current,
+                        },
+                        cx,
+                    )
+                },
+            ))
         }
     }
 
-    fn launcher_recovery(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        project_section("Recovery drafts")
+    fn launcher_recovery(&self, limit: usize, cx: &mut Context<Self>) -> Div {
+        project_list()
+            .gap_2()
             .child(project_hint(
                 "Recover unsaved edits as a separate copy. The original file stays unchanged.",
                 cx,
             ))
             .child(
-                project_list().children(self.projects.recoveries.iter().enumerate().map(
-                    |(index, draft)| {
-                        self.launcher_list_row(
-                            index,
-                            project_title(&draft.title, draft.path.as_deref()),
-                            LauncherProject::Recovery {
-                                id: draft.id,
-                                original: draft.path.clone(),
-                            },
-                            cx,
-                        )
-                    },
-                )),
+                project_list().children(
+                    self.projects.recoveries.iter().take(limit).enumerate().map(
+                        |(index, draft)| {
+                            self.launcher_list_row(
+                                index,
+                                project_title(&draft.title, draft.path.as_deref()),
+                                LauncherProject::Recovery {
+                                    id: draft.id,
+                                    original: draft.path.clone(),
+                                },
+                                cx,
+                            )
+                        },
+                    ),
+                ),
             )
     }
 
@@ -359,6 +474,7 @@ impl Workspace {
                     .small()
                     .ghost()
                     .icon(IconName::Ellipsis)
+                    .rounded(cx.theme().radius_full())
                     .tooltip("More actions")
                     .accessibility_label(format!("More actions for {title}"))
                     .disabled(busy),

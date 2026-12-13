@@ -127,6 +127,58 @@ fn launcher_opens_without_a_document_and_resumes_a_new_draft(app: &mut TestAppCo
 }
 
 #[gpui::test]
+fn launcher_history_sections_limit_and_collapse_independently(app: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let store = storage::Store::open(data.path()).unwrap();
+    let recovery = storage::RecoveryStore::open(data.path()).unwrap();
+    for index in 0..7 {
+        let path = data.path().join(format!("Paper {index}.lus"));
+        let document = Document::new();
+        storage::save_project(&path, &document, false).unwrap();
+        store.record_recent(&path, &document).unwrap();
+        if index < 6 {
+            recovery.write_recovery(&document, Some(&path), 1).unwrap();
+        }
+    }
+
+    let (workspace, mut cx) = open_workspace_at(app, px(1200.), data.path(), Screen::Launcher);
+    cx.simulate_resize(size(px(1200.), px(1200.)));
+    wait_for(&workspace, &mut cx, |view| view.projects.lists_loaded);
+    let recents = "launcher-recents-toggle";
+    let recovery = "launcher-recovery-toggle";
+    assert!(bounds(&mut cx, recents).bottom() < bounds(&mut cx, recovery).top());
+    for id in ["recent-0", "recent-4", "recover-0", "recover-4"] {
+        assert!(cx.debug_bounds(id).is_some());
+    }
+    assert!(cx.debug_bounds("recent-5").is_none());
+    assert!(cx.debug_bounds("recover-5").is_none());
+
+    click(&mut cx, "launcher-recents-more");
+    assert!(cx.debug_bounds("recent-6").is_some());
+    assert!(cx.debug_bounds("recover-5").is_none());
+    click(&mut cx, recents);
+    assert!(cx.debug_bounds("recent-0").is_none());
+    assert!(cx.debug_bounds("launcher-recents-more").is_none());
+    assert!(cx.debug_bounds("recover-4").is_some());
+    click(&mut cx, recents);
+    assert!(cx.debug_bounds("recent-6").is_some());
+    click(&mut cx, "launcher-recents-more");
+    assert!(cx.debug_bounds("recent-5").is_none());
+
+    click(&mut cx, "launcher-recovery-more");
+    assert!(cx.debug_bounds("recover-5").is_some());
+    assert!(cx.debug_bounds("recent-5").is_none());
+    click(&mut cx, recovery);
+    assert!(cx.debug_bounds("recover-0").is_none());
+    assert!(cx.debug_bounds("launcher-recovery-more").is_none());
+    assert!(cx.debug_bounds("recent-4").is_some());
+    click(&mut cx, recovery);
+    assert!(cx.debug_bounds("recover-5").is_some());
+    click(&mut cx, "launcher-recovery-more");
+    assert!(cx.debug_bounds("recover-5").is_none());
+}
+
+#[gpui::test]
 fn launcher_opens_recent_and_recovered_projects_without_changing_original(
     app: &mut TestAppContext,
 ) {
@@ -145,6 +197,8 @@ fn launcher_opens_recent_and_recovered_projects_without_changing_original(
 
     let (workspace, mut cx) = open_workspace_at(app, px(860.), data.path(), Screen::Launcher);
     wait_for(&workspace, &mut cx, |view| view.projects.lists_loaded);
+    assert!(cx.debug_bounds("launcher-recents-more").is_none());
+    assert!(cx.debug_bounds("launcher-recovery-more").is_none());
     open_section_menu(&mut cx, "recent-0");
     cx.simulate_keystrokes("down down enter");
     assert_eq!(
@@ -156,7 +210,7 @@ fn launcher_opens_recent_and_recovered_projects_without_changing_original(
     assert!(cx.debug_bounds("project-launcher").is_some());
     click(&mut cx, "recent-0");
     wait_for_file_idle(&workspace, &mut cx);
-    decline_preview(app, &workspace, &mut cx);
+    stop_automatic_preview(app, &workspace, &mut cx);
     cx.update(|_, cx| assert_eq!(workspace.read(cx).history.document(), &original));
     browse_projects(&mut cx);
     click(&mut cx, "recover-0");
@@ -308,7 +362,7 @@ fn live_preview_uses_custom_document_settings(app: &mut TestAppContext) {
 
 #[gpui::test]
 #[ignore = "requires rtex 0.0.9 and provisioned TeX Live"]
-fn opening_a_recent_project_renders_after_confirmation(app: &mut TestAppContext) {
+fn opening_a_recent_project_renders_without_confirmation(app: &mut TestAppContext) {
     let data = tempfile::tempdir().unwrap();
     let path = data.path().join("Preview.lus");
     let document = Document::example();
@@ -319,17 +373,11 @@ fn opening_a_recent_project_renders_after_confirmation(app: &mut TestAppContext)
         workspace.update(cx, |view, cx| view.open_recent(path, window, cx));
     });
     wait_for_file_idle(&workspace, &mut cx);
-    assert!(app.has_pending_prompt());
-    cx.update(|_, cx| {
-        let view = workspace.read(cx);
-        assert_eq!(view.history.document().id, document.id);
-        assert!(view.flight.borrow().is_none());
-    });
-
-    app.simulate_prompt_answer("Start Live Preview");
+    assert!(!app.has_pending_prompt());
     wait_for_frame(&workspace, &mut cx, 0);
     cx.update(|_, cx| {
         let view = workspace.read(cx);
+        assert_eq!(view.history.document().id, document.id);
         assert!(view.trusted);
         assert_eq!(view.frame.as_ref().unwrap().pages.len(), 2);
     });
@@ -2132,14 +2180,11 @@ fn sidebar_rail_and_tree_use_the_same_selected_color(app: &mut TestAppContext) {
             cx.update(|window, cx| {
                 let selected_color = cx.theme().list_active;
                 let neutral = if mode == ThemeMode::Light {
-                    0xe7e9e9
+                    0x0000001c
                 } else {
-                    0x3f3f46
+                    0xffffff28
                 };
-                assert_eq!(
-                    selected_color,
-                    gpui::Hsla::from(gpui::rgb(neutral)).opacity(0.78)
-                );
+                assert_eq!(selected_color, gpui::Hsla::from(gpui::rgba(neutral)));
                 assert!(selected_color.a > 0. && selected_color.a < 1.);
                 assert_ne!(selected_color, cx.theme().sidebar);
                 let _ = window.draw(cx);
@@ -2253,7 +2298,7 @@ fn sidebar_pages_keep_the_outline_and_restore_the_editor_split(app: &mut TestApp
 }
 
 #[gpui::test]
-fn outline_search_filters_titles_and_opens_the_keyboard_selection(app: &mut TestAppContext) {
+fn outline_search_matches_source_and_opens_the_keyboard_selection(app: &mut TestAppContext) {
     let data = tempfile::tempdir().unwrap();
     let (workspace, mut cx) = open_workspace(app, px(1200.), data.path());
     let nested = cx.update(|window, cx| {
@@ -2282,7 +2327,7 @@ fn outline_search_filters_titles_and_opens_the_keyboard_selection(app: &mut Test
     assert!(cx.debug_bounds("outline-search").is_some());
     assert!(cx.debug_bounds("outline-search-root").is_some());
 
-    cx.simulate_input("Body only");
+    cx.simulate_input("Not found");
     cx.executor().advance_clock(Duration::from_secs(1));
     cx.run_until_parked();
     assert!(cx.debug_bounds("outline-search-empty").is_some());
@@ -2290,10 +2335,10 @@ fn outline_search_filters_titles_and_opens_the_keyboard_selection(app: &mut Test
     assert!(cx.debug_bounds("outline-search").is_some());
 
     cx.simulate_keystrokes(&primary_key("a"));
-    cx.simulate_input("STUDY");
+    cx.simulate_input("BODY");
     cx.executor().advance_clock(Duration::from_secs(1));
     cx.run_until_parked();
-    assert!(cx.debug_bounds("outline-search-root").is_none());
+    assert!(cx.debug_bounds("outline-search-root").is_some());
     assert!(cx.debug_bounds("outline-search-empty").is_none());
     cx.simulate_keystrokes("down enter");
     cx.run_until_parked();
@@ -2677,7 +2722,7 @@ fn save_shortcut_keeps_the_editor_live_during_a_pending_write(app: &mut TestAppC
         workspace.update(cx, |view, cx| view.open_recent(path.clone(), window, cx));
     });
     wait_for_file_idle(&workspace, &mut cx);
-    decline_preview(app, &workspace, &mut cx);
+    stop_automatic_preview(app, &workspace, &mut cx);
     let document = bounds(&mut cx, "current-document");
     cx.simulate_click(document.center(), Modifiers::default());
     cx.simulate_input("Saved snapshot");
@@ -2801,17 +2846,13 @@ fn structured_changes_undo_redo_and_reopen_from_a_named_project(app: &mut TestAp
     assert!(app.did_prompt_for_paths());
     app.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
     wait_for_file_idle(&reopened, &mut cx);
-    decline_preview(app, &reopened, &mut cx);
+    stop_automatic_preview(app, &reopened, &mut cx);
     cx.update(|_, cx| {
         let view = reopened.read(cx);
         assert_eq!(*view.history.document(), after);
         assert_eq!(view.projects.path.as_deref(), Some(path.as_path()));
         assert!(!view.projects.is_dirty(view.history.document()));
-        assert!(view.frame.is_none());
     });
-    let button = bounds(&mut cx, "typeset-control");
-    cx.simulate_click(button.center(), Modifiers::default());
-    decline_preview(app, &reopened, &mut cx);
 }
 
 #[gpui::test]
@@ -3429,7 +3470,7 @@ fn legacy_extension_opens_and_saves_in_place_but_save_as_writes_lus(app: &mut Te
         workspace.update(cx, |view, cx| view.open_recent(legacy.clone(), window, cx))
     });
     wait_for_file_idle(&workspace, &mut cx);
-    decline_preview(app, &workspace, &mut cx);
+    stop_automatic_preview(app, &workspace, &mut cx);
     cx.update(|window, cx| {
         workspace.update(cx, |view, cx| {
             assert_eq!(*view.history.document(), original);
@@ -3482,26 +3523,34 @@ fn late_preview_frames_cannot_cross_document_switches(app: &mut TestAppContext) 
         })
     });
     wait_for_file_idle(&workspace, &mut cx);
-    decline_preview(app, &workspace, &mut cx);
+    stop_automatic_preview(app, &workspace, &mut cx);
     let first_session = cx.update(|window, cx| {
         workspace.update(cx, |view, cx| {
             assert_eq!(view.history.document().id, first.id);
             assert!(!view.receive_for(old_session, frame_update(), window, cx));
-            assert!(view.frame.is_none());
+            assert!(
+                view.frame
+                    .as_ref()
+                    .is_none_or(|frame| !frame.pages.is_empty())
+            );
             let session = view.session;
             view.open_recent(second_path.clone(), window, cx);
             session
         })
     });
     wait_for_file_idle(&workspace, &mut cx);
-    decline_preview(app, &workspace, &mut cx);
+    stop_automatic_preview(app, &workspace, &mut cx);
     cx.update(|window, cx| {
         workspace.update(cx, |view, cx| {
             assert_eq!(view.history.document().id, second.id);
             assert_eq!(view.source_revision, 0);
             assert!(view.target == EditTarget::Body);
             assert!(!view.receive_for(first_session, frame_update(), window, cx));
-            assert!(view.frame.is_none());
+            assert!(
+                view.frame
+                    .as_ref()
+                    .is_none_or(|frame| !frame.pages.is_empty())
+            );
         })
     });
 }
@@ -3629,6 +3678,23 @@ fn frame_update() -> Update {
             converged: true,
         },
     })
+}
+
+fn stop_automatic_preview(
+    app: &TestAppContext,
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) {
+    assert!(!app.has_pending_prompt());
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            assert!(view.trusted);
+            let running = view.flight.borrow().is_some();
+            if running {
+                view.toggle_live(window, cx);
+            }
+        });
+    });
 }
 
 fn decline_preview(
