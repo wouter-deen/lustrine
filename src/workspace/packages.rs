@@ -110,7 +110,7 @@ impl List {
         match self {
             Self::Enabled => "Enabled packages",
             Self::Installed => "Search installed packages",
-            Self::Repository => "Search repository",
+            Self::Repository => "Search TeX Live",
         }
     }
 
@@ -610,7 +610,7 @@ impl Workspace {
             .border_t_1()
             .border_color(cx.theme().sidebar_border)
             .pt_2()
-            .child(small_label("Enabled packages", cx))
+            .child(section_label("Enabled packages"))
             .child(
                 Button::new("manage-installed-packages")
                     .debug_selector(|| "manage-installed-packages".into())
@@ -619,6 +619,7 @@ impl Workspace {
                     .self_start()
                     .label("Manage installed…")
                     .accessibility_label("Manage installed packages")
+                    .tooltip("Choose which installed packages this document uses")
                     .on_click(
                         cx.listener(|view, _, window, cx| view.open_installed_packages(window, cx)),
                     ),
@@ -645,7 +646,7 @@ impl Workspace {
             .flex_col()
             .gap_2()
             .child(small_label(
-                "Check a package to use it in this document. Changes apply immediately.",
+                "Check a package to enable it for this document. Changes apply immediately.",
                 cx,
             ))
             .child(
@@ -696,9 +697,9 @@ impl Workspace {
             .collect();
         if names.is_empty() {
             let message = if query.is_empty() {
-                "No installed packages found."
+                "No installed packages found. If you installed packages outside Lustrine, try Refresh."
             } else {
-                "No matching packages."
+                "No matching installed packages. Try a shorter name or clear the search."
             };
             return panel.child(results.child(small_label(message, cx)));
         }
@@ -759,8 +760,8 @@ impl Workspace {
             (None, _) if !valid => Some("Unsupported package name"),
             _ => None,
         };
-        let show_card = matches!(list, List::Enabled);
-        let prefix = if show_card {
+        let in_settings = matches!(list, List::Enabled);
+        let prefix = if in_settings {
             "enabled-package"
         } else {
             "installed-package"
@@ -771,8 +772,8 @@ impl Workspace {
         let configure = workspace.clone();
         let curated = !options_for(name).is_empty();
         let id = format!("{prefix}-{name}");
-        let row = if show_card {
-            package_card(id, cx)
+        let row = if in_settings {
+            package_list_row(id, cx)
         } else {
             package_row(id).py_1()
         };
@@ -783,13 +784,13 @@ impl Workspace {
                     .small()
                     .label(shown_name.to_owned())
                     .accessibility_label(match status {
-                        Some(status) if !show_card => format!("{shown_name}: {status}"),
+                        Some(status) if !in_settings => format!("{shown_name}: {status}"),
                         _ if enabled && source.is_some() => {
                             format!("Managed entry for {shown_name}")
                         }
                         _ => shown_name.to_owned(),
                     })
-                    .when_some(status.filter(|_| !show_card), |checkbox, status| {
+                    .when_some(status.filter(|_| !in_settings), |checkbox, status| {
                         checkbox.tooltip(status)
                     })
                     .checked(enabled || source.is_some())
@@ -805,13 +806,13 @@ impl Workspace {
             )
             .children(
                 status
-                    .filter(|_| show_card)
+                    .filter(|_| in_settings)
                     .map(|status| small_label(status, cx)),
             )
-            .when(show_card && installed == Some(false), |row| {
+            .when(in_settings && installed == Some(false), |row| {
                 row.child(small_label("Missing from this TeX installation", cx))
             })
-            .when(show_card, |row| {
+            .when(in_settings, |row| {
                 row.child(
                     div()
                         .flex()
@@ -822,6 +823,7 @@ impl Workspace {
                                 Button::new("package-options")
                                     .debug_selector(|| format!("options-package-{name}"))
                                     .xsmall()
+                                    .outline()
                                     .label("Configure…")
                                     .accessibility_label(format!("Configure {shown_name}"))
                                     .disabled(busy)
@@ -850,29 +852,25 @@ impl Workspace {
             .gap_2()
             .p_2()
             .child(
-                Label::new("Package Store")
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD),
-            )
-            .child(
                 div()
                     .debug_selector(|| "repository-package-search".into())
+                    .min_w_0()
                     .flex_shrink_0()
                     .child(search_input(List::Repository, &packages.repository_search)),
             );
         if packages.installer_available == Some(false) {
             panel = panel.child(small_label(
-                "The TeX Live package manager (tlmgr) is not available for this TeX installation.",
+                "In-app installs require the TeX Live package manager (tlmgr). It isn’t available for this TeX installation.",
                 cx,
             ));
         }
         let progress = match &packages.install {
             Install::Idle | Install::Confirming(_) => None,
             Install::Running(name) => {
-                Some(format!("Installing {name} and checking local .sty files…"))
+                Some(format!("Installing {name} and checking local packages…"))
             }
             Install::Finished(name, Ok(())) => Some(format!(
-                "Installed {name}. In Settings, choose Manage installed… to enable its packages. Press Return in search to refresh the catalog."
+                "Installed {name}. To use its packages in this document, go to Document settings → Manage installed…"
             )),
             Install::Finished(name, Err(error)) => {
                 Some(format!("Could not install {name}: {error}"))
@@ -880,14 +878,14 @@ impl Workspace {
         };
         panel = panel.children(progress.map(|progress| small_label(progress, cx)));
         match &packages.repository {
-            Load::Idle => panel.child(small_label(
-                "Search TeX Live packages by name or description.",
-                cx,
-            )),
-            Load::Loading => panel.child(small_label("Loading TeX Live’s package catalog…", cx)),
+            Load::Idle => panel.child(store_search_help(cx)),
+            Load::Loading => panel.child(small_label("Loading the TeX Live catalog…", cx)),
             Load::Failed(error) => panel
-                .child(small_label("Press Return in search to retry.", cx))
-                .child(small_label(error.clone(), cx))
+                .child(store_message(
+                    "Couldn’t load the catalog",
+                    "Press Return with a search term to retry, or browse CTAN in your browser.",
+                    cx,
+                ))
                 .child(
                     Button::new("browse-ctan")
                         .small()
@@ -896,7 +894,8 @@ impl Workspace {
                         .label("Browse CTAN")
                         .accessibility_label("Browse CTAN in browser")
                         .on_click(|_, _, cx| cx.open_url("https://ctan.org/pkg")),
-                ),
+                )
+                .child(small_label(error.clone(), cx)),
             Load::Ready(catalog) => {
                 if let Some(year) = catalog.source.archive_year() {
                     panel = panel.child(small_label(
@@ -905,10 +904,7 @@ impl Workspace {
                     ));
                 }
                 if query.is_empty() {
-                    return panel.child(small_label(
-                        "Search TeX Live packages by name or description.",
-                        cx,
-                    ));
+                    return panel.child(store_search_help(cx));
                 }
                 let matches = catalog.packages.iter().filter(|entry| {
                     matches_query(&entry.name, &query, false)
@@ -920,7 +916,11 @@ impl Workspace {
                         .id(List::Repository.id())
                         .flex()
                         .flex_col()
-                        .gap_2()
+                        .flex_shrink_0()
+                        .gap_1()
+                        .when(!page.items.is_empty(), |list| {
+                            list.child(small_label("Press Return to refresh the catalog.", cx))
+                        })
                         .children(pager(
                             List::Repository,
                             &page,
@@ -929,7 +929,11 @@ impl Workspace {
                             |packages| &mut packages.repository_page,
                         ))
                         .when(page.items.is_empty(), |list| {
-                            list.child(small_label("No matching distribution packages.", cx))
+                            list.child(store_message(
+                                "No matching packages",
+                                "Try a shorter name or a different keyword.",
+                                cx,
+                            ))
                         })
                         .children(
                             page.items
@@ -947,7 +951,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let name = entry.name.clone();
-        package_card(format!("store-package-{name}"), cx)
+        package_list_row(format!("store-package-{name}"), cx)
             .debug_selector(|| format!("store-package-{name}"))
             .child(
                 Label::new(name.clone())
@@ -999,12 +1003,33 @@ fn package_row(id: String) -> Stateful<Div> {
         .min_w_0()
 }
 
-fn package_card(id: String, cx: &App) -> Stateful<Div> {
+fn package_list_row(id: String, cx: &App) -> Stateful<Div> {
     package_row(id)
-        .p_2()
-        .rounded(cx.theme().radius)
-        .border_1()
+        .py_2()
+        .border_t_1()
         .border_color(cx.theme().sidebar_border)
+}
+
+fn section_label(text: &'static str) -> Label {
+    Label::new(text).text_xs().font_weight(FontWeight::SEMIBOLD)
+}
+
+fn store_message(title: &'static str, detail: &'static str, cx: &App) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .gap_1()
+        .child(section_label(title))
+        .child(small_label(detail, cx))
+}
+
+fn store_search_help(cx: &App) -> Div {
+    store_message(
+        "Find a package",
+        "Search by name or description. Installing adds packages to TeX Live, not to this document.",
+        cx,
+    )
 }
 
 #[track_caller]
@@ -1382,7 +1407,7 @@ mod tests {
         cx.run_until_parked();
         let store = cx.debug_bounds("packages-tab").unwrap();
         let settings = cx.debug_bounds("settings-tab").unwrap();
-        assert!(settings.bottom() < store.top());
+        assert!(settings.right() < store.left());
         cx.simulate_click(store.center(), Modifiers::default());
         assert!(cx.debug_bounds("package-store").is_some());
         assert!(cx.debug_bounds("browse-package-repository").is_none());

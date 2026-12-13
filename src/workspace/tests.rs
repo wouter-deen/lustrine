@@ -111,7 +111,7 @@ fn launcher_opens_without_a_document_and_resumes_a_new_draft(app: &mut TestAppCo
         editor.clone()
     });
     cx.simulate_input("Still writing");
-    click(&mut cx, "projects-home");
+    browse_projects(&mut cx);
     assert!(cx.debug_bounds("editor-pane").is_none());
     click(&mut cx, "resume-project");
     cx.simulate_input(" a draft");
@@ -145,11 +145,20 @@ fn launcher_opens_recent_and_recovered_projects_without_changing_original(
 
     let (workspace, mut cx) = open_workspace_at(app, px(860.), data.path(), Screen::Launcher);
     wait_for(&workspace, &mut cx, |view| view.projects.lists_loaded);
+    open_section_menu(&mut cx, "recent-0");
+    cx.simulate_keystrokes("down down enter");
+    assert_eq!(
+        app.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        path.to_str()
+    );
+    assert!(cx.debug_bounds("project-launcher").is_some());
     click(&mut cx, "recent-0");
     wait_for_file_idle(&workspace, &mut cx);
     decline_preview(app, &workspace, &mut cx);
     cx.update(|_, cx| assert_eq!(workspace.read(cx).history.document(), &original));
-    click(&mut cx, "projects-home");
+    browse_projects(&mut cx);
     click(&mut cx, "recover-0");
     wait_for_file_idle(&workspace, &mut cx);
     decline_preview(app, &workspace, &mut cx);
@@ -461,6 +470,11 @@ fn wait_for_preview_frame(
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+}
+
+fn browse_projects(cx: &mut VisualTestContext) {
+    click(cx, "project-actions");
+    cx.simulate_keystrokes("down enter");
 }
 
 fn click(cx: &mut VisualTestContext, selector: &'static str) {
@@ -869,8 +883,7 @@ fn latex_completion_closes_when_leaving_the_source_editor(cx: &mut TestAppContex
     let source = cx.update(|_, cx| workspace.read(cx).source_editor().clone());
     cx.update(|_, cx| assert!(source.read(cx).completion_menu_state().open));
 
-    let title = bounds(&mut cx, "section-name");
-    cx.simulate_click(title.center(), Modifiers::default());
+    click(&mut cx, "rename-section");
     cx.simulate_input(r"\al");
     cx.run_until_parked();
     cx.update(|_, cx| {
@@ -885,6 +898,113 @@ fn latex_completion_closes_when_leaving_the_source_editor(cx: &mut TestAppContex
         assert!(source.read(cx).focus_handle(cx).is_focused(window));
         assert!(!source.read(cx).completion_menu_state().open);
     });
+}
+
+#[gpui::test]
+fn project_details_and_section_rename_keep_source_context(cx: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(cx, px(860.), data.path());
+    click(&mut cx, "outline-heading-4");
+    let (section, editor) = cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        (
+            view.selected_section().unwrap(),
+            view.source_editor().clone(),
+        )
+    });
+    click(&mut cx, "project-actions");
+    cx.simulate_keystrokes("down down down enter");
+    assert!(cx.debug_bounds("section-cite").is_none());
+    cx.simulate_input("Ada Lovelace");
+    click(&mut cx, "section-details");
+    cx.update(|window, cx| {
+        let view = workspace.read(cx);
+        assert_eq!(view.history.document().author, "Ada Lovelace");
+        assert_eq!(view.selected_section(), Some(section));
+        assert_eq!(view.source_editor(), &editor);
+        assert!(editor.focus_handle(cx).is_focused(window));
+    });
+    let title = bounds(&mut cx, "rename-section");
+    let source = bounds(&mut cx, "section-source");
+    click(&mut cx, "rename-section");
+    assert_eq!(bounds(&mut cx, "section-name"), title);
+    assert_eq!(bounds(&mut cx, "section-source"), source);
+    assert!(cx.debug_bounds("rename-section").is_none());
+    cx.simulate_input("Revised section");
+    cx.simulate_keystrokes("enter");
+    assert!(cx.debug_bounds("rename-section").is_some());
+    cx.update(|window, cx| {
+        let view = workspace.read(cx);
+        assert_eq!(
+            view.section_name_input().read(cx).value(),
+            "Revised section"
+        );
+        assert!(editor.focus_handle(cx).is_focused(window));
+    });
+}
+
+#[gpui::test]
+fn preview_context_menu_preserves_pdf_export_trust(app: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(app, px(860.), data.path());
+    open_section_menu(&mut cx, "preview-pane");
+    cx.simulate_keystrokes("down down enter");
+    assert!(app.has_pending_prompt());
+    app.simulate_prompt_answer("Cancel");
+    wait_for_file_idle(&workspace, &mut cx);
+    assert!(!app.did_prompt_for_new_path());
+}
+
+#[gpui::test]
+fn preview_footer_indicates_compilation_until_the_current_frame_is_ready(app: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(app, px(860.), data.path());
+    assert!(cx.debug_bounds("preview-compiling").is_none());
+
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            // A resumed session must show progress even if it is still displaying
+            // the previous session's frame at the same document revision.
+            view.receive(frame_update(), window);
+            let (source, _) = tokio::sync::watch::channel(view.source());
+            let (_, done) = tokio::sync::oneshot::channel();
+            view.flight.replace(Some(super::Compilation {
+                awaiting_frame: true,
+                source,
+                done,
+                bundle: None,
+            }));
+            assert_eq!(view.preview_status(), "Compiling…");
+            cx.notify();
+        });
+    });
+    assert!(cx.debug_bounds("preview-compiling").is_some());
+
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            view.receive(frame_update(), window);
+            assert_eq!(view.preview_status(), "0 pages");
+            cx.notify();
+        });
+    });
+    assert!(cx.debug_bounds("preview-compiling").is_none());
+
+    cx.update(|_, cx| workspace.update(cx, |view, cx| view.document_changed(cx)));
+    assert!(cx.debug_bounds("preview-compiling").is_some());
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            view.receive(
+                Update::Status {
+                    revision: view.source_revision,
+                    message: "Typesetting failed".into(),
+                },
+                window,
+            );
+            assert_eq!(view.preview_status(), "Last rendered preview");
+            cx.notify();
+        });
+    });
+    assert!(cx.debug_bounds("preview-compiling").is_none());
 }
 
 #[gpui::test]
@@ -993,9 +1113,7 @@ fn sidebar_adds_nested_sections_and_keeps_names_separate_from_source(cx: &mut Te
             .section_source(Some(third_section))
             .unwrap()
     });
-    let name = bounds(&mut cx, "section-name");
-    cx.simulate_click(name.center(), Modifiers::default());
-    cx.simulate_keystrokes(&primary_key("a"));
+    click(&mut cx, "rename-section");
     cx.simulate_input("Fine detail");
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
@@ -1082,10 +1200,10 @@ fn sidebar_context_menu_adds_children_to_the_clicked_row(app: &mut TestAppContex
 
     focus_body(&mut cx);
     open_section_menu(&mut cx, "outline-heading-2");
-    cx.simulate_keystrokes("down enter");
+    cx.simulate_keystrokes("down down enter");
     assert!(
         app.has_pending_prompt(),
-        "deepest rows offer removal, not a fourth level"
+        "deepest rows offer rename and removal, not a fourth level"
     );
     app.simulate_prompt_answer("Cancel");
     cx.run_until_parked();
@@ -1168,7 +1286,7 @@ fn sidebar_context_menu_removes_a_branch_after_confirmation_and_supports_undo(
 
     for answer in ["Cancel", "Remove"] {
         open_section_menu(&mut cx, "outline-heading-3");
-        cx.simulate_keystrokes("down down enter");
+        cx.simulate_keystrokes("down down down enter");
         assert!(app.has_pending_prompt());
         cx.update(|_, cx| {
             let view = workspace.read(cx);
@@ -1203,7 +1321,7 @@ fn sidebar_context_menu_removes_a_branch_after_confirmation_and_supports_undo(
     });
 
     open_section_menu(&mut cx, "outline-heading-5");
-    cx.simulate_keystrokes("down down enter");
+    cx.simulate_keystrokes("down down down enter");
     app.simulate_prompt_answer("Remove");
     cx.run_until_parked();
     cx.update(|_, cx| {
@@ -1213,7 +1331,7 @@ fn sidebar_context_menu_removes_a_branch_after_confirmation_and_supports_undo(
     });
 
     open_section_menu(&mut cx, "outline-heading-1");
-    cx.simulate_keystrokes("down down enter");
+    cx.simulate_keystrokes("down down down enter");
     app.simulate_prompt_answer("Remove");
     cx.run_until_parked();
     cx.update(|_, cx| {
@@ -1607,7 +1725,10 @@ fn section_switch_commits_queued_source_and_name_to_the_outgoing_section(cx: &mu
     let section = heading.id;
     document.blocks.push(heading);
     cx.update(|window, cx| {
-        workspace.update(cx, |view, cx| view.replace_document(document, window, cx))
+        workspace.update(cx, |view, cx| {
+            view.replace_document(document, window, cx);
+            view.rename_section(None, window, cx);
+        });
     });
     cx.update(|window, cx| {
         let source = workspace.read(cx).source_editor().clone();
@@ -1824,12 +1945,15 @@ fn sidebar_omits_block_dropdown_recents_and_recovery_drafts(cx: &mut TestAppCont
 
     assert!(bounds(&mut cx, "current-document").size.width > px(0.));
     assert!(bounds(&mut cx, "add-section-child").size.width > px(0.));
-    assert!(bounds(&mut cx, "projects-home").size.width > px(0.));
+    assert!(bounds(&mut cx, "project-actions").size.width > px(0.));
+    for id in ["projects-home", "save-document", "export-project"] {
+        assert!(cx.debug_bounds(id).is_none());
+    }
     assert!(cx.debug_bounds("block-type").is_none());
     assert!(cx.debug_bounds("recent-0").is_none());
     assert!(cx.debug_bounds("recover-0").is_none());
     assert!(cx.debug_bounds("discard-0").is_none());
-    click(&mut cx, "projects-home");
+    browse_projects(&mut cx);
     for id in ["resume-project", "recent-0", "recover-0", "discard-0"] {
         assert!(bounds(&mut cx, id).size.width > px(0.));
     }
@@ -1869,6 +1993,68 @@ fn sidebar_add_button_stays_at_the_bottom_while_the_outline_scrolls(app: &mut Te
 }
 
 #[gpui::test]
+fn sidebar_material_tint_is_separate_from_the_opaque_writing_area(app: &mut TestAppContext) {
+    use gpui_kit::component::ActiveTheme as _;
+
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(app, px(1200.), data.path());
+    cx.update(|_, cx| {
+        // Exercise the palette and masking independently of the test window's
+        // platform compositor, which doesn't implement AppKit blur.
+        cx.set_global(crate::SidebarMaterial(true));
+        workspace.update(cx, |_, cx| cx.notify());
+    });
+    let sidebar = bounds(&mut cx, "sidebar-pane");
+    let source = bounds(&mut cx, "editor-pane");
+    let preview = bounds(&mut cx, "preview-pane");
+    let backing = bounds(&mut cx, "writing-corner-backing");
+    let surface = bounds(&mut cx, "writing-surface");
+    let footer = bounds(&mut cx, "preview-footer");
+    assert_eq!(backing.origin, surface.origin);
+    assert_eq!(backing.bottom(), surface.bottom());
+    assert_eq!(backing.size.width, super::WORKSPACE_RADIUS);
+    assert_eq!(source.bottom(), preview.bottom());
+    assert_eq!(footer.left(), preview.left());
+    assert_eq!(footer.right(), preview.right());
+    assert_eq!(footer.bottom(), preview.bottom());
+    assert_eq!(sidebar.top(), px(0.));
+    assert_eq!(source.top(), sidebar.top());
+    assert_eq!(preview.top(), source.top());
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let scale = window.scale_factor();
+        let tint = super::sidebar::sidebar_background(cx);
+        assert!(tint.a >= 0.90 && tint.a < 1.0);
+        let quads = window.painted_quads();
+        assert!(
+            quads
+                .iter()
+                .any(|quad| quad.bounds == sidebar.scale(scale) && quad.background == tint.into())
+        );
+        assert!(
+            quads
+                .iter()
+                .any(|quad| quad.bounds == backing.scale(scale) && quad.background == tint.into())
+        );
+        let radius = super::WORKSPACE_RADIUS.scale(scale);
+        // GPUI paints a rounded fill as a rectangular interior plus masked edge strips.
+        for y in [surface.top() + px(1.), surface.bottom() - px(1.)] {
+            let corner = point(surface.left() + px(1.), y).scale(scale);
+            let card = quads
+                .iter()
+                .find(|quad| {
+                    quad.bounds == surface.scale(scale)
+                        && quad.background == cx.theme().background.into()
+                        && quad.content_mask.bounds.contains(&corner)
+                })
+                .expect("rounded writing surface at its left edge");
+            assert_eq!(card.corner_radii.top_left, radius);
+            assert_eq!(card.corner_radii.bottom_left, radius);
+        }
+    });
+}
+
+#[gpui::test]
 fn sidebar_rail_and_tree_use_the_same_selected_color(app: &mut TestAppContext) {
     use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
 
@@ -1887,7 +2073,16 @@ fn sidebar_rail_and_tree_use_the_same_selected_color(app: &mut TestAppContext) {
             cx.simulate_click(selected.center(), Modifiers::default());
             cx.update(|window, cx| {
                 let selected_color = cx.theme().list_active;
-                assert_eq!(selected_color.s, 0.);
+                let zinc = if mode == ThemeMode::Light {
+                    0xe4e4e7
+                } else {
+                    0x3f3f46
+                };
+                assert_eq!(
+                    selected_color,
+                    gpui::Hsla::from(gpui::rgb(zinc)).opacity(0.78)
+                );
+                assert!(selected_color.a > 0. && selected_color.a < 1.);
                 assert_ne!(selected_color, cx.theme().sidebar);
                 let _ = window.draw(cx);
                 let scale = window.scale_factor();
@@ -1918,8 +2113,9 @@ fn sidebar_rail_switches_panels_and_stays_visible_when_collapsed(cx: &mut TestAp
     let settings = bounds(&mut cx, "settings-tab");
     let pane = bounds(&mut cx, "sidebar-pane");
     let heading = bounds(&mut cx, "outline-heading-4");
-    assert_eq!(rail.right(), pane.left());
-    assert!(outline.bottom() < settings.top());
+    assert!(pane.contains(&rail.center()));
+    assert_eq!(outline.center().y, settings.center().y);
+    assert!(outline.right() < settings.left());
     assert!(cx.debug_bounds("document-settings").is_none());
     cx.simulate_click(heading.center(), Modifiers::default());
     let (section, editor) = cx.update(|_, cx| {
@@ -1938,8 +2134,14 @@ fn sidebar_rail_switches_panels_and_stays_visible_when_collapsed(cx: &mut TestAp
 
     cx.simulate_click(settings.center(), Modifiers::default());
     assert!(cx.debug_bounds("sidebar-pane").is_none());
-    assert_eq!(bounds(&mut cx, "sidebar-rail"), rail);
-    assert_eq!(bounds(&mut cx, "editor-pane").left(), rail.right());
+    let compact = bounds(&mut cx, "compact-sidebar");
+    let rail = bounds(&mut cx, "sidebar-rail");
+    assert!(compact.contains(&rail.center()));
+    assert_eq!(bounds(&mut cx, "editor-pane").left(), compact.right());
+    assert!(compact.contains(&bounds(&mut cx, "project-actions").center()));
+    for id in ["projects-home", "save-document", "export-project"] {
+        assert!(cx.debug_bounds(id).is_none());
+    }
     let toggle = bounds(&mut cx, "sidebar-toggle");
     cx.simulate_click(toggle.center(), Modifiers::default());
     assert!(cx.debug_bounds("document-settings").is_some());
@@ -1956,7 +2158,7 @@ fn sidebar_rail_switches_panels_and_stays_visible_when_collapsed(cx: &mut TestAp
 }
 
 #[gpui::test]
-fn sidebar_rail_tooltips_are_centered_to_the_right_of_each_icon(cx: &mut TestAppContext) {
+fn sidebar_tooltips_follow_the_navigation_layout(cx: &mut TestAppContext) {
     use gpui_kit::component::Theme;
 
     let data = tempfile::tempdir().unwrap();
@@ -1988,11 +2190,19 @@ fn sidebar_rail_tooltips_are_centered_to_the_right_of_each_icon(cx: &mut TestApp
                     .expect("hovered icon paints a tooltip")
                     .bounds;
                 let button = button.scale(window.scale_factor());
-                assert!(
-                    tip.left() > button.right(),
-                    "{selector}: {tip:?} vs {button:?}"
-                );
-                assert!((tip.center().y - button.center().y).0.abs() <= window.scale_factor());
+                if collapsed {
+                    assert!(
+                        tip.left() > button.right(),
+                        "{selector}: {tip:?} vs {button:?}"
+                    );
+                    assert!((tip.center().y - button.center().y).0.abs() <= window.scale_factor());
+                } else {
+                    assert!(
+                        tip.top() > button.bottom(),
+                        "{selector}: {tip:?} vs {button:?}"
+                    );
+                    assert!(tip.left() < button.right() && tip.right() > button.left());
+                }
             });
         }
     }
@@ -2229,7 +2439,7 @@ fn narrow_window_keeps_both_panes_visible(cx: &mut TestAppContext) {
     drag_divider(&mut cx, "editor-pane", 2., 320.);
     assert_eq!(
         bounds(&mut cx, "sidebar-pane").size.width,
-        width - super::RAIL_WIDTH - super::MIN_EDITOR_WIDTH - super::MIN_PREVIEW_WIDTH
+        width - super::MIN_EDITOR_WIDTH - super::MIN_PREVIEW_WIDTH
     );
     assert_eq!(bounds(&mut cx, "preview-pane").right(), width);
 }

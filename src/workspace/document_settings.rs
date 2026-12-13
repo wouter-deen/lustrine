@@ -1,6 +1,7 @@
 use gpui_kit::{
-    AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    App, AppContext as _, Context, Div, Entity, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, Styled as _, Subscription, Window,
+    assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -281,7 +282,7 @@ impl Workspace {
         let layout = settings.page_layout();
         let customized = settings.layout.is_some();
         let busy = self.projects.edits_blocked();
-        let hint_color = cx.theme().muted_foreground;
+        let advanced = self.settings_panel.advanced;
         div()
             .id("document-settings")
             .debug_selector(|| "document-settings".into())
@@ -289,20 +290,24 @@ impl Workspace {
             .overflow_y_scrollbar()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_3()
             .p_2()
             .child(
-                Label::new("Document settings")
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD),
+                Button::new("open-document-details")
+                    .debug_selector(|| "open-document-details".into())
+                    .ghost()
+                    .xsmall()
+                    .self_start()
+                    .icon(IconName::FileText)
+                    .label("Document details…")
+                    .tooltip("Edit the author and custom preamble")
+                    .disabled(busy)
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.show_document_details(window, cx)),
+                    ),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_shrink_0()
-                    .gap_1()
-                    .child(Label::new("Page layout").text_xs().text_color(hint_color))
+                settings_group("Page layout", cx)
                     .child(self.settings_menu(
                         "page-preset",
                         "Preset",
@@ -314,22 +319,6 @@ impl Workspace {
                         },
                         cx,
                     ))
-                    .when(customized, |this| {
-                        this.child(
-                            Button::new("reset-page-preset")
-                                .debug_selector(|| "reset-page-preset".into())
-                                .ghost()
-                                .xsmall()
-                                .self_start()
-                                .label("Reset to preset")
-                                .disabled(busy)
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    let mut settings = view.history.document().settings;
-                                    settings.layout = None;
-                                    view.apply_settings(settings, window, cx);
-                                })),
-                        )
-                    })
                     .child(self.settings_menu(
                         "paper-size",
                         "Paper size",
@@ -354,17 +343,31 @@ impl Workspace {
                         },
                         cx,
                     ))
-                    .child(
-                        Label::new("Margins")
-                            .mt_1()
-                            .text_xs()
-                            .text_color(hint_color),
-                    )
+                    .when(customized, |group| {
+                        group.child(
+                            Button::new("reset-page-preset")
+                                .debug_selector(|| "reset-page-preset".into())
+                                .ghost()
+                                .xsmall()
+                                .self_start()
+                                .label("Reset to preset")
+                                .disabled(busy)
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    let mut settings = view.history.document().settings;
+                                    settings.layout = None;
+                                    view.apply_settings(settings, window, cx);
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                settings_group("Margins", cx)
                     .child(
                         Checkbox::new("link-margins")
                             .debug_selector(|| "link-margins".into())
                             .small()
                             .label("Link margins")
+                            .tooltip("Apply the next margin edit to all four sides")
                             .checked(self.settings_panel.linked)
                             .disabled(busy)
                             .on_change(cx.listener(|view, checked: &bool, _, cx| {
@@ -379,39 +382,41 @@ impl Workspace {
                             .ghost()
                             .xsmall()
                             .self_start()
-                            .label(if self.settings_panel.advanced {
-                                "Hide advanced"
+                            .icon(if advanced {
+                                IconName::ChevronDown
                             } else {
-                                "Advanced…"
+                                IconName::ChevronRight
+                            })
+                            .label(if advanced {
+                                "Hide note width"
+                            } else {
+                                "Show note width"
                             })
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.settings_panel.advanced = !view.settings_panel.advanced;
                                 cx.notify();
                             })),
                     )
-                    .when(self.settings_panel.advanced, |this| {
-                        this.child(self.number_row(NumberField::MarginNoteWidth))
+                    .when(advanced, |group| {
+                        group
+                            .child(self.number_row(NumberField::MarginNoteWidth))
+                            .child(
+                                Label::new("Leave blank for the default note width.")
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
                     })
                     .children(self.settings_panel.error_label(false, cx)),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_shrink_0()
-                    .gap_1()
-                    .border_t_1()
-                    .border_color(cx.theme().sidebar_border)
-                    .pt_2()
-                    .child(Label::new("Typography").text_xs().text_color(hint_color))
+                settings_group("Typography", cx)
                     .child(self.number_row(NumberField::BodySize))
-                    .children(self.settings_panel.error_label(true, cx)),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(hint_color)
-                    .child("Press Return or leave a field to apply."),
+                    .children(self.settings_panel.error_label(true, cx))
+                    .child(
+                        Label::new("Press Return or leave a numeric field to apply it.")
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground),
+                    ),
             )
             .child(self.enabled_package_settings(cx))
     }
@@ -502,4 +507,20 @@ impl Workspace {
                     }),
             )
     }
+}
+
+fn settings_group(title: &'static str, cx: &App) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .gap_1()
+        .border_t_1()
+        .border_color(cx.theme().sidebar_border)
+        .pt_2()
+        .child(
+            Label::new(title)
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD),
+        )
 }

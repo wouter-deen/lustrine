@@ -11,25 +11,26 @@ use gpui_kit::{
     IntoElement, ParentElement as _, Pixels, Point, Styled as _, Subscription, Task, Window,
     assets::IconName,
     base::input::{
-        Backspace, DisplayPoint, Enter, IndentInline, InputEditsEvent, Redo, RopeExt as _, Undo,
+        Backspace, Copy, Cut, DisplayPoint, Enter, Escape, IndentInline, InputEditsEvent, Paste,
+        Redo, RopeExt as _, SelectAll, Undo,
     },
     canvas,
     component::{
-        ActiveTheme as _, Disableable as _, Icon, Sizable as _,
+        ActiveTheme as _, Disableable as _, Sizable as _, Size,
         button::{Button, ButtonVariants as _},
         input::{Editor, EditorState, Input, InputEvent, InputState, Textarea},
         label::Label,
     },
     div, fill,
     prelude::FluentBuilder as _,
-    px, relative, size,
+    px, relative, rems, size,
 };
 use uuid::Uuid;
 
 use crate::document::{Block, BlockKind, Document, MAX_SOURCE_BYTES};
 
 use super::{
-    EditTarget, Workspace,
+    EditTarget, InsertCitation, Workspace,
     assets::{AssetDrag, asset_insertion},
     citation_picker::valid_citation_key,
     latex_catalog::{Catalog, InstalledCatalog, project_sources},
@@ -81,6 +82,7 @@ struct SectionEditors {
 pub(super) struct WritingState {
     section: Option<Uuid>,
     editors: SectionEditors,
+    renaming: bool,
     completion: LatexCompletion,
     completion_task: Task<()>,
     positions: HashMap<Option<Uuid>, Bookmark>,
@@ -101,6 +103,7 @@ impl WritingState {
         Self {
             section: None,
             editors: SectionEditors::new(document, None, &completion, window, cx),
+            renaming: false,
             completion,
             completion_task: Task::ready(()),
             positions: HashMap::new(),
@@ -184,14 +187,20 @@ impl SectionEditors {
             &name,
             window,
             |view, input, event: &InputEvent, window, cx| {
-                if input != view.section_name_input() {
+                if input != view.section_name_input() || !view.writing.renaming {
                     return;
                 }
+                let focused = input.focus_handle(cx).is_focused(window);
                 match event {
                     InputEvent::Change => {
                         view.name_edited(window, cx);
                     }
-                    InputEvent::PressEnter { .. } => view.focus_body(window, cx),
+                    InputEvent::PressEnter { .. } if focused => {
+                        view.finish_section_rename(true, window, cx);
+                    }
+                    InputEvent::Blur if !focused => {
+                        view.finish_section_rename(false, window, cx);
+                    }
                     _ => {}
                 }
             },
@@ -222,6 +231,7 @@ impl SectionEditors {
         });
         let name_selection = cx.observe_in(&name, window, |view, input, window, cx| {
             if &input != view.section_name_input()
+                || !view.writing.renaming
                 || input.update(cx, |input, cx| {
                     input.marked_text_range(window, cx).is_some()
                 })
@@ -341,6 +351,71 @@ impl Workspace {
 
     pub(super) fn selected_section(&self) -> Option<Uuid> {
         self.writing.section
+    }
+
+    fn can_rename_section(&self, section: Option<Uuid>) -> bool {
+        section.is_some() || self.history.document().imported_latex().is_none()
+    }
+
+    pub(super) fn rename_section(
+        &mut self,
+        section: Option<Uuid>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.projects.edits_blocked() || !self.can_rename_section(section) {
+            return;
+        }
+        self.select_section(section, false, window, cx);
+        if self.selected_section() != section {
+            return;
+        }
+        self.sections.show(section, cx);
+        if !self.writing.renaming {
+            self.writing.reset_context();
+            let mut bookmark = self.name_bookmark(cx);
+            bookmark.selection = Selection {
+                range: 0..self.writing.editors.name_text.len(),
+                reversed: false,
+            };
+            self.apply_section_selection(&bookmark, true, window, cx);
+        } else {
+            self.section_name_input()
+                .update(cx, |input, cx| input.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn finish_section_rename(
+        &mut self,
+        focus_source: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.writing.renaming {
+            return false;
+        }
+        let composing = self.section_name_input().update(cx, |input, cx| {
+            input.marked_text_range(window, cx).is_some()
+        });
+        if composing {
+            if focus_source {
+                return false;
+            }
+            // Focus has left the input. Keep the last committed title, not IME preedit.
+            let committed = self.writing.editors.name_text.as_str();
+            self.section_name_input()
+                .update(cx, |input, cx| input.set_value(committed, window, cx));
+        } else {
+            self.name_edited(window, cx);
+        }
+        self.writing.renaming = false;
+        self.writing.reset_context();
+        if focus_source && self.target == EditTarget::Body {
+            self.focus_body(window, cx);
+        }
+        cx.notify();
+        true
     }
 
     pub(super) fn focus_body(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -595,6 +670,7 @@ impl Workspace {
 
     fn focused_bookmark(&self, window: &Window, cx: &App) -> Bookmark {
         if self.target == EditTarget::Body
+            && self.writing.renaming
             && self
                 .section_name_input()
                 .read(cx)
@@ -766,7 +842,17 @@ impl Workspace {
 
     fn name_edited(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let section = self.selected_section();
-        let name = self.section_name_input().read(cx).value().to_string();
+        if !self.writing.renaming || !self.can_rename_section(section) {
+            return true;
+        }
+        let Some(name) = self.section_name_input().update(cx, |input, cx| {
+            if input.marked_text_range(window, cx).is_some() {
+                return None;
+            }
+            Some(input.value().to_string())
+        }) else {
+            return true;
+        };
         if name == self.writing.editors.name_text {
             return true;
         }
@@ -809,7 +895,16 @@ impl Workspace {
             self.record_after(after);
             true
         } else {
-            self.restore_editor(before, window, cx);
+            let committed = self.writing.editors.name_text.as_str();
+            self.section_name_input().update(cx, |input, cx| {
+                input.set_value(committed, window, cx);
+                input.set_selected_range_with_direction(
+                    before.selection.range,
+                    before.selection.reversed,
+                    cx,
+                );
+            });
+            self.writing.reset_context();
             false
         }
     }
@@ -829,10 +924,7 @@ impl Workspace {
         {
             return false;
         }
-        let marked_name = self.section_name_input().update(cx, |input, cx| {
-            input.marked_text_range(window, cx).is_some()
-        });
-        marked_name || self.name_edited(window, cx)
+        self.name_edited(window, cx)
     }
 
     fn change_section(
@@ -847,6 +939,7 @@ impl Workspace {
         let previous = self.body_bookmark(cx);
         self.writing.positions.insert(previous.section, previous);
         self.writing.section = section;
+        self.writing.renaming = false;
         self.writing.reset_context();
         self.writing.editors = SectionEditors::new(
             self.history.document(),
@@ -931,11 +1024,8 @@ impl Workspace {
             false,
             cx,
         ) {
-            self.select_section(Some(id), false, window, cx);
-            self.sections.show(Some(id), cx);
-            let after = self.name_bookmark(cx);
-            self.apply_section_selection(&after, true, window, cx);
-            self.record_after(after);
+            self.rename_section(Some(id), window, cx);
+            self.record_after(self.name_bookmark(cx));
         }
     }
 
@@ -1016,6 +1106,7 @@ impl Workspace {
             bookmark.section = None;
         }
         self.change_section(bookmark.section, window, cx);
+        self.writing.renaming = false;
         self.writing.reset_context();
         let source = self
             .history
@@ -1079,7 +1170,8 @@ impl Workspace {
     ) {
         let Selection { range, reversed } = &bookmark.selection;
         match bookmark.field {
-            Field::Name => {
+            Field::Name if self.can_rename_section(bookmark.section) => {
+                self.writing.renaming |= focus;
                 self.section_name_input().update(cx, |input, cx| {
                     input.set_selected_range_with_direction(range.clone(), *reversed, cx);
                     if focus {
@@ -1088,6 +1180,7 @@ impl Workspace {
                 });
                 self.writing.editors.name_selection = self.name_bookmark(cx).selection;
             }
+            Field::Name if focus => self.focus_body(window, cx),
             Field::Source => {
                 self.source_editor().update(cx, |input, cx| {
                     input.set_selected_range_with_direction(range.clone(), *reversed, cx);
@@ -1098,19 +1191,22 @@ impl Workspace {
                 });
                 self.writing.editors.source_selection = self.body_bookmark(cx).selection;
             }
-            Field::Details(_) => {}
+            _ => {}
         }
     }
 
     pub(super) fn history_step(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let previous = self.history.document().latex_project.clone();
         if self.projects.edits_blocked()
-            || !(if redo {
-                self.history.redo()
-            } else {
-                self.history.undo()
-            })
+            || (self.writing.renaming && !self.flush_section_edits(window, cx))
         {
+            return;
+        }
+        let previous = self.history.document().latex_project.clone();
+        if !(if redo {
+            self.history.redo()
+        } else {
+            self.history.undo()
+        }) {
             return;
         }
         let bookmark = if redo {
@@ -1176,124 +1272,87 @@ impl Workspace {
 
     fn source_context(&self, readonly: bool, cx: &mut Context<Self>) -> gpui_kit::Div {
         let section = self.selected_section();
-        let imported = self.history.document().imported_latex();
-        let entry_file = imported.filter(|_| section.is_none());
-        let title = div().flex_1().min_w_0();
-        let title = if let Some(bundle) = entry_file {
-            title
+        let entry_file = self
+            .history
+            .document()
+            .imported_latex()
+            .filter(|_| section.is_none());
+        // Match Kit's single-line input, including its 1px border in the display inset.
+        let title_inset = Size::Medium.input_px() + px(1.);
+        let line_height = rems(1.25);
+        let title = div()
+            .w_full()
+            .min_w_0()
+            .h_8()
+            .flex_shrink_0()
+            .text_sm()
+            .line_height(line_height)
+            .font_weight(FontWeight::MEDIUM);
+        if let Some(bundle) = entry_file {
+            return title
                 .debug_selector(|| "section-location".into())
-                .h_6()
                 .flex()
                 .items_center()
-                .gap_1p5()
+                .px(title_inset)
+                .child(Label::new(bundle.main().to_owned()).min_w_0().truncate());
+        }
+
+        let input_id = self.section_name_input().entity_id();
+        if self.writing.renaming {
+            return title
+                .debug_selector(|| "section-name".into())
+                .capture_action(cx.listener(move |view, _: &Escape, window, cx| {
+                    // Escape exits rename mode without rolling back committed title edits.
+                    if input_id == view.section_name_input().entity_id()
+                        && view.finish_section_rename(true, window, cx)
+                    {
+                        cx.stop_propagation();
+                    }
+                }))
                 .child(
-                    Icon::new(IconName::FileText)
-                        .small()
-                        .flex_shrink_0()
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .child(
-                    Label::new(bundle.main().to_owned())
-                        .min_w_0()
-                        .truncate()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM),
-                )
+                    Input::new(self.section_name_input())
+                        .with_size(Size::Medium)
+                        .readonly(readonly)
+                        .aria_label(if section.is_some() {
+                            "Section name"
+                        } else {
+                            "Document name"
+                        }),
+                );
+        }
+
+        let name = self.writing.editors.name_text.as_str();
+        let name = if name.trim().is_empty() {
+            match section.and_then(|id| self.sections.kind(id)) {
+                Some(BlockKind::Subheading) => "Untitled subsection",
+                Some(BlockKind::Subsubheading) => "Untitled subsubsection",
+                _ if section.is_some() => "Untitled section",
+                _ => "Untitled document",
+            }
         } else {
-            let (kind, ancestors) = section
-                .and_then(|id| self.sections.location(id))
-                .map_or((None, Vec::new()), |(kind, ancestors)| {
-                    (Some(kind), ancestors)
-                });
-            let label = match kind {
-                Some(BlockKind::Subheading) => "Subsection title",
-                Some(BlockKind::Subsubheading) => "Subsubsection title",
-                _ if section.is_some() => "Section title",
-                _ => "Document title",
-            };
-            title
-                .child(
-                    div()
-                        .debug_selector(|| "section-location".into())
-                        .h_5()
-                        .flex()
-                        .min_w_0()
-                        .items_center()
-                        .gap_1()
-                        .when(!ancestors.is_empty(), |row| {
-                            row.child(
-                                Label::new(ancestors.join(" / ").replace(['\n', '\r', '\t'], " "))
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground),
-                            )
-                            .child(
-                                Icon::new(IconName::ChevronRight)
-                                    .xsmall()
-                                    .flex_shrink_0()
-                                    .text_color(cx.theme().muted_foreground),
-                            )
-                        })
-                        .child(
-                            Label::new(label)
-                                .flex_shrink_0()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(cx.theme().muted_foreground),
-                        ),
-                )
-                .child(
-                    div().debug_selector(|| "section-name".into()).child(
-                        Input::new(self.section_name_input())
-                            .font_weight(FontWeight::MEDIUM)
-                            .readonly(readonly)
-                            .aria_label(if section.is_some() {
-                                "Section name"
-                            } else {
-                                label
-                            }),
-                    ),
-                )
+            name
         };
-        div()
-            .flex()
-            .flex_shrink_0()
-            .gap_2()
-            .items_end()
-            .child(title)
-            .child(
-                div()
-                    .flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap_1()
-                    .when(entry_file.is_none(), |actions| actions.h_8())
-                    .child(
-                        Button::new("section-cite")
-                            .debug_selector(|| "section-cite".into())
-                            .ghost()
-                            .small()
-                            .label("Cite…")
-                            .disabled(readonly)
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.open_citation_picker(window, cx);
-                            })),
-                    )
-                    .when(imported.is_none(), |actions| {
-                        actions.child(
-                            Button::new("section-details")
-                                .debug_selector(|| "section-details".into())
-                                .ghost()
-                                .small()
-                                .label("Details")
-                                .disabled(readonly)
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.set_target(EditTarget::Author, true, window, cx);
-                                })),
-                        )
-                    }),
-            )
+        title.child(
+            Button::new("rename-section")
+                .debug_selector(|| "rename-section".into())
+                .ghost()
+                .with_size(Size::Medium)
+                .size_full()
+                .px(title_inset)
+                .line_height(line_height)
+                .child(div().w_full().truncate().child(name.to_owned()))
+                .accessibility_label(if section.is_some() {
+                    format!("Rename section: {name}")
+                } else {
+                    format!("Rename document: {name}")
+                })
+                .disabled(readonly)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if input_id == view.section_name_input().entity_id() {
+                        view.rename_section(section, window, cx);
+                    }
+                })),
+        )
     }
 
     pub(super) fn writing_surface(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1318,12 +1377,17 @@ impl Workspace {
             }))
             .when(!details, |pane| {
                 let editor_id = self.source_editor().entity_id();
+                let menu_workspace = weak.clone();
                 pane.child(self.source_context(readonly, cx)).child(
                     div()
                         .id("section-source")
                         .debug_selector(|| "section-source".into())
                         .flex_1()
                         .min_h_0()
+                        .capture_action(cx.listener(|view, _: &InsertCitation, window, cx| {
+                            view.open_citation_picker(window, cx);
+                            cx.stop_propagation();
+                        }))
                         .when(!readonly, |source| {
                             source
                                 .on_drag_move(cx.listener(
@@ -1408,6 +1472,58 @@ impl Workspace {
                                 .gap_0()
                                 .readonly(readonly)
                                 .aria_label("LaTeX source")
+                                .context_menu(move |menu, _, cx| {
+                                    let Some(workspace) = menu_workspace.upgrade() else {
+                                        return menu;
+                                    };
+                                    let view = workspace.read(cx);
+                                    let locked = view.projects.edits_blocked();
+                                    let has_selection =
+                                        !view.source_editor().read(cx).selected_range().is_empty();
+                                    menu.menu_with_icon_disabled(
+                                        "Insert citation…",
+                                        IconName::Quote,
+                                        locked,
+                                        Box::new(InsertCitation),
+                                    )
+                                    .separator()
+                                    .menu_with_icon_disabled(
+                                        "Undo",
+                                        IconName::Undo2,
+                                        locked || !view.history.can_undo(),
+                                        Box::new(Undo),
+                                    )
+                                    .menu_with_icon_disabled(
+                                        "Redo",
+                                        IconName::Redo2,
+                                        locked || !view.history.can_redo(),
+                                        Box::new(Redo),
+                                    )
+                                    .separator()
+                                    .menu_with_icon_disabled(
+                                        "Cut",
+                                        IconName::Scissors,
+                                        locked || !has_selection,
+                                        Box::new(Cut),
+                                    )
+                                    .menu_with_icon_disabled(
+                                        "Copy",
+                                        IconName::Copy,
+                                        !has_selection,
+                                        Box::new(Copy),
+                                    )
+                                    .menu_with_icon_disabled(
+                                        "Paste",
+                                        IconName::Clipboard,
+                                        locked,
+                                        Box::new(Paste),
+                                    )
+                                    .menu_with_icon(
+                                        "Select All",
+                                        IconName::ScanLine,
+                                        Box::new(SelectAll),
+                                    )
+                                })
                                 .on_paste(move |clipboard, _, cx| {
                                     if clipboard
                                         .text()
@@ -1454,17 +1570,14 @@ impl Workspace {
             })
             .when(details, |pane| {
                 let (input, _) = self.metadata.as_ref().expect("details field");
+                let author = self.target == EditTarget::Author;
                 pane.child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .child(
-                            Label::new("Document details")
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD),
-                        )
+                        .child(self.metadata_controls(cx))
                         .child(
                             Button::new("section-details")
                                 .debug_selector(|| "section-details".into())
@@ -1478,15 +1591,27 @@ impl Workspace {
                                 })),
                         ),
                 )
-                .child(self.metadata_controls(cx))
                 .child(
-                    div().flex_1().min_h_0().child(
-                        Textarea::new(input)
-                            .h(relative(1.))
-                            .w_full()
-                            .readonly(readonly)
-                            .aria_label(self.target.label()),
-                    ),
+                    Label::new(if author {
+                        "The author shown in the typeset document."
+                    } else {
+                        "LaTeX to include before the document body."
+                    })
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground),
+                )
+                .child(
+                    div()
+                        .min_h_0()
+                        .when(author, |field| field.h(px(64.)))
+                        .when(!author, |field| field.flex_1())
+                        .child(
+                            Textarea::new(input)
+                                .h(relative(1.))
+                                .w_full()
+                                .readonly(readonly)
+                                .aria_label(self.target.label()),
+                        ),
                 )
             })
     }

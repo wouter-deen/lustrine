@@ -11,16 +11,16 @@ use std::{
 };
 
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Div, Entity, EntityId, Focusable as _, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Pixels, Point,
-    Render, ScrollStrategy, StatefulInteractiveElement as _, Styled as _, Subscription,
-    UniformListScrollHandle, WeakEntity, Window,
+    App, AppContext as _, ClipboardItem, Context, Div, Entity, EntityId, Focusable as _,
+    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions,
+    Pixels, Point, Render, ScrollStrategy, StatefulInteractiveElement as _, Styled as _,
+    Subscription, UniformListScrollHandle, WeakEntity, Window,
+    assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
         dialog::DialogEntrance,
         input::{Editor, EditorState, Input, InputEvent, InputState},
-        label::Label,
         menu::{DropdownMenu as _, PopupMenuItem},
         scroll::{ScrollableElement as _, ScrollbarAxis},
     },
@@ -40,6 +40,7 @@ use crate::{
 use super::{
     Workspace,
     citation_picker::{CitationChoice, valid_citation_key},
+    menus::{Menu, context_menu, menu_button},
     reference_forms::{open_doi_reference, open_manual_reference},
 };
 
@@ -54,6 +55,67 @@ struct Target {
     generation: EntityId,
     scope: Scope,
     file: String,
+}
+
+#[derive(Clone)]
+struct EntryTarget {
+    bibliography: Target,
+    source: Rc<str>,
+    range: Range<usize>,
+    key: String,
+}
+
+impl EntryTarget {
+    fn is_current(&self, references: &References) -> bool {
+        let target = &self.bibliography;
+        references.scope == target.scope
+            && (target.scope == Scope::Library || references.file == target.file)
+            && references
+                .catalog(target)
+                .ok()
+                .flatten()
+                .is_some_and(|catalog| {
+                    Rc::ptr_eq(&catalog.source, &self.source) || catalog.source == self.source
+                })
+    }
+
+    fn menu(&self, view: &WeakEntity<Workspace>, editable: bool) -> Menu {
+        let copy = self.clone();
+        let copy_view = view.clone();
+        let edit = self.clone();
+        let edit_view = view.clone();
+        Menu::new()
+            .item(
+                PopupMenuItem::new("Copy citation key")
+                    .icon(IconName::Copy)
+                    .on_click(move |_, _, cx| {
+                        let _ = copy_view.update(cx, |view, cx| {
+                            view.sync_references();
+                            if copy.is_current(&view.references) {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy.key.clone()));
+                            }
+                        });
+                    }),
+            )
+            .item(
+                PopupMenuItem::new("Edit reference…")
+                    .icon(IconName::Pencil)
+                    .disabled(!editable)
+                    .on_click(move |_, window, cx| edit.edit(&edit_view, window, cx)),
+            )
+    }
+
+    fn edit(&self, view: &WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
+        let _ = view.update(cx, |view, cx| {
+            view.sync_references();
+            if !view.references.busy
+                && !view.projects.edits_blocked()
+                && self.is_current(&view.references)
+            {
+                open_entry_dialog(self.clone(), window, cx);
+            }
+        });
+    }
 }
 
 #[derive(Clone)]
@@ -774,6 +836,10 @@ impl Workspace {
         let scope = state.scope;
         let target = state.target(scope);
         let catalog = state.catalog(&target);
+        let imported = self.history.document().imported_latex().is_some();
+        let has_entries = catalog.as_ref().is_ok_and(|catalog| {
+            catalog.is_some_and(|c| c.entries.as_ref().is_ok_and(|e| !e.is_empty()))
+        });
         let editable = !state.busy
             && !self.projects.edits_blocked()
             && catalog.is_ok()
@@ -791,17 +857,22 @@ impl Workspace {
             .gap_2()
             .p_2()
             .child(
-                Label::new("References")
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD),
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(note("Add to Library", cx).font_weight(FontWeight::MEDIUM))
+                    .child(self.link_action(cx)),
             )
-            .child(self.link_action(cx))
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .gap_1()
                     .rounded(cx.theme().radius)
-                    .bg(cx.theme().muted)
+                    .border_1()
+                    .border_color(cx.theme().sidebar_border)
                     .p(px(2.))
                     .children(
                         [
@@ -831,29 +902,55 @@ impl Workspace {
             .when(scope == Scope::Document && state.files.len() > 1, |panel| {
                 panel.child(self.reference_files(cx))
             })
-            .child(
-                Input::new(&state.search)
-                    .small()
-                    .cleanable(true)
-                    .aria_label("Search references"),
-            )
+            .when(has_entries, |panel| {
+                panel.child(
+                    Input::new(&state.search)
+                        .small()
+                        .cleanable(true)
+                        .aria_label("Search references"),
+                )
+            })
             .child(self.reference_actions(target.clone(), editable, cx))
-            .when(
-                scope == Scope::Document && self.history.document().imported_latex().is_none(),
-                |panel| panel.child(self.bibliography_style_menu(cx)),
-            )
             .when_some(state.status.as_ref(), |panel, status| {
                 panel.child(note(status.clone(), cx))
             });
-        match catalog {
-            Ok(None) => panel.child(note("Paste a link to save it in the Library, then drag the reference into your text to cite it.", cx)),
+        let empty_state = || {
+            let (title, help) = match scope {
+                Scope::Library => (
+                    "Your library is empty",
+                    "Paste a link or DOI above, or import a .bib file. Drag a saved reference into the editor to cite it.",
+                ),
+                Scope::Document if imported && state.files.is_empty() => (
+                    "No bundled bibliography",
+                    "Import a .bib file and configure it in your LaTeX source before dragging in a new Library reference.",
+                ),
+                Scope::Document => (
+                    "No references here yet",
+                    "Drag a reference from Library into the editor to cite it, or import a .bib file into this document.",
+                ),
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .border_t_1()
+                .border_color(cx.theme().sidebar_border)
+                .pt_2()
+                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title))
+                .child(note(help, cx))
+        };
+        let panel = match catalog {
+            Ok(None) => panel.child(empty_state()),
             Ok(Some(catalog)) => match &catalog.entries {
-                Ok(entries) if entries.is_empty() => panel.child(note("No references yet.", cx)),
+                Ok(entries) if entries.is_empty() => panel.child(empty_state()),
                 Ok(_) => panel.child(self.reference_list(target, catalog, editable, cx)),
                 Err(error) => panel.child(note(error.clone(), cx)),
             },
             Err(error) => panel.when(!state.busy, |panel| panel.child(note(error, cx))),
-        }
+        };
+        panel.when(scope == Scope::Document && !imported, |panel| {
+            panel.child(self.bibliography_style_menu(cx))
+        })
     }
 
     fn reference_actions(&self, target: Target, editable: bool, cx: &mut Context<Self>) -> Div {
@@ -868,6 +965,7 @@ impl Workspace {
             .is_some_and(|c| !c.source.trim().is_empty());
         let busy = self.references.busy || self.projects.edits_blocked();
         div()
+            .flex_shrink_0()
             .flex()
             .flex_wrap()
             .gap_1()
@@ -876,8 +974,9 @@ impl Workspace {
                 Button::new("add-reference")
                     .debug_selector(|| "add-reference".into())
                     .xsmall()
-                    .outline()
+                    .ghost()
                     .label("Manual…")
+                    .tooltip("Add a reference from BibTeX")
                     .disabled(!editable)
                     .on_click(cx.listener(move |_, _, window, cx| {
                         let target = add_target.clone();
@@ -892,68 +991,74 @@ impl Workspace {
                     .xsmall()
                     .ghost()
                     .label("Import…")
+                    .tooltip("Import a .bib file into this collection")
                     .disabled(!editable)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.import_bibtex(import_target.clone(), window, cx)
                     })),
             )
-            .child(
+            .child(menu_button(
                 Button::new("reference-actions")
                     .xsmall()
                     .ghost()
-                    .label("More")
-                    .dropdown_caret(true)
-                    .disabled(busy)
-                    .dropdown_menu(move |menu, _, _| {
-                        let doi_target = target.clone();
-                        let export_target = target.clone();
-                        let doi_view = weak.clone();
-                        let export_view = weak.clone();
-                        let reload_view = weak.clone();
-                        let menu = menu
-                            .item(
-                                PopupMenuItem::new("Look up DOI…")
-                                    .disabled(!editable)
-                                    .on_click(move |_, window, cx| {
-                                        let target = doi_target.clone();
-                                        let _ = doi_view.update(cx, |_, cx| {
-                                            open_doi_reference(
-                                                window,
-                                                cx,
-                                                move |view, doi, window, cx| {
-                                                    view.look_up_reference(
-                                                        target.clone(),
-                                                        doi,
-                                                        window,
-                                                        cx,
-                                                    )
-                                                },
-                                            )
-                                        });
-                                    }),
-                            )
-                            .item(
-                                PopupMenuItem::new("Export BibTeX…")
-                                    .disabled(!has_source)
-                                    .on_click(move |_, window, cx| {
-                                        let _ = export_view.update(cx, |view, cx| {
-                                            view.export_bibtex(export_target.clone(), window, cx)
-                                        });
-                                    }),
-                            );
-                        if target.scope == Scope::Library {
-                            menu.item(PopupMenuItem::new("Reload library").on_click(
-                                move |_, window, cx| {
+                    .icon(IconName::Ellipsis)
+                    .tooltip("More reference actions")
+                    .accessibility_label("More reference actions")
+                    .disabled(busy),
+                move |_, _| {
+                    let doi_target = target.clone();
+                    let export_target = target.clone();
+                    let doi_view = weak.clone();
+                    let export_view = weak.clone();
+                    let reload_view = weak.clone();
+                    let menu = Menu::new()
+                        .item(
+                            PopupMenuItem::new("Look up DOI…")
+                                .icon(IconName::Search)
+                                .disabled(!editable)
+                                .on_click(move |_, window, cx| {
+                                    let target = doi_target.clone();
+                                    let _ = doi_view.update(cx, |_, cx| {
+                                        open_doi_reference(
+                                            window,
+                                            cx,
+                                            move |view, doi, window, cx| {
+                                                view.look_up_reference(
+                                                    target.clone(),
+                                                    doi,
+                                                    window,
+                                                    cx,
+                                                )
+                                            },
+                                        )
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("Export BibTeX…")
+                                .icon(IconName::Download)
+                                .disabled(!has_source)
+                                .on_click(move |_, window, cx| {
+                                    let _ = export_view.update(cx, |view, cx| {
+                                        view.export_bibtex(export_target.clone(), window, cx)
+                                    });
+                                }),
+                        );
+                    if target.scope == Scope::Library {
+                        menu.separator().item(
+                            PopupMenuItem::new("Reload library")
+                                .icon(IconName::RefreshCw)
+                                .on_click(move |_, window, cx| {
                                     let _ = reload_view.update(cx, |view, cx| {
                                         view.load_reference_library(window, cx)
                                     });
-                                },
-                            ))
-                        } else {
-                            menu
-                        }
-                    }),
-            )
+                                }),
+                        )
+                    } else {
+                        menu
+                    }
+                },
+            ))
     }
 
     fn reference_files(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -1008,7 +1113,9 @@ impl Workspace {
         Button::new("citation-style")
             .debug_selector(|| "citation-style".into())
             .xsmall()
-            .outline()
+            .flex_shrink_0()
+            .self_start()
+            .ghost()
             .label(format!("Style: {label}"))
             .dropdown_caret(true)
             .disabled(self.references.busy || self.projects.edits_blocked())
@@ -1081,13 +1188,27 @@ impl Workspace {
         let list = div().flex().flex_col().flex_1().min_h_0().gap_1().child(
             div()
                 .flex()
+                .flex_wrap()
                 .justify_between()
                 .items_center()
                 .gap_1()
                 .border_t_1()
                 .border_color(cx.theme().sidebar_border)
                 .pt_1()
-                .child(note(format!("{} of {}", matches.len(), entries.len()), cx).flex_shrink_0())
+                .child(
+                    note(
+                        if matches.len() == entries.len() {
+                            match entries.len() {
+                                1 => "1 reference".into(),
+                                count => format!("{count} references"),
+                            }
+                        } else {
+                            format!("{} of {}", matches.len(), entries.len())
+                        },
+                        cx,
+                    )
+                    .flex_shrink_0(),
+                )
                 .child(
                     Button::new("reference-type-filter")
                         .xsmall()
@@ -1123,7 +1244,10 @@ impl Workspace {
                 ),
         );
         if matches.is_empty() {
-            return list.child(note("No matching references.", cx));
+            return list.child(note(
+                "No matches. Try another search or choose All types.",
+                cx,
+            ));
         }
         let weak = cx.entity().downgrade();
         let catalog = catalog.clone();
@@ -1183,14 +1307,22 @@ fn reference_row(
     } else {
         byline
     };
-    let edit_target = target.clone();
-    let view = view.clone();
-    let expected = catalog.source.clone();
-    let entry_range = entry.range.clone();
-    let key = entry.key.clone();
+    let entry_target = EntryTarget {
+        bibliography: target.clone(),
+        source: catalog.source.clone(),
+        range: entry.range.clone(),
+        key: entry.key.clone(),
+    };
+    let edit_target = entry_target.clone();
+    let edit_view = view.clone();
+    let actions_target = entry_target.clone();
+    let actions_view = view.clone();
+    let context_view = view.clone();
     let row = div()
         .id(("drag-reference", index))
         .size_full()
+        .flex()
+        .items_center()
         .when(editable && valid_citation_key(&entry.key), |row| {
             let title = title.clone();
             row.cursor_grab().on_drag(
@@ -1211,7 +1343,7 @@ fn reference_row(
         .child(
             Button::new(("reference-entry", index))
                 .debug_selector(move || format!("reference-entry-{index}"))
-                .w_full()
+                .flex_1()
                 .h_full()
                 .min_w_0()
                 .ghost()
@@ -1232,20 +1364,24 @@ fn reference_row(
                                 .child(byline),
                         ),
                 )
-                .on_click(move |_, window, cx| {
-                    let _ = view.update(cx, |_, cx| {
-                        open_entry_dialog(
-                            edit_target.clone(),
-                            expected.clone(),
-                            entry_range.clone(),
-                            key.clone(),
-                            window,
-                            cx,
-                        )
-                    });
-                }),
-        );
-    div().h(px(50.)).pr_2().child(row)
+                .on_click(move |_, window, cx| edit_target.edit(&edit_view, window, cx)),
+        )
+        .child(menu_button(
+            Button::new(("reference-entry-actions", index))
+                .xsmall()
+                .flex_shrink_0()
+                .ghost()
+                .icon(IconName::Ellipsis)
+                .tooltip("More actions")
+                .accessibility_label(format!("More actions for {}", entry.key)),
+            move |_, _| actions_target.menu(&actions_view, editable),
+        ));
+    div()
+        .h(px(50.))
+        .pr_2()
+        .child(context_menu(row, move |_, _| {
+            entry_target.menu(&context_view, editable)
+        }))
 }
 
 struct ReferenceDragPreview {
@@ -1414,14 +1550,13 @@ impl Render for EntryDialog {
     }
 }
 
-fn open_entry_dialog(
-    target: Target,
-    source: Rc<str>,
-    range: Range<usize>,
-    key: String,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) {
+fn open_entry_dialog(entry: EntryTarget, window: &mut Window, cx: &mut Context<Workspace>) {
+    let EntryTarget {
+        bibliography: target,
+        source,
+        range,
+        key,
+    } = entry;
     let workspace = cx.entity().downgrade();
     let value = source[range.clone()].to_owned();
     let title = format!("Reference: {}", super::short_label(&key));

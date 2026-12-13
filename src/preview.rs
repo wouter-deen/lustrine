@@ -39,10 +39,12 @@ pub(crate) struct Frame {
 
 pub(crate) enum Timing {
     Layout {
+        #[cfg_attr(not(test), allow(dead_code))] // Kept for engine and pipeline measurements.
         wall_ms: u64,
         converged: bool,
     },
     Paragraph {
+        #[cfg_attr(not(test), allow(dead_code))] // Kept for engine and pipeline measurements.
         total_us: u64,
         provisional: bool,
         #[cfg(test)]

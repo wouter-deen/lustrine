@@ -1,9 +1,9 @@
-use std::{collections::HashMap, mem, ops::Range};
+use std::{collections::HashMap, mem, ops::Range, rc::Rc};
 
 use gpui_kit::{
     App, AppContext as _, Background, Context, Entity, EntityId, FontWeight,
-    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Pixels, Point,
-    PromptLevel, Render, ScrollStrategy, SharedString, StatefulInteractiveElement as _,
+    InteractiveElement as _, IntoElement, KeyBinding, MouseButton, ParentElement as _, Pixels,
+    Point, PromptLevel, Render, ScrollStrategy, SharedString, StatefulInteractiveElement as _,
     Styled as _, Subscription, WeakEntity, Window,
     assets::IconName,
     base::{
@@ -15,8 +15,8 @@ use gpui_kit::{
         ActiveTheme as _, Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         list::ListItem,
-        menu::{ContextMenuExt as _, PopupMenuItem},
-        tree::{Tree, TreeItem, TreeState},
+        menu::PopupMenuItem,
+        tree::{Tree, TreeEntry, TreeItem, TreeState},
     },
     div,
     prelude::FluentBuilder as _,
@@ -26,7 +26,11 @@ use uuid::Uuid;
 
 use crate::document::{BlockKind, Document};
 
-use super::{Workspace, document_title, short_label};
+use super::{
+    Workspace, document_title,
+    menus::{Menu, context_menu, uses_native_menu},
+    short_label,
+};
 
 const INDENT: Pixels = px(14.);
 const DROP_EDGE_FRACTION: f32 = 0.25;
@@ -123,8 +127,21 @@ impl SectionTree {
         let heading_indices = self.heading_indices.clone();
         let heading_kinds = self.heading_kinds.clone();
         let menu_workspace = workspace.clone();
+        let native_document = document.imported_latex().is_none();
         let tree_state = self.state.downgrade();
         let tree_id = self.state.entity_id();
+        let native_menus = uses_native_menu();
+        let row_menu = Rc::new(move |entry: &TreeEntry| {
+            section_row_menu(
+                entry,
+                &menu_workspace,
+                tree_id,
+                &heading_kinds,
+                native_document,
+                busy,
+            )
+        });
+        let native_row_menu = row_menu.clone();
         let active_id =
             active_section.map_or_else(|| document_root_id(document.id), |id| id.to_string());
         let visible_active = gpui_kit::SharedString::from(active_id.clone());
@@ -166,22 +183,34 @@ impl SectionTree {
                         jump_workspace.clone(),
                     )
                 })
+                // Kit requires a ListItem here; handle native clicks before its popup wrapper.
+                .when(native_menus, |row| {
+                    let menu = native_row_menu.clone();
+                    let tree = tree_state.clone();
+                    let id = item_id.clone();
+                    row.on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                        cx.stop_propagation();
+                        let Some(tree) = tree.upgrade() else { return };
+                        let Some(entry) = tree
+                            .read(cx)
+                            .entry(index)
+                            .filter(|entry| entry.item().id == id && !entry.is_disabled())
+                        else {
+                            return;
+                        };
+                        let menu = menu(entry);
+                        menu.show(event.position, window, cx);
+                    })
+                })
                 .h_8()
                 .pl_2()
-                .rounded_md()
+                .rounded_lg()
                 .child(
                     div()
                         .flex()
                         .min_w_0()
                         .items_center()
-                        .children((0..depth).map(|level| {
-                            div().w(INDENT).flex_shrink_0().when(level > 0, |guide| {
-                                guide
-                                    .flex()
-                                    .justify_center()
-                                    .child(div().w(px(1.)).h_4().bg(cx.theme().sidebar_border))
-                            })
-                        }))
+                        .child(div().w(INDENT * depth as f32).flex_shrink_0())
                         .child(div().w_5().flex_shrink_0().when(entry.is_folder(), |slot| {
                             let label = if entry.is_expanded() {
                                 "Collapse"
@@ -241,46 +270,12 @@ impl SectionTree {
                         this.jump_to_section(section_id, window, cx);
                     });
                 })
-        })
-        .context_menu(move |_, entry, mut menu, _, cx| {
-            let tree_id = cx.entity_id();
-            let (section, kind) = if entry.is_root() {
-                (None, None)
-            } else {
-                let Some(id) = Uuid::parse_str(entry.item().id.as_ref()).ok() else {
-                    return menu;
-                };
-                let Some(&kind) = heading_kinds.get(&id) else {
-                    return menu;
-                };
-                (Some(id), Some(kind))
-            };
-            if let Some((_, label)) = child_kind_and_label(kind) {
-                menu = menu.item(add_section_menu_item(
-                    menu_workspace.clone(),
-                    tree_id,
-                    section,
-                    label,
-                    busy,
-                ));
-            }
-            if let Some(section) = section {
-                let workspace = menu_workspace.clone();
-                let label = short_label(&entry.item().label);
-                menu = menu.item(
-                    PopupMenuItem::new("Remove section…")
-                        .disabled(busy)
-                        .on_click(move |_, window, cx| {
-                            let _ = workspace.update(cx, |this, cx| {
-                                if this.sections.state.entity_id() == tree_id {
-                                    this.confirm_remove_section(section, &label, window, cx);
-                                }
-                            });
-                        }),
-                );
-            }
-            menu
-        })
+        });
+        let tree = if native_menus {
+            tree
+        } else {
+            tree.context_menu(move |_, entry, menu, _, _| row_menu(entry).into_popup(menu))
+        }
         .flex_1()
         .min_h_0();
 
@@ -305,8 +300,7 @@ impl SectionTree {
             let action_workspace = workspace.clone();
             Button::new("add-section-child")
                 .debug_selector(|| "add-section-child".into())
-                .secondary()
-                .outline()
+                .ghost()
                 .small()
                 .h_7()
                 .w_full()
@@ -353,7 +347,7 @@ impl SectionTree {
                 }
             }))
             .child(tree);
-        div()
+        let panel = div()
             .id("section-tree-panel")
             .flex_1()
             .min_h_0()
@@ -372,35 +366,21 @@ impl SectionTree {
                         .pb_3()
                         .child(action),
                 )
-            })
-            .context_menu(move |menu, _, _| {
-                // The tree's row menus consume right-clicks before the panel sees them.
-                menu.item(add_section_menu_item(
-                    workspace.clone(),
-                    tree_id,
-                    None,
-                    ADD_SECTION_LABEL,
-                    busy,
-                ))
-            })
+            });
+        context_menu(panel, move |_, _| {
+            // The tree's row menus consume right-clicks before the panel sees them.
+            Menu::new().item(add_section_menu_item(
+                workspace.clone(),
+                tree_id,
+                None,
+                ADD_SECTION_LABEL,
+                busy,
+            ))
+        })
     }
 
-    pub(super) fn location(&self, section: Uuid) -> Option<(BlockKind, Vec<&str>)> {
-        let block_index = *self.heading_indices.get(&section)?;
-        let index = self
-            .cached_nodes
-            .binary_search_by_key(&block_index, |node| node.block_index)
-            .ok()?;
-        let node = &self.cached_nodes[index];
-        let mut ancestors = Vec::new();
-        let mut parent = node.parent;
-        while let Some(index) = parent {
-            let ancestor = &self.cached_nodes[index];
-            ancestors.push(ancestor.label.as_str());
-            parent = ancestor.parent;
-        }
-        ancestors.reverse();
-        Some((node.kind, ancestors))
+    pub(super) fn kind(&self, section: Uuid) -> Option<BlockKind> {
+        self.heading_kinds.get(&section).copied()
     }
 
     pub(super) fn reveal_moved(&self, moved: Uuid, active: Option<Uuid>, cx: &mut App) {
@@ -429,6 +409,74 @@ impl SectionTree {
     }
 }
 
+fn section_row_menu(
+    entry: &TreeEntry,
+    menu_workspace: &WeakEntity<Workspace>,
+    tree_id: EntityId,
+    heading_kinds: &HashMap<Uuid, BlockKind>,
+    native_document: bool,
+    busy: bool,
+) -> Menu {
+    let mut menu = Menu::new();
+    let (section, kind) = if entry.is_root() {
+        (None, None)
+    } else {
+        let Some((id, kind)) = Uuid::parse_str(entry.item().id.as_ref())
+            .ok()
+            .and_then(|id| heading_kinds.get(&id).map(|&kind| (id, kind)))
+        else {
+            return menu;
+        };
+        (Some(id), Some(kind))
+    };
+    if let Some((_, label)) = child_kind_and_label(kind) {
+        menu = menu.item(add_section_menu_item(
+            menu_workspace.clone(),
+            tree_id,
+            section,
+            label,
+            busy,
+        ));
+    }
+    if section.is_some() || native_document {
+        let workspace = menu_workspace.clone();
+        let label = if section.is_some() {
+            "Rename…"
+        } else {
+            "Rename document…"
+        };
+        menu = menu.item(
+            PopupMenuItem::new(label)
+                .icon(IconName::CaseSensitive)
+                .disabled(busy)
+                .on_click(move |_, window, cx| {
+                    let _ = workspace.update(cx, |this, cx| {
+                        if this.sections.state.entity_id() == tree_id {
+                            this.rename_section(section, window, cx);
+                        }
+                    });
+                }),
+        );
+    }
+    if let Some(section) = section {
+        let workspace = menu_workspace.clone();
+        let label = short_label(&entry.item().label);
+        menu = menu.item(
+            PopupMenuItem::new("Remove section…")
+                .icon(IconName::Delete)
+                .disabled(busy)
+                .on_click(move |_, window, cx| {
+                    let _ = workspace.update(cx, |this, cx| {
+                        if this.sections.state.entity_id() == tree_id {
+                            this.confirm_remove_section(section, &label, window, cx);
+                        }
+                    });
+                }),
+        );
+    }
+    menu
+}
+
 fn add_section_menu_item(
     workspace: WeakEntity<Workspace>,
     tree_id: EntityId,
@@ -437,6 +485,7 @@ fn add_section_menu_item(
     busy: bool,
 ) -> PopupMenuItem {
     PopupMenuItem::new(label)
+        .icon(IconName::Plus)
         .disabled(busy)
         .on_click(move |_, window, cx| {
             let _ = workspace.update(cx, |this, cx| {

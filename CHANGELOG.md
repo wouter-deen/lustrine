@@ -4,7 +4,10 @@
 
 - Launch into **Projects** with New, Open, Import, recent projects, and recovery drafts. The built-in sample is opt-in. Browse from the editor and resume the current document without losing unsaved work.
 - Refreshed the native light and dark workspace with clearer navigation, visible Save and Export controls, section context, and an improved preview surface.
-- Keep eligible paragraphs in the native preview responsive when a typed glyph changes line height or the paragraph wraps. The footer marks approximate placement until the full layout arrives.
+- Added a native macOS frosted sidebar and context menus for project rows, sections, source, preview, references, and assets. Titles enter edit mode only when naming or renaming; citation insertion belongs to Source, and document details are in project actions and Document settings.
+- Removed the app-wide toolbar, moved project actions into a unified sidebar, and softened selected states over a denser tint. Contextual actions use macOS menus with icons. Refined the References, Assets, Document settings, and Package Store panels.
+- Gave the workspace a zinc palette and two rounded left corners over the sidebar material. Browse, Save and Export are in the project menu rather than separate buttons. Click the title itself to edit it. Preview has its own footer with a compile spinner and page count instead of engine timings.
+- Keep eligible paragraphs in the native preview responsive when a typed glyph changes line height or the paragraph wraps. Keep the provisional result visible while the full layout runs.
 - Let the first layout for a new paragraph finish during typing, and keep live updates working when a background layout finishes after typing resumes.
 
 - Replaced the block-card writing surface with one native GPUI Kit code editor with line numbers. The editor shows the immediate body of the selected section as LaTeX; the section title, children, and siblings are not part of that source. The root source is the leading document content before the first section.

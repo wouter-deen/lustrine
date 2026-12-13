@@ -1,14 +1,16 @@
 use std::{cell::RefCell, collections::BTreeMap, io::Cursor, path::Path, sync::Arc};
 
 use gpui_kit::{
-    AppContext as _, Context, Entity, EntityId, ExternalPaths, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, PathPromptOptions, Render, RenderImage,
-    StatefulInteractiveElement as _, Styled as _, Window,
+    App, AppContext as _, ClipboardItem, Context, Entity, EntityId, ExternalPaths, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
+    RenderImage, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window,
+    assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputState},
         label::Label,
+        menu::PopupMenuItem,
         scroll::ScrollableElement as _,
     },
     div, img,
@@ -17,7 +19,12 @@ use gpui_kit::{
 };
 use image::{Frame, ImageFormat, ImageReader, Limits};
 
-use super::{Workspace, latex_symbols::asset_paths, writing_ui::SourceDrop};
+use super::{
+    Workspace,
+    latex_symbols::asset_paths,
+    menus::{Menu, context_menu},
+    writing_ui::SourceDrop,
+};
 use crate::{
     document::Document,
     latex_project::{Bundle, read_asset},
@@ -27,6 +34,54 @@ use crate::{
 pub(super) struct AssetDrag {
     project: EntityId,
     pub(super) path: String,
+}
+
+impl AssetDrag {
+    fn menu(&self, view: &WeakEntity<Workspace>, busy: bool, cx: &App) -> Menu {
+        let copy = self.clone();
+        let copy_view = view.clone();
+        let menu = Menu::new().item(
+            PopupMenuItem::new("Copy relative path")
+                .icon(IconName::Copy)
+                .on_click(move |_, _, cx| {
+                    if copy_view
+                        .upgrade()
+                        .is_some_and(|view| view.read(cx).has_asset_drag(&copy))
+                    {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy.path.clone()));
+                    }
+                }),
+        );
+        let Some(bytes) = view
+            .upgrade()
+            .and_then(|view| view.read(cx).asset_for_row(self))
+            .filter(|bytes| {
+                preview_image_format(bytes).is_some_and(|format| format.reading_enabled())
+            })
+        else {
+            return menu;
+        };
+        let view = view.clone();
+        let row = self.clone();
+        menu.item(
+            PopupMenuItem::new("Preview image")
+                .icon(IconName::Eye)
+                .disabled(busy)
+                .on_click(move |_, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        if !this.projects.edits_blocked()
+                            && !this.assets.picking
+                            && this
+                                .asset_for_row(&row)
+                                .is_some_and(|current| Arc::ptr_eq(&current, &bytes))
+                        {
+                            this.select_asset(row.path.clone(), cx);
+                            this.preview_asset(bytes.clone(), window, cx);
+                        }
+                    });
+                }),
+        )
+    }
 }
 
 struct AssetDragPreview(String);
@@ -155,11 +210,17 @@ enum Preview {
     Text(String),
 }
 
+fn preview_image_format(bytes: &[u8]) -> Option<ImageFormat> {
+    match image::guess_format(bytes).ok()? {
+        format @ (ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP) => {
+            Some(format)
+        }
+        _ => None,
+    }
+}
+
 fn preview(bytes: &[u8]) -> Preview {
-    if let Ok(
-        format @ (ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP),
-    ) = image::guess_format(bytes)
-    {
+    if let Some(format) = preview_image_format(bytes) {
         let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
         let mut limits = Limits::default();
         limits.max_image_width = Some(4096);
@@ -204,13 +265,18 @@ fn preview(bytes: &[u8]) -> Preview {
 
 impl Workspace {
     pub(super) fn has_asset_drag(&self, drag: &AssetDrag) -> bool {
-        self.assets.destination.entity_id() == drag.project
-            && self
-                .history
-                .document()
-                .latex_project
-                .as_ref()
-                .is_some_and(|bundle| bundle.asset(&drag.path).is_some())
+        self.asset_for_row(drag).is_some()
+    }
+
+    fn asset_for_row(&self, row: &AssetDrag) -> Option<Arc<[u8]>> {
+        if self.assets.destination.entity_id() != row.project {
+            return None;
+        }
+        self.history
+            .document()
+            .latex_project
+            .as_ref()?
+            .asset(&row.path)
     }
 
     pub(super) fn drop_asset_files(
@@ -414,6 +480,13 @@ impl Workspace {
         .detach();
     }
 
+    fn select_asset(&mut self, path: String, cx: &mut Context<Self>) {
+        self.assets.selected = Some(path);
+        self.assets.preview = None;
+        self.assets.status = None;
+        cx.notify();
+    }
+
     fn preview_asset(&mut self, bytes: Arc<[u8]>, window: &mut Window, cx: &mut Context<Self>) {
         let selected = self.assets.selected.clone();
         let input = self.assets.destination.clone();
@@ -461,32 +534,16 @@ impl Workspace {
             .flex_col()
             .gap_2()
             .p_2()
-            .child(
-                Label::new("Assets")
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD),
-            )
             .on_drop(cx.listener(|view, paths: &ExternalPaths, window, cx| {
                 view.drop_asset_files(paths, None, window, cx)
             }))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(Label::new("Relative path").text_xs().text_color(muted))
-                    .child(
-                        Input::new(&self.assets.destination)
-                            .small()
-                            .aria_label("Relative path"),
-                    ),
-            )
-            .child(
                 Button::new("add-asset")
                     .debug_selector(|| "add-asset".into())
                     .label("Add File…")
+                    .icon(IconName::Plus)
                     .small()
-                    .primary()
+                    .outline()
                     .self_start()
                     .disabled(busy)
                     .on_click(cx.listener(|this, _, window, cx| this.pick_asset(None, window, cx))),
@@ -498,10 +555,93 @@ impl Workspace {
                     .cloned()
                     .map(|message| Label::new(message).text_xs().text_color(muted)),
             );
-        if let Some((path, bytes)) = selected {
-            let old = path.to_owned();
-            let replacement = old.clone();
-            let move_path = old.clone();
+        let mut assets = bundle.into_iter().flat_map(Bundle::assets).peekable();
+        let empty = assets.peek().is_none();
+        if empty {
+            panel = panel.child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(divider)
+                    .child(Label::new("No files yet").text_sm().font_weight(FontWeight::MEDIUM))
+                    .child(
+                        Label::new("Choose Add File or drop files from Finder here. Drag a bundled file into the editor to use it in LaTeX.")
+                            .text_xs()
+                            .text_color(muted),
+                    ),
+            );
+        } else {
+            let rows = assets.enumerate().map(|(index, (path, _))| {
+                let path = path.to_owned();
+                let listed_path = path.clone();
+                let selected = self.assets.selected.as_deref() == Some(path.as_str());
+                let drag = AssetDrag {
+                    project: self.assets.destination.entity_id(),
+                    path: path.clone(),
+                };
+                let title = path.clone();
+                let row = drag.clone();
+                let view = cx.entity().downgrade();
+                let element = div()
+                    .id(("drag-asset", index))
+                    .cursor_grab()
+                    .on_drag(drag, move |_, _, _, cx| {
+                        cx.new(|_| AssetDragPreview(title.clone()))
+                    })
+                    .child(
+                        Button::new(("select-asset", index))
+                            .debug_selector(move || format!("asset-row-{index}"))
+                            .small()
+                            .w_full()
+                            .min_w_0()
+                            .ghost()
+                            .selected(selected)
+                            .when(selected, |button| button.bg(cx.theme().list_active))
+                            .accessibility_label(listed_path.clone())
+                            .tooltip(format!("{listed_path} · Drag into the editor to use"))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_left()
+                                    .truncate()
+                                    .child(listed_path),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_asset(path.clone(), cx);
+                            })),
+                    );
+                context_menu(element, move |_, cx| row.menu(&view, busy, cx))
+            });
+            panel = panel.child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .border_t_1()
+                    .border_color(divider)
+                    .pt_2()
+                    .child(
+                        Label::new("Bundled files")
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM),
+                    )
+                    .child(
+                        div()
+                            .max_h(px(180.))
+                            .overflow_y_scrollbar()
+                            .id("bundled-asset-rows")
+                            .children(rows),
+                    ),
+            );
+        }
+        if let Some((path, bytes)) = selected.as_ref() {
+            let replacement = (*path).to_owned();
             let preview_bytes = bytes.clone();
             panel = panel
                 .child(
@@ -509,7 +649,12 @@ impl Workspace {
                         .border_t_1()
                         .border_color(divider)
                         .pt_2()
-                        .child(Label::new(path.to_owned()).text_sm().truncate())
+                        .child(
+                            Label::new((*path).to_owned())
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .truncate(),
+                        )
                         .child(
                             Label::new(format!("{} bytes", bytes.len()))
                                 .text_xs()
@@ -539,35 +684,13 @@ impl Workspace {
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.pick_asset(Some(replacement.clone()), window, cx)
                                 })),
-                        )
-                        .child(
-                            Button::new("move-asset")
-                                .label("Move to Relative Path")
-                                .xsmall()
-                                .ghost()
-                                .disabled(busy)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let dest =
-                                        this.assets.destination.read(cx).value().trim().to_string();
-                                    if !this.projects.edits_blocked()
-                                        && !this.assets.picking
-                                        && dest != move_path
-                                    {
-                                        this.apply_asset(Some(&move_path), dest, None, cx);
-                                    }
-                                })),
                         ),
-                )
-                .child(
-                    Label::new("Moving a file does not rewrite LaTeX paths.")
-                        .text_xs()
-                        .text_color(muted),
                 );
             if let Some((_, preview)) = self
                 .assets
                 .preview
                 .as_ref()
-                .filter(|(source, _)| Arc::ptr_eq(source, &bytes))
+                .filter(|(source, _)| Arc::ptr_eq(source, bytes))
             {
                 panel = match preview {
                     Preview::Image(image) => panel.child(img(image.clone()).w_full().h(px(140.))),
@@ -577,7 +700,7 @@ impl Workspace {
                 };
             }
             let uses = div().child(Label::new("Used in").text_xs().text_color(muted));
-            panel = panel.child(match audit.used.get(path) {
+            panel = panel.child(match audit.used.get(*path) {
                 Some(locations) => uses.children(locations.iter().cloned().enumerate().map(
                     |(index, location)| {
                         Label::new(location)
@@ -593,63 +716,57 @@ impl Workspace {
                 ),
             });
         }
-        let mut assets = bundle.into_iter().flat_map(Bundle::assets).peekable();
-        let empty = assets.peek().is_none();
-        let rows = assets.enumerate().map(|(index, (path, _))| {
-            let path = path.to_owned();
-            let listed_path = path.clone();
-            let selected = self.assets.selected.as_deref() == Some(path.as_str());
-            let drag = AssetDrag {
-                project: self.assets.destination.entity_id(),
-                path: path.clone(),
-            };
-            let title = path.clone();
-            div()
-                .id(("drag-asset", index))
-                .cursor_grab()
-                .on_drag(drag, move |_, _, _, cx| {
-                    cx.new(|_| AssetDragPreview(title.clone()))
-                })
-                .child(
-                    Button::new(("select-asset", index))
-                        .debug_selector(move || format!("asset-row-{index}"))
-                        .small()
-                        .w_full()
-                        .min_w_0()
-                        .ghost()
-                        .selected(selected)
-                        .when(selected, |button| button.bg(cx.theme().list_active))
-                        .accessibility_label(listed_path.clone())
-                        .tooltip(listed_path.clone())
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .text_left()
-                                .truncate()
-                                .child(listed_path),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.assets.selected = Some(path.clone());
-                            this.assets.preview = None;
-                            this.assets.status = None;
-                            cx.notify();
-                        })),
-                )
-        });
         panel = panel.child(
             div()
                 .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap_1()
                 .border_t_1()
                 .border_color(divider)
                 .pt_2()
-                .child(Label::new("Bundled files").text_xs().text_color(muted))
-                .children(empty.then(|| {
-                    Label::new("No files yet. Add a file or drop it here.")
+                .child(
+                    Label::new("Relative path")
                         .text_xs()
-                        .text_color(muted)
-                }))
-                .children(rows),
+                        .font_weight(FontWeight::MEDIUM),
+                )
+                .child(
+                    Input::new(&self.assets.destination)
+                        .small()
+                        .aria_label("Relative path"),
+                )
+                .child(
+                    Label::new("Leave blank to add a file using its original name.")
+                        .text_xs()
+                        .text_color(muted),
+                )
+                .when_some(selected, |section, (path, _)| {
+                    let move_path = path.to_owned();
+                    section
+                        .child(
+                            Button::new("move-asset")
+                                .label("Move to Relative Path")
+                                .xsmall()
+                                .ghost()
+                                .self_start()
+                                .disabled(busy)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let dest =
+                                        this.assets.destination.read(cx).value().trim().to_string();
+                                    if !this.projects.edits_blocked()
+                                        && !this.assets.picking
+                                        && dest != move_path
+                                    {
+                                        this.apply_asset(Some(&move_path), dest, None, cx);
+                                    }
+                                })),
+                        )
+                        .child(
+                            Label::new("Moving a file does not rewrite LaTeX paths.")
+                                .text_xs()
+                                .text_color(muted),
+                        )
+                }),
         );
         if !audit.missing.is_empty() {
             panel = panel.child(
@@ -676,6 +793,96 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn sidebar_row_menus_act_on_the_clicked_item(app: &mut gpui::TestAppContext) {
+        use gpui::{Modifiers, MouseButton, VisualTestContext, WindowOptions};
+        use gpui_kit::component::WindowExt as _;
+
+        app.background_executor.allow_parking();
+        let data = tempfile::tempdir().unwrap();
+        let mut png = Cursor::new(Vec::new());
+        image::RgbaImage::new(1, 1)
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        let assets = Bundle::update_asset(
+            None,
+            None,
+            "figures/plot.png".into(),
+            Some(png.into_inner()),
+        )
+        .unwrap();
+        let assets = Bundle::update_asset(
+            Some(&assets),
+            None,
+            "notes.txt".into(),
+            Some(b"Notes".to_vec()),
+        )
+        .unwrap();
+        let mut document = Document::new();
+        document.latex_project = Some(
+            Bundle::with_bibtex(
+                Some(&assets),
+                crate::latex_project::MANAGED_BIBTEX.into(),
+                "@book{first,title={First}}\n@book{second,title={Second}}".into(),
+            )
+            .unwrap(),
+        );
+        let root = data.path().to_path_buf();
+        let (window, workspace) = app.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut view = Workspace::with_projects(
+                        super::super::Projects::in_directory(root),
+                        Default::default(),
+                        window,
+                        cx,
+                    );
+                    view.replace_document(document, window, cx);
+                    view
+                })
+            })
+            .unwrap()
+        });
+        let mut cx = VisualTestContext::from_window(window, app);
+        let click = |cx: &mut VisualTestContext, selector| {
+            let position = cx.debug_bounds(selector).unwrap().center();
+            cx.simulate_click(position, Modifiers::default());
+        };
+        let choose = |cx: &mut VisualTestContext, selector, keys| {
+            let position = cx.debug_bounds(selector).unwrap().center();
+            cx.simulate_mouse_down(position, MouseButton::Right, Modifiers::default());
+            cx.simulate_mouse_up(position, MouseButton::Right, Modifiers::default());
+            cx.run_until_parked();
+            cx.simulate_keystrokes(keys);
+            cx.run_until_parked();
+        };
+        let clipboard = || {
+            app.read_from_clipboard()
+                .and_then(|item| item.text())
+                .unwrap()
+        };
+
+        click(&mut cx, "assets-tab");
+        click(&mut cx, "asset-row-1");
+        choose(&mut cx, "asset-row-0", "down enter");
+        assert_eq!(clipboard(), "figures/plot.png");
+        workspace.read_with(&cx, |view, _| {
+            assert_eq!(view.assets.selected.as_deref(), Some("notes.txt"));
+        });
+        choose(&mut cx, "asset-row-0", "down down enter");
+        workspace.read_with(&cx, |view, _| {
+            assert_eq!(view.assets.selected.as_deref(), Some("figures/plot.png"));
+            assert!(matches!(view.assets.preview, Some((_, Preview::Image(_)))));
+        });
+
+        click(&mut cx, "references-tab");
+        choose(&mut cx, "reference-entry-1", "down enter");
+        assert_eq!(clipboard(), "second");
+        choose(&mut cx, "reference-entry-1", "down down enter");
+        cx.update(|window, cx| assert!(window.has_active_dialog(cx)));
+    }
 
     #[test]
     fn audit_finds_literal_asset_uses_in_main_and_companions() {

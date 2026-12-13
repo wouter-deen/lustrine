@@ -9,6 +9,7 @@ mod latex_catalog;
 mod latex_completion;
 mod latex_symbols;
 mod launcher;
+mod menus;
 mod package_backend;
 mod packages;
 mod projects;
@@ -20,16 +21,17 @@ mod writing_ui;
 use document_settings::SettingsPanel;
 use latex_catalog::InstalledCatalog;
 use launcher::Screen;
+use menus::Menu;
 use projects::Projects;
 use sections::SectionTree;
-use sidebar::{RAIL_WIDTH, SidebarPanel};
+use sidebar::{COMPACT_SIDEBAR_WIDTH, SidebarPanel};
 
 use writing_ui::WritingState;
 
 use gpui_kit::{
-    AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, PromptLevel, Render, ScrollStrategy, Styled as _, Subscription,
-    Window,
+    AppContext as _, ClipboardItem, Context, Entity, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, PromptLevel, Render, ScrollStrategy, Styled as _,
+    Subscription, WeakEntity, Window, actions,
     assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, TitleBar,
@@ -37,10 +39,10 @@ use gpui_kit::{
         alert::Alert,
         button::{Button, ButtonVariants as _},
         input::{InputEvent, TextareaState},
-        menu::{DropdownMenu as _, PopupMenuItem},
+        menu::PopupMenuItem,
         resizable::{h_resizable, resizable_panel},
         scroll::{ScrollableElement as _, ScrollbarAxis},
-        sidebar::SidebarToggleButton,
+        spinner::Spinner,
         status_bar::StatusBar,
         tag::Tag,
         v_virtual_list,
@@ -57,14 +59,17 @@ use crate::{
     preview::{self, Drawing, Frame, PreparedPage, Timing, Update},
 };
 
-const DEFAULT_SIDEBAR_WIDTH: Pixels = px(232.);
-const MIN_SIDEBAR_WIDTH: Pixels = px(160.);
+actions!(lustrine, [InsertCitation]);
+
+const DEFAULT_SIDEBAR_WIDTH: Pixels = px(266.);
+const MIN_SIDEBAR_WIDTH: Pixels = px(184.);
 const MIN_EDITOR_WIDTH: Pixels = px(340.);
 const MIN_PREVIEW_WIDTH: Pixels = px(260.);
 
 const ZOOM: [f32; 7] = [0.50, 0.65, 0.75, 1.0, 1.25, 1.50, 2.0];
 const DEFAULT_ZOOM: usize = 1;
 const PAGE_GAP: Pixels = px(24.);
+const WORKSPACE_RADIUS: Pixels = px(12.);
 
 pub(crate) struct Workspace {
     history: History,
@@ -127,12 +132,17 @@ impl EditTarget {
 }
 
 struct Compilation {
+    awaiting_frame: bool,
     source: watch::Sender<Source>,
     done: oneshot::Receiver<()>,
     bundle: Option<Arc<Bundle>>,
 }
 
 impl Workspace {
+    pub(crate) fn bind_native_menus(cx: &mut gpui_kit::App) {
+        menus::init(cx);
+    }
+
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::build(
             Projects::new(),
@@ -456,6 +466,7 @@ impl Workspace {
         match started {
             Ok(_) => {
                 self.flight.replace(Some(Compilation {
+                    awaiting_frame: true,
                     source,
                     done,
                     bundle,
@@ -508,6 +519,9 @@ impl Workspace {
                 }
                 if frame.revision == self.source_revision {
                     self.message = None;
+                    if let Some(flight) = self.flight.borrow_mut().as_mut() {
+                        flight.awaiting_frame = false;
+                    }
                 }
                 if let Some(old) = &self.frame {
                     let retained: std::collections::HashSet<_> =
@@ -550,132 +564,26 @@ impl Workspace {
         cx.notify();
     }
 
-    fn title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let bar = div()
-            .flex()
-            .flex_1()
-            .min_w_0()
-            .items_center()
-            .gap_2()
-            .pr_3();
-        let bar = if self.screen == Screen::Editing {
-            let document = self.history.document();
-            let title = launcher::project_title(&document.title, self.projects.path.as_deref());
-            let busy = self.projects.file_action_pending();
-            let dirty = self.projects.is_dirty(document);
-            let sidebar_label = if self.sidebar_open {
-                "Hide sidebar"
-            } else {
-                "Show sidebar"
-            };
-            bar.child(
-                div().debug_selector(|| "sidebar-toggle".into()).child(
-                    SidebarToggleButton::new()
-                        .collapsed(!self.sidebar_open)
-                        .accessibility_label(sidebar_label)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sidebar_open = !this.sidebar_open;
-                            cx.notify();
-                        })),
-                ),
-            )
-            .child(
-                Button::new("projects-home")
-                    .debug_selector(|| "projects-home".into())
-                    .small()
-                    .ghost()
-                    .icon(IconName::LayoutGrid)
-                    .label("Projects")
-                    .tooltip("Browse projects without closing this document")
-                    .disabled(busy || self.trust_pending)
-                    .on_click(cx.listener(|this, _, window, cx| this.browse_projects(window, cx))),
-            )
-            .child(
-                Icon::new(IconName::ChevronRight)
-                    .xsmall()
-                    .text_color(cx.theme().muted_foreground),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .text_sm()
-                    .text_ellipsis()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title.to_owned()),
-            )
-            .child(div().flex_1())
-            .child(
-                Button::new("export-project")
-                    .small()
-                    .ghost()
-                    .label("Export")
-                    .disabled(busy)
-                    .dropdown_menu(|menu, _, _| {
-                        menu.item(
-                            PopupMenuItem::new("Export LaTeX…")
-                                .icon(IconName::Code)
-                                .action(Box::new(crate::ExportLatex)),
-                        )
-                        .item(
-                            PopupMenuItem::new("Export PDF…")
-                                .icon(IconName::FileOutput)
-                                .action(Box::new(crate::ExportPdf)),
-                        )
-                    }),
-            )
-            .child(
-                Button::new("save-document")
-                    .debug_selector(|| "save-document".into())
-                    .small()
-                    .label(if self.projects.path.is_some() {
-                        "Save"
-                    } else {
-                        "Save…"
-                    })
-                    .when(dirty || self.projects.path.is_none(), |button| {
-                        button.primary()
-                    })
-                    .disabled(busy)
-                    .tooltip(if cfg!(target_os = "macos") {
-                        "Save project (⌘S)"
-                    } else {
-                        "Save project (Ctrl+S)"
-                    })
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.save_document(false, window, cx)),
-                    ),
-            )
-        } else {
-            bar.pl_2()
-                .child(
-                    Icon::new(IconName::Flower2)
-                        .small()
-                        .text_color(cx.theme().ring),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Lustrine"),
-                )
-        };
-        TitleBar::new().child(bar)
-    }
-
     fn project_notice(&self) -> Option<impl IntoElement> {
         self.projects.notice.as_ref().map(|message| {
             div()
                 .max_h(px(100.))
                 .flex_shrink_0()
-                .overflow_y_scrollbar()
                 .px_4()
                 .py_2()
                 .child(Alert::info("project-notice", message.clone()).title("Project and export"))
         })
     }
 
+    fn show_document_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.projects.edits_blocked() && self.history.document().imported_latex().is_none() {
+            self.set_target(EditTarget::Author, true, window, cx);
+        }
+    }
+
     fn editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.projects.edits_blocked();
+        let details = self.target != EditTarget::Body;
         let controls = div()
             .flex()
             .items_center()
@@ -703,7 +611,23 @@ impl Workspace {
                     .on_click(
                         cx.listener(|this, _, window, cx| this.history_step(true, window, cx)),
                     ),
-            );
+            )
+            .when(!details, |controls| {
+                controls
+                    .child(div().mx_1().h_4().w(px(1.)).bg(cx.theme().border))
+                    .child(
+                        Button::new("section-cite")
+                            .debug_selector(|| "section-cite".into())
+                            .ghost()
+                            .small()
+                            .icon(IconName::Quote)
+                            .label("Insert citation…")
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_citation_picker(window, cx);
+                            })),
+                    )
+            });
         div()
             .debug_selector(|| "editor-pane".into())
             .overflow_hidden()
@@ -711,7 +635,14 @@ impl Workspace {
             .flex()
             .flex_col()
             .min_h_0()
-            .child(pane_bar(IconName::Code, "Source", Some("LaTeX"), cx).child(controls))
+            .child(
+                if details {
+                    pane_bar(IconName::FileText, "Document details", cx)
+                } else {
+                    pane_bar(IconName::Code, "Source", cx)
+                }
+                .child(controls),
+            )
             .child(self.writing_surface(cx))
     }
 
@@ -719,7 +650,7 @@ impl Workspace {
         let busy = self.projects.edits_blocked();
         let fields = [
             ("author", "Author", EditTarget::Author),
-            ("preamble", "Preamble", EditTarget::Preamble),
+            ("preamble", "Custom preamble", EditTarget::Preamble),
         ];
         div()
             .flex()
@@ -742,11 +673,20 @@ impl Workspace {
         let running = self.flight.borrow().is_some();
         let body = match &self.frame {
             Some(frame) => self.pages(frame, cx).into_any_element(),
-            None if running => preview_notice(
+            None if self.preview_is_compiling() => preview_notice(
                 "Building preview…",
                 "You can keep editing while the first page is typeset.",
                 cx,
             )
+            .into_any_element(),
+            None if self.message.is_some() => preview_notice(
+                "No rendered preview yet",
+                "Check the typesetting status above.",
+                cx,
+            )
+            .when(!running, |notice| {
+                notice.child(self.typeset_button(false, cx))
+            })
             .into_any_element(),
             None => preview_notice(
                 "Live preview is off",
@@ -756,7 +696,13 @@ impl Workspace {
             .child(self.typeset_button(false, cx))
             .into_any_element(),
         };
-        div()
+        let workspace = cx.weak_entity();
+        let has_pages = self.frame.is_some();
+        let zoom = self.zoom;
+        let can_toggle = !self.projects.edits_blocked() && !self.trust_pending;
+        let can_export = !self.projects.file_action_pending();
+        let pane = div()
+            .id("preview-context")
             .debug_selector(|| "preview-pane".into())
             .overflow_hidden()
             .flex()
@@ -764,7 +710,7 @@ impl Workspace {
             .size_full()
             .min_h_0()
             .child(
-                pane_bar(IconName::Eye, "Preview", None, cx).child(
+                pane_bar(IconName::Eye, "Preview", cx).child(
                     div()
                         .flex()
                         .gap_1()
@@ -797,9 +743,43 @@ impl Workspace {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .bg(cx.theme().sidebar)
+                    .bg(cx.theme().muted)
                     .child(body),
             )
+            .child(self.preview_footer(cx));
+        menus::context_menu(pane, move |_, _| {
+            let mut menu = Menu::new().item(workspace_menu_item(
+                &workspace,
+                if running {
+                    "Pause live preview"
+                } else {
+                    "Start live preview"
+                },
+                if running {
+                    IconName::Pause
+                } else {
+                    IconName::Play
+                },
+                !can_toggle,
+                |view, window, cx| view.toggle_live(window, cx),
+            ));
+            if has_pages {
+                menu = menu.separator().item(workspace_menu_item(
+                    &workspace,
+                    "Reset zoom",
+                    IconName::ZoomIn,
+                    zoom == DEFAULT_ZOOM,
+                    |view, _, cx| view.zoom_to(DEFAULT_ZOOM, cx),
+                ));
+            }
+            menu.separator().item(workspace_menu_item(
+                &workspace,
+                "Export PDF…",
+                IconName::FileOutput,
+                !can_export,
+                |view, window, cx| view.export_document(true, window, cx),
+            ))
+        })
     }
 
     fn typeset_button(&self, running: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -887,107 +867,160 @@ impl Workspace {
             .scrollbar(&self.scroll, ScrollbarAxis::Both)
     }
 
+    fn preview_is_compiling(&self) -> bool {
+        self.message.is_none()
+            && self.flight.borrow().as_ref().is_some_and(|flight| {
+                flight.awaiting_frame
+                    || self.frame.as_ref().is_none_or(|frame| {
+                        frame.revision != self.source_revision
+                            || matches!(
+                                frame.timing,
+                                Timing::Layout {
+                                    converged: false,
+                                    ..
+                                } | Timing::Paragraph {
+                                    provisional: true,
+                                    ..
+                                }
+                            )
+                    })
+            })
+    }
+
     fn preview_status(&self) -> String {
-        let running = self.flight.borrow().is_some();
-        let Some(frame) = &self.frame else {
-            return if running {
-                "Starting live preview…"
-            } else {
-                "Preview paused"
-            }
-            .into();
-        };
-        if !running {
-            return "Paused · Last rendered preview".into();
+        if self.preview_is_compiling() {
+            return "Compiling…".into();
         }
-        if self.message.is_some() && self.source_revision != frame.revision {
-            return "Showing last rendered preview".into();
+        match &self.frame {
+            None if self.message.is_some() => "Preview unavailable".into(),
+            None => "Preview off".into(),
+            Some(_) if self.flight.borrow().is_none() => "Paused".into(),
+            Some(frame) if frame.revision != self.source_revision => "Last rendered preview".into(),
+            Some(frame) if frame.pages.len() == 1 => "1 page".into(),
+            Some(frame) => format!("{} pages", frame.pages.len()),
         }
-        if self.source_revision != frame.revision {
-            return "Updating · Last rendered preview".into();
-        }
-        match frame.timing {
-            Timing::Paragraph {
-                total_us,
-                provisional,
-                ..
-            } => {
-                let state = if provisional {
-                    "Provisional paragraph"
-                } else {
-                    "Live paragraph"
-                };
-                format!(
-                    "{state} · rtex {:.1} ms · Layout pending",
-                    total_us as f64 / 1000.
-                )
-            }
-            Timing::Layout { wall_ms, converged } => {
-                let state = if converged {
-                    ""
-                } else {
-                    " · Rechecking layout"
-                };
-                format!("{} pages · rtex {wall_ms} ms{state}", frame.pages.len())
-            }
-        }
+    }
+
+    fn preview_footer(&self, cx: &Context<Self>) -> impl IntoElement {
+        div()
+            .debug_selector(|| "preview-footer".into())
+            .flex_shrink_0()
+            .child(
+                StatusBar::new()
+                    .bg(cx.theme().background)
+                    .left(
+                        div()
+                            .min_w_0()
+                            .text_ellipsis()
+                            .child(self.projects.status(self.history.document())),
+                    )
+                    .right(
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_1p5()
+                            .when(self.preview_is_compiling(), |status| {
+                                let indicator = div()
+                                    .id("preview-compiling")
+                                    .debug_selector(|| "preview-compiling".into());
+                                let color = cx.theme().muted_foreground;
+                                status.child(if cx.reduce_motion() {
+                                    indicator.child(
+                                        Icon::new(IconName::Loader).xsmall().text_color(color),
+                                    )
+                                } else {
+                                    indicator.child(Spinner::new().xsmall().color(color))
+                                })
+                            })
+                            .child(self.preview_status()),
+                    ),
+            )
     }
 }
 
 impl Workspace {
     fn editing_surface(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let min_writing_width = MIN_EDITOR_WIDTH + MIN_PREVIEW_WIDTH;
-        let max_sidebar_width =
-            (window.viewport_size().width - RAIL_WIDTH - min_writing_width).max(MIN_SIDEBAR_WIDTH);
-        div()
+        let writing_min = MIN_EDITOR_WIDTH + MIN_PREVIEW_WIDTH;
+        let max_sidebar = (window.viewport_size().width - writing_min).max(MIN_SIDEBAR_WIDTH);
+        let compact_width = if self.sidebar_open {
+            px(0.)
+        } else {
+            COMPACT_SIDEBAR_WIDTH
+        };
+        h_resizable("workspace-split")
+            .child(
+                resizable_panel()
+                    .size(DEFAULT_SIDEBAR_WIDTH)
+                    .size_range(MIN_SIDEBAR_WIDTH..max_sidebar)
+                    .fixed()
+                    .visible(self.sidebar_open)
+                    .child(self.sidebar(false, cx)),
+            )
+            .child(
+                resizable_panel()
+                    .size_range((writing_min + compact_width)..Pixels::MAX)
+                    .child(
+                        div()
+                            .size_full()
+                            .flex()
+                            .when(!self.sidebar_open, |pane| {
+                                pane.child(self.sidebar(true, cx))
+                            })
+                            .child(self.writing_area(cx)),
+                    ),
+            )
+    }
+
+    fn writing_area(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let surface = div()
+            .debug_selector(|| "writing-surface".into())
             .flex()
             .flex_col()
             .flex_1()
+            .min_w_0()
             .min_h_0()
+            .h_full()
+            .rounded_l(WORKSPACE_RADIUS)
+            .overflow_hidden()
+            .bg(cx.theme().background)
+            .children(self.project_notice())
             .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.sidebar_rail(cx))
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            h_resizable("workspace-split")
-                                .child(
-                                    resizable_panel()
-                                        .size(DEFAULT_SIDEBAR_WIDTH)
-                                        .size_range(MIN_SIDEBAR_WIDTH..max_sidebar_width)
-                                        .fixed()
-                                        .visible(self.sidebar_open)
-                                        .child(self.sidebar(cx)),
-                                )
-                                .child(
-                                    resizable_panel()
-                                        .size_range(min_writing_width..Pixels::MAX)
-                                        .child(
-                                            h_resizable("writing-split")
-                                                .child(
-                                                    resizable_panel()
-                                                        .size(px(448.))
-                                                        .size_range(MIN_EDITOR_WIDTH..Pixels::MAX)
-                                                        .child(self.editor(cx)),
-                                                )
-                                                .child(
-                                                    resizable_panel()
-                                                        .size_range(MIN_PREVIEW_WIDTH..Pixels::MAX)
-                                                        .child(self.preview(cx)),
-                                                ),
-                                        ),
-                                ),
+                div().flex_1().min_h_0().child(
+                    h_resizable("writing-split")
+                        .child(
+                            resizable_panel()
+                                .size(px(448.))
+                                .size_range(MIN_EDITOR_WIDTH..Pixels::MAX)
+                                .child(self.editor(cx)),
+                        )
+                        .child(
+                            resizable_panel()
+                                .size_range(MIN_PREVIEW_WIDTH..Pixels::MAX)
+                                .child(self.preview(cx)),
                         ),
-                    ),
+                ),
             )
-            .children(self.package_warning(cx))
+            .children(self.package_warning(cx));
+        div()
+            .relative()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
             .child(
-                StatusBar::new()
-                    .left(self.projects.status(self.history.document()))
-                    .right(self.preview_status()),
+                // The card's corner cutouts reveal the same native material as the sidebar.
+                div()
+                    .debug_selector(|| "writing-corner-backing".into())
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(WORKSPACE_RADIUS)
+                    .bg(sidebar::sidebar_background(cx)),
             )
+            .child(surface)
     }
 }
 
@@ -998,16 +1031,119 @@ impl Render for Workspace {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .child(self.title_bar(cx))
-            .children(self.project_notice());
+            .text_color(cx.theme().foreground);
         if self.screen == Screen::Editing {
-            shell.child(self.editing_surface(window, cx))
+            shell.child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.editing_surface(window, cx)),
+            )
         } else {
-            shell.child(self.launcher(cx))
+            shell
+                .bg(cx.theme().background)
+                .child(
+                    TitleBar::new()
+                        .bg(gpui_kit::transparent_black())
+                        .border_b_0(),
+                )
+                .children(self.project_notice())
+                .child(self.launcher(cx))
         }
     }
+}
+
+fn workspace_menu_item(
+    workspace: &WeakEntity<Workspace>,
+    label: &'static str,
+    icon: IconName,
+    disabled: bool,
+    operation: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+) -> PopupMenuItem {
+    let workspace = workspace.clone();
+    PopupMenuItem::new(label)
+        .icon(icon)
+        .disabled(disabled)
+        .on_click(move |_, window, cx| {
+            let _ = workspace.update(cx, |view, cx| operation(view, window, cx));
+        })
+}
+
+fn project_menu(workspace: &WeakEntity<Workspace>, cx: &gpui_kit::App) -> Menu {
+    let mut menu = Menu::new();
+    let Some(entity) = workspace.upgrade() else {
+        return menu;
+    };
+    let view = entity.read(cx);
+    let busy = view.projects.file_action_pending() || view.trust_pending;
+    menu = menu
+        .item(workspace_menu_item(
+            workspace,
+            "Browse projects…",
+            IconName::FolderOpen,
+            busy,
+            Workspace::browse_projects,
+        ))
+        .separator();
+    if view.history.document().imported_latex().is_none() {
+        menu = menu
+            .item(workspace_menu_item(
+                workspace,
+                "Rename document…",
+                IconName::Pencil,
+                busy,
+                |view, window, cx| view.rename_section(None, window, cx),
+            ))
+            .item(workspace_menu_item(
+                workspace,
+                "Document details…",
+                IconName::FileText,
+                busy,
+                Workspace::show_document_details,
+            ))
+            .separator();
+    }
+    menu = menu
+        .item(workspace_menu_item(
+            workspace,
+            "Save",
+            IconName::Save,
+            busy,
+            |view, window, cx| view.save_document(false, window, cx),
+        ))
+        .item(workspace_menu_item(
+            workspace,
+            "Save as…",
+            IconName::Save,
+            busy,
+            |view, window, cx| view.save_document(true, window, cx),
+        ))
+        .separator()
+        .item(workspace_menu_item(
+            workspace,
+            "Export LaTeX…",
+            IconName::Code,
+            busy,
+            |view, window, cx| view.export_document(false, window, cx),
+        ))
+        .item(workspace_menu_item(
+            workspace,
+            "Export PDF…",
+            IconName::FileOutput,
+            busy,
+            |view, window, cx| view.export_document(true, window, cx),
+        ));
+    if let Some(path) = view.projects.path.as_ref() {
+        let path = path.to_string_lossy().into_owned();
+        menu = menu.item(
+            PopupMenuItem::new("Copy project path")
+                .icon(IconName::Copy)
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))
+                }),
+        );
+    }
+    menu
 }
 
 fn document_title(document: &Document) -> &str {
@@ -1119,12 +1255,7 @@ fn preview_notice(
         )
 }
 
-fn pane_bar(
-    icon: IconName,
-    label: &'static str,
-    detail: Option<&'static str>,
-    cx: &Context<Workspace>,
-) -> gpui_kit::Div {
+fn pane_bar(icon: IconName, label: &'static str, cx: &gpui_kit::App) -> gpui_kit::Div {
     div()
         .h(px(44.))
         .flex_shrink_0()
@@ -1135,7 +1266,6 @@ fn pane_bar(
         .px_3()
         .border_b_1()
         .border_color(cx.theme().border)
-        .bg(cx.theme().background)
         .child(
             div()
                 .flex()
@@ -1151,19 +1281,7 @@ fn pane_bar(
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(label),
-                )
-                .when_some(detail, |bar, detail| {
-                    bar.child(
-                        div()
-                            .rounded_md()
-                            .px_1p5()
-                            .py_0p5()
-                            .bg(cx.theme().muted)
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(detail),
-                    )
-                }),
+                ),
         )
 }
 
