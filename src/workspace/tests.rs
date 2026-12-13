@@ -2050,7 +2050,55 @@ fn sidebar_material_tint_is_separate_from_the_opaque_writing_area(app: &mut Test
                 .expect("rounded writing surface at its left edge");
             assert_eq!(card.corner_radii.top_left, radius);
             assert_eq!(card.corner_radii.bottom_left, radius);
+            assert!(
+                quads.iter().any(|quad| {
+                    quad.bounds == surface.scale(scale)
+                        && quad.border_color == cx.theme().border
+                        && quad.corner_radii == card.corner_radii
+                        && quad.border_widths.left == px(1.).scale(scale)
+                        && quad.content_mask.bounds.contains(&corner)
+                }),
+                "the border follows the workspace radius"
+            );
         }
+        assert!(
+            !quads.iter().any(|quad| {
+                let edge = surface.left().scale(scale);
+                quad.background == cx.theme().border.into()
+                    && quad.bounds.size.width <= px(2.).scale(scale)
+                    && quad.bounds.size.height == surface.size.height.scale(scale)
+                    && (quad.bounds.left() - edge).0.abs() <= px(2.).scale(scale).0
+            }),
+            "no full-height splitter line over the curved edge"
+        );
+    });
+}
+
+#[gpui::test]
+fn focused_title_keeps_a_border_without_an_outer_focus_ring(app: &mut TestAppContext) {
+    use gpui_kit::component::ActiveTheme as _;
+
+    let data = tempfile::tempdir().unwrap();
+    let (_, mut cx) = open_workspace(app, px(860.), data.path());
+    cx.update(|_, cx| crate::apply_workspace_palette(cx));
+    click(&mut cx, "rename-section");
+    let input = bounds(&mut cx, "section-name");
+    assert!(input.size.height >= px(32.));
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let scale = window.scale_factor();
+        let ring = cx.theme().ring;
+        let quads = window.painted_quads();
+        assert!(quads.iter().any(|quad| {
+            quad.bounds == input.scale(scale)
+                && quad.border_color == ring
+                && quad.border_widths.left == px(1.).scale(scale)
+        }));
+        assert!(!quads.iter().any(|quad| {
+            quad.border_color == ring.alpha(0.5)
+                && quad.bounds.contains(&input.center().scale(scale))
+                && quad.border_widths.left >= px(3.).scale(scale)
+        }));
     });
 }
 

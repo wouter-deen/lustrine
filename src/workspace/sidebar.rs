@@ -21,7 +21,7 @@ pub(super) const COMPACT_SIDEBAR_WIDTH: Pixels = px(88.);
 pub(super) enum SidebarPanel {
     Outline,
     Settings,
-    PackageStore,
+    Packages,
     References,
     Assets,
 }
@@ -30,13 +30,13 @@ const RAIL_BUTTONS: [(SidebarPanel, &str, &str, IconName); 5] = [
     (
         SidebarPanel::Outline,
         "outline-tab",
-        "Document outline",
+        "Outline",
         IconName::ListTree,
     ),
     (
         SidebarPanel::References,
         "references-tab",
-        "Reference manager",
+        "References",
         IconName::BookOpen,
     ),
     (
@@ -48,13 +48,13 @@ const RAIL_BUTTONS: [(SidebarPanel, &str, &str, IconName); 5] = [
     (
         SidebarPanel::Settings,
         "settings-tab",
-        "Document settings",
+        "Document Settings",
         IconName::Settings2,
     ),
     (
-        SidebarPanel::PackageStore,
+        SidebarPanel::Packages,
         "packages-tab",
-        "Package Store",
+        "Packages",
         IconName::Package,
     ),
 ];
@@ -75,12 +75,12 @@ fn sidebar_heading(panel: SidebarPanel, cx: &App) -> Div {
         SidebarPanel::Outline => "Outline",
         SidebarPanel::References => "References",
         SidebarPanel::Assets => "Assets",
-        SidebarPanel::Settings => "Document settings",
-        SidebarPanel::PackageStore => "Package Store",
+        SidebarPanel::Settings => "Document Settings",
+        SidebarPanel::Packages => "Packages",
     };
     div().flex_shrink_0().px_3().pt_2().pb_1().child(
         Label::new(title)
-            .text_xs()
+            .text_sm()
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(cx.theme().muted_foreground),
     )
@@ -173,7 +173,7 @@ impl Workspace {
                     Button::new(id)
                         .debug_selector(move || id.into())
                         .ghost()
-                        .rounded(px(7.))
+                        .rounded(cx.theme().radius)
                         .icon(icon)
                         .accessibility_label(label)
                         .tooltip(label)
@@ -193,12 +193,7 @@ impl Workspace {
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.sidebar_open = !view.sidebar_open || view.sidebar_panel != panel;
                             view.sidebar_panel = panel;
-                            if view.sidebar_open
-                                && matches!(
-                                    panel,
-                                    SidebarPanel::Settings | SidebarPanel::PackageStore
-                                )
-                            {
+                            if view.sidebar_open && panel == SidebarPanel::Packages {
                                 view.ensure_package_scan(cx);
                             }
                             if view.sidebar_open && panel == SidebarPanel::References {
@@ -279,7 +274,7 @@ impl Workspace {
                 }
             }
             SidebarPanel::Settings => body.child(self.document_settings(cx)),
-            SidebarPanel::PackageStore => body.child(self.package_store(cx)),
+            SidebarPanel::Packages => body.child(self.packages_panel(cx)),
             SidebarPanel::References => body.child(self.reference_manager(cx)),
             SidebarPanel::Assets => body.child(self.assets_panel(cx)),
         }

@@ -5,7 +5,7 @@ use gpui_kit::{
     IntoElement, ParentElement as _, Render, ScrollStrategy, Styled as _, Subscription,
     UniformListScrollHandle, WeakEntity, Window,
     component::{
-        ActiveTheme as _, Sizable as _, WindowExt as _,
+        ActiveTheme as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
         dialog::{DialogEntrance, DialogFooter},
         input::{Input, InputEvent, InputState},
@@ -131,7 +131,6 @@ impl CitationPicker {
                         let key = key.clone();
                         move || format!("insert-citation-{key}")
                     })
-                    .small()
                     .ghost()
                     .label("Insert")
                     .accessibility_label(format!("Insert citation {key}"))

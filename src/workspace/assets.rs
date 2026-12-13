@@ -6,7 +6,7 @@ use gpui_kit::{
     RenderImage, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
+        ActiveTheme as _, Disableable as _, Selectable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputState},
         label::Label,
@@ -542,7 +542,6 @@ impl Workspace {
                     .debug_selector(|| "add-asset".into())
                     .label("Add File…")
                     .icon(IconName::Plus)
-                    .small()
                     .outline()
                     .self_start()
                     .disabled(busy)
@@ -595,7 +594,6 @@ impl Workspace {
                     .child(
                         Button::new(("select-asset", index))
                             .debug_selector(move || format!("asset-row-{index}"))
-                            .small()
                             .w_full()
                             .min_w_0()
                             .ghost()
@@ -663,13 +661,13 @@ impl Workspace {
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .flex()
                         .flex_wrap()
                         .gap_1()
                         .child(
                             Button::new("preview-asset")
                                 .label("Preview")
-                                .xsmall()
                                 .outline()
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.preview_asset(preview_bytes.clone(), window, cx)
@@ -678,7 +676,6 @@ impl Workspace {
                         .child(
                             Button::new("replace-asset")
                                 .label("Replace File…")
-                                .xsmall()
                                 .ghost()
                                 .disabled(busy)
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -730,11 +727,7 @@ impl Workspace {
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM),
                 )
-                .child(
-                    Input::new(&self.assets.destination)
-                        .small()
-                        .aria_label("Relative path"),
-                )
+                .child(Input::new(&self.assets.destination).aria_label("Relative path"))
                 .child(
                     Label::new("Leave blank to add a file using its original name.")
                         .text_xs()
@@ -746,9 +739,10 @@ impl Workspace {
                         .child(
                             Button::new("move-asset")
                                 .label("Move to Relative Path")
-                                .xsmall()
+                                .compact()
                                 .ghost()
                                 .self_start()
+                                .max_w_full()
                                 .disabled(busy)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let dest =

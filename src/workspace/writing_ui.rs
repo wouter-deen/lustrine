@@ -1582,7 +1582,6 @@ impl Workspace {
                             Button::new("section-details")
                                 .debug_selector(|| "section-details".into())
                                 .ghost()
-                                .small()
                                 .icon(IconName::ArrowLeft)
                                 .label("Back to source")
                                 .disabled(readonly)

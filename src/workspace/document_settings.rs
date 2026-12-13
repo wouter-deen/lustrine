@@ -1,6 +1,6 @@
 use gpui_kit::{
     App, AppContext as _, Context, Div, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Styled as _, Subscription, Window,
+    ParentElement as _, Pixels, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, Sizable as _,
@@ -18,6 +18,8 @@ use gpui_kit::{
 
 use super::Workspace;
 use crate::document::{FontSize, Length, Orientation, PageMargins, PaperSize, Settings, Template};
+
+const SETTING_CONTROL_WIDTH: Pixels = px(108.);
 
 const PRESETS: [(Template, &str); 4] = [
     (Template::A4, "A4"),
@@ -287,6 +289,7 @@ impl Workspace {
             .id("document-settings")
             .debug_selector(|| "document-settings".into())
             .size_full()
+            .min_h_0()
             .overflow_y_scrollbar()
             .flex()
             .flex_col()
@@ -296,7 +299,7 @@ impl Workspace {
                 Button::new("open-document-details")
                     .debug_selector(|| "open-document-details".into())
                     .ghost()
-                    .xsmall()
+                    .compact()
                     .self_start()
                     .icon(IconName::FileText)
                     .label("Document details…")
@@ -348,7 +351,6 @@ impl Workspace {
                             Button::new("reset-page-preset")
                                 .debug_selector(|| "reset-page-preset".into())
                                 .ghost()
-                                .xsmall()
                                 .self_start()
                                 .label("Reset to preset")
                                 .disabled(busy)
@@ -380,7 +382,7 @@ impl Workspace {
                         Button::new("advanced-layout")
                             .debug_selector(|| "advanced-layout".into())
                             .ghost()
-                            .xsmall()
+                            .compact()
                             .self_start()
                             .icon(if advanced {
                                 IconName::ChevronDown
@@ -418,7 +420,6 @@ impl Workspace {
                             .text_color(cx.theme().muted_foreground),
                     ),
             )
-            .child(self.enabled_package_settings(cx))
     }
 
     fn number_row(&self, field: NumberField) -> impl IntoElement + use<> {
@@ -444,13 +445,12 @@ impl Workspace {
             .child(
                 div()
                     .debug_selector(move || field.id().into())
-                    .w(px(81.))
+                    .w(SETTING_CONTROL_WIDTH)
                     .flex_shrink_0()
                     .child(
                         NumberInput::new(&self.settings_panel.inputs[field as usize])
                             .accessibility_label(accessible)
                             .suffix(div().text_xs().child(unit))
-                            .xsmall()
                             .stepper(false)
                             .disabled(self.projects.edits_blocked()),
                     ),
@@ -483,7 +483,8 @@ impl Workspace {
             .child(
                 Button::new(id)
                     .debug_selector(move || id.into())
-                    .xsmall()
+                    .w(SETTING_CONTROL_WIDTH)
+                    .compact()
                     .outline()
                     .label(value)
                     .accessibility_label(format!("{label}: {value}"))

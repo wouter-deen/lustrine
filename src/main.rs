@@ -253,8 +253,10 @@ fn apply_workspace_palette(cx: &mut App) {
         theme.button_primary_hover = theme.primary_hover;
         theme.button_primary_active = theme.primary_active;
         theme.ring = color(0x71717a, 0xa1a1aa);
-        theme.radius = px(6.);
-        theme.radius_lg = px(10.);
+        // Keep the focused border or inset indicator instead of an outer halo.
+        theme.focus_ring = false;
+        theme.radius = px(8.);
+        theme.radius_lg = px(14.);
     });
 }
 

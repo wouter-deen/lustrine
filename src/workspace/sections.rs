@@ -301,8 +301,6 @@ impl SectionTree {
             Button::new("add-section-child")
                 .debug_selector(|| "add-section-child".into())
                 .ghost()
-                .small()
-                .h_7()
                 .w_full()
                 .icon(IconName::Plus)
                 .label(label)

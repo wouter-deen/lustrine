@@ -396,7 +396,6 @@ impl Workspace {
             .child(
                 Button::new("launcher-sample")
                     .debug_selector(|| "launcher-sample".into())
-                    .small()
                     .ghost()
                     .icon(IconName::BookOpen)
                     .label("Open sample")
@@ -451,7 +450,7 @@ fn project_row(
         .ghost()
         .flex_1()
         .min_w_0()
-        .h(px(54.))
+        .h(px(44.))
         .disabled(busy)
         .accessibility_label(title.to_owned())
         .tooltip(detail.clone())

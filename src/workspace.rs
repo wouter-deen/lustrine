@@ -33,6 +33,7 @@ use gpui_kit::{
     IntoElement, ParentElement as _, Pixels, PromptLevel, Render, ScrollStrategy, Styled as _,
     Subscription, WeakEntity, Window, actions,
     assets::IconName,
+    base::ResizeHandleState,
     component::{
         ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, TitleBar,
         VirtualListScrollHandle,
@@ -62,14 +63,14 @@ use crate::{
 actions!(lustrine, [InsertCitation]);
 
 const DEFAULT_SIDEBAR_WIDTH: Pixels = px(266.);
-const MIN_SIDEBAR_WIDTH: Pixels = px(184.);
+const MIN_SIDEBAR_WIDTH: Pixels = px(204.);
 const MIN_EDITOR_WIDTH: Pixels = px(340.);
-const MIN_PREVIEW_WIDTH: Pixels = px(260.);
+const MIN_PREVIEW_WIDTH: Pixels = px(280.);
 
 const ZOOM: [f32; 7] = [0.50, 0.65, 0.75, 1.0, 1.25, 1.50, 2.0];
 const DEFAULT_ZOOM: usize = 1;
 const PAGE_GAP: Pixels = px(24.);
-const WORKSPACE_RADIUS: Pixels = px(12.);
+const WORKSPACE_RADIUS: Pixels = px(20.);
 
 pub(crate) struct Workspace {
     history: History,
@@ -591,7 +592,6 @@ impl Workspace {
             .child(
                 Button::new("undo-document")
                     .ghost()
-                    .small()
                     .icon(IconName::Undo2)
                     .accessibility_label("Undo document edit")
                     .tooltip("Undo document edit")
@@ -603,7 +603,6 @@ impl Workspace {
             .child(
                 Button::new("redo-document")
                     .ghost()
-                    .small()
                     .icon(IconName::Redo2)
                     .accessibility_label("Redo document edit")
                     .tooltip("Redo document edit")
@@ -619,7 +618,6 @@ impl Workspace {
                         Button::new("section-cite")
                             .debug_selector(|| "section-cite".into())
                             .ghost()
-                            .small()
                             .icon(IconName::Quote)
                             .label("Insert citation…")
                             .disabled(busy)
@@ -658,7 +656,6 @@ impl Workspace {
             .gap_1()
             .children(fields.map(|(key, label, target)| {
                 Button::new(key)
-                    .xsmall()
                     .ghost()
                     .label(label)
                     .disabled(busy)
@@ -785,7 +782,6 @@ impl Workspace {
     fn typeset_button(&self, running: bool, cx: &mut Context<Self>) -> impl IntoElement {
         div().debug_selector(|| "typeset-control".into()).child(
             Button::new("typeset")
-                .small()
                 .disabled(self.projects.edits_blocked() || self.trust_pending)
                 .when(running, |button| {
                     button.ghost().icon(IconName::Pause).label("Pause")
@@ -807,7 +803,7 @@ impl Workspace {
             .child(
                 Button::new("zoom-out")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(IconName::Minus)
                     .accessibility_label("Zoom out")
                     .disabled(self.zoom == 0)
@@ -816,7 +812,7 @@ impl Workspace {
             .child(
                 Button::new("reset-zoom")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .label(format!("{:.0}%", ZOOM[self.zoom] * 100.0))
                     .tooltip("Reset preview zoom")
                     .on_click(cx.listener(|this, _, _, cx| this.zoom_to(DEFAULT_ZOOM, cx))),
@@ -824,7 +820,7 @@ impl Workspace {
             .child(
                 Button::new("zoom-in")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(IconName::Plus)
                     .accessibility_label("Zoom in")
                     .disabled(up == ZOOM.len())
@@ -949,6 +945,28 @@ impl Workspace {
             COMPACT_SIDEBAR_WIDTH
         };
         h_resizable("workspace-split")
+            // The workspace card owns the seam, not the rectangular resize handle.
+            .with_handle_appearance(Rc::new(|handle, _, cx| {
+                Some(
+                    div()
+                        .w(px(1.))
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .when(handle.state() != ResizeHandleState::Idle, |handle| {
+                            handle.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .ml(px(-1.))
+                                    .w(px(3.))
+                                    .h(px(26.))
+                                    .rounded_full()
+                                    .bg(cx.theme().muted_foreground.opacity(0.55)),
+                            )
+                        })
+                        .into_any_element(),
+                )
+            }))
             .child(
                 resizable_panel()
                     .size(DEFAULT_SIDEBAR_WIDTH)
@@ -984,6 +1002,14 @@ impl Workspace {
             .rounded_l(WORKSPACE_RADIUS)
             .overflow_hidden()
             .bg(cx.theme().background)
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded_l(WORKSPACE_RADIUS)
+                    .border_l_1()
+                    .border_color(cx.theme().border),
+            )
             .children(self.project_notice())
             .child(
                 div().flex_1().min_h_0().child(
@@ -1257,7 +1283,7 @@ fn preview_notice(
 
 fn pane_bar(icon: IconName, label: &'static str, cx: &gpui_kit::App) -> gpui_kit::Div {
     div()
-        .h(px(44.))
+        .h_12()
         .flex_shrink_0()
         .flex()
         .justify_between()

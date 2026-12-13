@@ -1,5 +1,10 @@
 # Status
 
+## Rounded workspace edge, control sizing, and Packages
+
+- The workspace paints its own 20 px rounded left border; the sidebar resize handle keeps its hit area and a hover grip, without a straight line across the corners. Common labeled controls use Kit’s 32 px size, Document Settings aligns its value fields, and focused fields keep a tinted border without the outer ring. **Packages → Enabled** manages document packages and opens the installed inventory; **Packages → Browse** searches and installs from the existing verified TeX Live catalog. Missing-package warnings open Enabled directly. Package persistence and trust behavior are unchanged.
+- On Apple Silicon macOS 27.2.1, formatting, strict Clippy, editor diagnostics, `git diff --check`, the locked build, **247 standard tests**, **26 opt-in TeX/preview/export tests** (rtex 0.0.9 and TeX Live 2022), the installed completion catalog, and a six-second isolated launch passed. GPUI tests checked rounded border painting, pane resizing, the focused border without a halo, and package controls after catalog failure using fixtures. Screen capture was not authorized; native appearance was not visually checked. No live network catalog installs, other platforms, private AMAS sample, or timing benchmarks were checked.
+
 ## Zinc palette, inline titles, and preview footer
 
 - Moved Browse projects, Save and Export into the project-name menu and removed the separate sidebar buttons. Titles show just the name, with an in-place, keyboard-accessible edit state. Both left corners of the opaque workspace are rounded over the sidebar tint. The light sidebar starts from pure white, and the workspace palette uses zinc neutrals. Status is confined to the Preview footer, which shows activity during compilation and the page count when ready instead of rtex latency. Typesetting, storage and trust behavior are unchanged.

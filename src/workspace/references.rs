@@ -165,7 +165,7 @@ pub(super) struct References {
 impl References {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search references…"));
-        let link = cx.new(|cx| InputState::new(window, cx).placeholder("Paste a link or DOI…"));
+        let link = cx.new(|cx| InputState::new(window, cx).placeholder("Link or DOI…"));
         let search_events = cx.subscribe_in(&search, window, |view, input, event, _, cx| {
             if &view.references.search == input && matches!(event, InputEvent::Change) {
                 view.references
@@ -535,7 +535,6 @@ impl Workspace {
                     .debug_selector(|| "reference-link".into())
                     .child(
                         Input::new(&self.references.link)
-                            .small()
                             .readonly(busy)
                             .cleanable(true)
                             .aria_label("Paste a link or DOI to save in the library")
@@ -554,7 +553,7 @@ impl Workspace {
             .child(
                 Button::new("paste-reference-link")
                     .debug_selector(|| "paste-reference-link".into())
-                    .xsmall()
+                    .compact()
                     .primary()
                     .label("Paste")
                     .disabled(busy)
@@ -882,8 +881,8 @@ impl Workspace {
                         .map(|(item, id, label)| {
                             Button::new(id)
                                 .debug_selector(move || id.into())
-                                .xsmall()
                                 .flex_1()
+                                .px_1p5()
                                 .min_w_0()
                                 .ghost()
                                 .selected(item == scope)
@@ -905,7 +904,7 @@ impl Workspace {
             .when(has_entries, |panel| {
                 panel.child(
                     Input::new(&state.search)
-                        .small()
+                        .flex_shrink_0()
                         .cleanable(true)
                         .aria_label("Search references"),
                 )
@@ -973,7 +972,7 @@ impl Workspace {
             .child(
                 Button::new("add-reference")
                     .debug_selector(|| "add-reference".into())
-                    .xsmall()
+                    .px_1p5()
                     .ghost()
                     .label("Manual…")
                     .tooltip("Add a reference from BibTeX")
@@ -988,7 +987,7 @@ impl Workspace {
             .child(
                 Button::new("import-bibtex")
                     .debug_selector(|| "import-bibtex".into())
-                    .xsmall()
+                    .px_1p5()
                     .ghost()
                     .label("Import…")
                     .tooltip("Import a .bib file into this collection")
@@ -999,7 +998,7 @@ impl Workspace {
             )
             .child(menu_button(
                 Button::new("reference-actions")
-                    .xsmall()
+                    .small()
                     .ghost()
                     .icon(IconName::Ellipsis)
                     .tooltip("More reference actions")
@@ -1066,10 +1065,12 @@ impl Workspace {
         let files = self.references.files.keys().cloned().collect::<Vec<_>>();
         let weak = cx.entity().downgrade();
         Button::new("bibliography-file")
-            .xsmall()
+            .w_full()
+            .min_w_0()
+            .compact()
             .outline()
             .dropdown_caret(true)
-            .label(super::short_label(&current))
+            .label(current.clone())
             .tooltip(current.clone())
             .dropdown_menu(move |menu, _, _| {
                 files.iter().cloned().fold(menu, |menu, file| {
@@ -1112,10 +1113,10 @@ impl Workspace {
         let weak = cx.entity().downgrade();
         Button::new("citation-style")
             .debug_selector(|| "citation-style".into())
-            .xsmall()
-            .flex_shrink_0()
-            .self_start()
-            .ghost()
+            .w_full()
+            .min_w_0()
+            .compact()
+            .outline()
             .label(format!("Style: {label}"))
             .dropdown_caret(true)
             .disabled(self.references.busy || self.projects.edits_blocked())
@@ -1187,6 +1188,7 @@ impl Workspace {
         let weak = cx.entity().downgrade();
         let list = div().flex().flex_col().flex_1().min_h_0().gap_1().child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .flex_wrap()
                 .justify_between()
@@ -1211,12 +1213,13 @@ impl Workspace {
                 )
                 .child(
                     Button::new("reference-type-filter")
-                        .xsmall()
-                        .flex_shrink(1.)
+                        .compact()
                         .min_w_0()
-                        .ghost()
+                        .max_w(px(144.))
+                        .outline()
                         .dropdown_caret(true)
                         .label(kind.as_deref().unwrap_or("All types").to_owned())
+                        .when_some(kind.clone(), |button, kind| button.tooltip(kind))
                         .dropdown_menu(move |menu, _, _| {
                             std::iter::once(None)
                                 .chain(kinds.iter().cloned().map(Some))
@@ -1368,7 +1371,7 @@ fn reference_row(
         )
         .child(menu_button(
             Button::new(("reference-entry-actions", index))
-                .xsmall()
+                .small()
                 .flex_shrink_0()
                 .ghost()
                 .icon(IconName::Ellipsis)
@@ -1377,7 +1380,7 @@ fn reference_row(
             move |_, _| actions_target.menu(&actions_view, editable),
         ));
     div()
-        .h(px(50.))
+        .h(px(42.))
         .pr_2()
         .child(context_menu(row, move |_, _| {
             entry_target.menu(&context_view, editable)
@@ -1476,7 +1479,6 @@ impl Render for EntryDialog {
                     .gap_2()
                     .child(
                         Button::new("copy-citation-key")
-                            .small()
                             .outline()
                             .label("Copy key")
                             .on_click(move |_, _, cx| {
@@ -1487,7 +1489,6 @@ impl Render for EntryDialog {
                         row.child(
                             Button::new("attach-reference")
                                 .debug_selector(|| "attach-reference".into())
-                                .small()
                                 .outline()
                                 .label("Add to document")
                                 .on_click(cx.listener(|dialog, _, window, cx| {
@@ -1520,7 +1521,6 @@ impl Render for EntryDialog {
                     })
                     .child(
                         Button::new("delete-reference")
-                            .small()
                             .danger()
                             .label(if self.confirm_delete {
                                 "Confirm delete"
@@ -1539,7 +1539,6 @@ impl Render for EntryDialog {
                     .child(
                         Button::new("apply-reference")
                             .debug_selector(|| "apply-reference".into())
-                            .small()
                             .primary()
                             .label("Apply")
                             .on_click(cx.listener(|dialog, _, window, cx| {
