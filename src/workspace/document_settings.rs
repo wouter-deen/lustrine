@@ -3,7 +3,7 @@ use gpui_kit::{
     ParentElement as _, Pixels, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, Sizable as _,
+        ActiveTheme as _, Disableable as _,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         input::{InputEvent, InputState, NumberInput},
@@ -19,7 +19,8 @@ use gpui_kit::{
 use super::Workspace;
 use crate::document::{FontSize, Length, Orientation, PageMargins, PaperSize, Settings, Template};
 
-const SETTING_CONTROL_WIDTH: Pixels = px(108.);
+const PAGE_CONTROL_WIDTH: Pixels = px(144.);
+const NUMBER_CONTROL_WIDTH: Pixels = px(112.);
 
 const PRESETS: [(Template, &str); 4] = [
     (Template::A4, "A4"),
@@ -210,14 +211,14 @@ impl SettingsPanel {
 
     fn error_label(
         &self,
-        typography: bool,
         cx: &Context<Workspace>,
-    ) -> Option<impl IntoElement + use<>> {
+        applies_to: impl FnOnce(Option<NumberField>) -> bool,
+    ) -> Option<Div> {
         let (field, message) = self.error.as_ref()?;
-        ((*field == Some(NumberField::BodySize)) == typography).then(|| {
+        applies_to(*field).then(|| {
             div()
                 .debug_selector(|| "document-settings-error".into())
-                .text_xs()
+                .text_sm()
                 .text_color(cx.theme().danger)
                 .child(message.clone())
         })
@@ -285,144 +286,189 @@ impl Workspace {
         let customized = settings.layout.is_some();
         let busy = self.projects.edits_blocked();
         let advanced = self.settings_panel.advanced;
+        let page_layout = settings_card(
+            "Page layout",
+            "Start with a preset or choose the paper size and orientation independently.",
+            cx,
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_4()
+                .child(self.settings_menu(
+                    "page-preset",
+                    "Preset",
+                    (!customized).then_some(settings.template),
+                    PRESETS,
+                    |settings, template| {
+                        settings.template = template;
+                        settings.layout = None;
+                    },
+                    cx,
+                ))
+                .child(self.settings_menu(
+                    "paper-size",
+                    "Paper size",
+                    Some(layout.paper),
+                    PAPER_SIZES,
+                    |settings, paper| {
+                        let mut layout = settings.page_layout();
+                        layout.paper = paper;
+                        settings.set_page_layout(layout);
+                    },
+                    cx,
+                ))
+                .child(self.settings_menu(
+                    "page-orientation",
+                    "Orientation",
+                    Some(layout.orientation),
+                    ORIENTATIONS,
+                    |settings, orientation| {
+                        let mut layout = settings.page_layout();
+                        layout.orientation = orientation;
+                        settings.set_page_layout(layout);
+                    },
+                    cx,
+                )),
+        )
+        .when(customized, |card| {
+            card.child(
+                Button::new("reset-page-preset")
+                    .debug_selector(|| "reset-page-preset".into())
+                    .ghost()
+                    .self_start()
+                    .label("Reset to preset")
+                    .disabled(busy)
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        let mut settings = view.history.document().settings;
+                        settings.layout = None;
+                        view.apply_settings(settings, window, cx);
+                    })),
+            )
+        })
+        .children(self.settings_panel.error_label(cx, |field| field.is_none()));
+
+        let margins = settings_card(
+            "Margins",
+            "Set the space between the body text and the paper edges.",
+            cx,
+        )
+        .w(px(292.))
+        .max_w_full()
+        .flex_grow_1()
+        .child(
+            Checkbox::new("link-margins")
+                .debug_selector(|| "link-margins".into())
+                .label("Link margins")
+                .tooltip("Apply the next margin edit to all four sides")
+                .checked(self.settings_panel.linked)
+                .disabled(busy)
+                .on_change(cx.listener(|view, checked: &bool, _, cx| {
+                    view.settings_panel.linked = *checked;
+                    cx.notify();
+                })),
+        )
+        .child(
+            div()
+                .max_w(px(256.))
+                .flex()
+                .flex_wrap()
+                .gap_4()
+                .children(NumberField::MARGINS.map(|field| self.number_control(field))),
+        )
+        .child(
+            Button::new("advanced-layout")
+                .debug_selector(|| "advanced-layout".into())
+                .ghost()
+                .compact()
+                .self_start()
+                .icon(if advanced {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .label(if advanced {
+                    "Hide note width"
+                } else {
+                    "Show note width"
+                })
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.settings_panel.advanced = !view.settings_panel.advanced;
+                    cx.notify();
+                })),
+        )
+        .when(advanced, |card| {
+            card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(self.number_control(NumberField::MarginNoteWidth))
+                    .child(settings_hint("Leave blank for the default note width.", cx)),
+            )
+        })
+        .children(self.settings_panel.error_label(cx, |field| {
+            field.is_some_and(|field| field != NumberField::BodySize)
+        }));
+
+        let typography = settings_card("Typography", "Set the size of normal text (6–36 pt).", cx)
+            .w(px(216.))
+            .max_w_full()
+            .flex_grow_1()
+            .child(self.number_control(NumberField::BodySize))
+            .children(
+                self.settings_panel
+                    .error_label(cx, |field| field == Some(NumberField::BodySize)),
+            );
+
         div()
             .id("document-settings")
             .debug_selector(|| "document-settings".into())
-            .size_full()
+            .flex_1()
+            .w_full()
             .min_h_0()
+            .min_w_0()
             .overflow_y_scrollbar()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_2()
             .child(
-                Button::new("open-document-details")
-                    .debug_selector(|| "open-document-details".into())
-                    .ghost()
-                    .compact()
-                    .self_start()
-                    .icon(IconName::FileText)
-                    .label("Document details…")
-                    .tooltip("Edit the author and custom preamble")
-                    .disabled(busy)
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.show_document_details(window, cx)),
-                    ),
-            )
-            .child(
-                settings_group("Page layout", cx)
-                    .child(self.settings_menu(
-                        "page-preset",
-                        "Preset",
-                        (!customized).then_some(settings.template),
-                        PRESETS,
-                        |settings, template| {
-                            settings.template = template;
-                            settings.layout = None;
-                        },
-                        cx,
-                    ))
-                    .child(self.settings_menu(
-                        "paper-size",
-                        "Paper size",
-                        Some(layout.paper),
-                        PAPER_SIZES,
-                        |settings, paper| {
-                            let mut layout = settings.page_layout();
-                            layout.paper = paper;
-                            settings.set_page_layout(layout);
-                        },
-                        cx,
-                    ))
-                    .child(self.settings_menu(
-                        "page-orientation",
-                        "Orientation",
-                        Some(layout.orientation),
-                        ORIENTATIONS,
-                        |settings, orientation| {
-                            let mut layout = settings.page_layout();
-                            layout.orientation = orientation;
-                            settings.set_page_layout(layout);
-                        },
-                        cx,
-                    ))
-                    .when(customized, |group| {
-                        group.child(
-                            Button::new("reset-page-preset")
-                                .debug_selector(|| "reset-page-preset".into())
-                                .ghost()
-                                .self_start()
-                                .label("Reset to preset")
-                                .disabled(busy)
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    let mut settings = view.history.document().settings;
-                                    settings.layout = None;
-                                    view.apply_settings(settings, window, cx);
-                                })),
-                        )
-                    }),
-            )
-            .child(
-                settings_group("Margins", cx)
+                div()
+                    .w_full()
+                    .max_w(px(840.))
+                    .flex()
+                    .flex_shrink_0()
+                    .flex_col()
+                    .gap_4()
+                    .pb_4()
+                    .child(page_layout)
                     .child(
-                        Checkbox::new("link-margins")
-                            .debug_selector(|| "link-margins".into())
-                            .small()
-                            .label("Link margins")
-                            .tooltip("Apply the next margin edit to all four sides")
-                            .checked(self.settings_panel.linked)
-                            .disabled(busy)
-                            .on_change(cx.listener(|view, checked: &bool, _, cx| {
-                                view.settings_panel.linked = *checked;
-                                cx.notify();
-                            })),
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_4()
+                            .child(margins)
+                            .child(typography),
                     )
-                    .children(NumberField::MARGINS.map(|field| self.number_row(field)))
+                    .child(settings_hint(
+                        "Press Return or leave a numeric field to apply it.",
+                        cx,
+                    ))
                     .child(
-                        Button::new("advanced-layout")
-                            .debug_selector(|| "advanced-layout".into())
-                            .ghost()
-                            .compact()
+                        Button::new("open-document-details")
+                            .debug_selector(|| "open-document-details".into())
+                            .outline()
                             .self_start()
-                            .icon(if advanced {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::ChevronRight
-                            })
-                            .label(if advanced {
-                                "Hide note width"
-                            } else {
-                                "Show note width"
-                            })
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.settings_panel.advanced = !view.settings_panel.advanced;
-                                cx.notify();
+                            .icon(IconName::FileText)
+                            .label("Document details…")
+                            .tooltip("Edit the author and custom preamble")
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.show_document_details(window, cx)
                             })),
-                    )
-                    .when(advanced, |group| {
-                        group
-                            .child(self.number_row(NumberField::MarginNoteWidth))
-                            .child(
-                                Label::new("Leave blank for the default note width.")
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground),
-                            )
-                    })
-                    .children(self.settings_panel.error_label(false, cx)),
-            )
-            .child(
-                settings_group("Typography", cx)
-                    .child(self.number_row(NumberField::BodySize))
-                    .children(self.settings_panel.error_label(true, cx))
-                    .child(
-                        Label::new("Press Return or leave a numeric field to apply it.")
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground),
                     ),
             )
     }
 
-    fn number_row(&self, field: NumberField) -> impl IntoElement + use<> {
+    fn number_control(&self, field: NumberField) -> impl IntoElement + use<> {
         let (unit, accessible) = match field {
             NumberField::BodySize => ("pt", "Body size in points"),
             NumberField::MarginNoteWidth => (
@@ -434,27 +480,15 @@ impl Workspace {
             NumberField::Left => ("cm", "Left margin in centimeters"),
             NumberField::Right => ("cm", "Right margin in centimeters"),
         };
-        div()
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .justify_between()
-            .gap_1()
-            .text_sm()
-            .child(Label::new(field.label()).min_w_0())
-            .child(
-                div()
-                    .debug_selector(move || field.id().into())
-                    .w(SETTING_CONTROL_WIDTH)
-                    .flex_shrink_0()
-                    .child(
-                        NumberInput::new(&self.settings_panel.inputs[field as usize])
-                            .accessibility_label(accessible)
-                            .suffix(div().text_xs().child(unit))
-                            .stepper(false)
-                            .disabled(self.projects.edits_blocked()),
-                    ),
-            )
+        settings_field(field.label(), NUMBER_CONTROL_WIDTH).child(
+            div().debug_selector(move || field.id().into()).child(
+                NumberInput::new(&self.settings_panel.inputs[field as usize])
+                    .accessibility_label(accessible)
+                    .suffix(div().text_xs().child(unit))
+                    .stepper(false)
+                    .disabled(self.projects.edits_blocked()),
+            ),
+        )
     }
 
     fn settings_menu<T: Copy + PartialEq + 'static, const N: usize>(
@@ -471,57 +505,69 @@ impl Workspace {
             .find_map(|&(option, name)| (Some(option) == current).then_some(name))
             .unwrap_or("Customized");
         let weak = cx.entity().downgrade();
-        div()
-            .flex()
-            .flex_wrap()
-            .flex_shrink_0()
-            .items_center()
-            .justify_between()
-            .gap_1()
-            .text_sm()
-            .child(Label::new(label))
-            .child(
-                Button::new(id)
-                    .debug_selector(move || id.into())
-                    .w(SETTING_CONTROL_WIDTH)
-                    .compact()
-                    .outline()
-                    .label(value)
-                    .accessibility_label(format!("{label}: {value}"))
-                    .dropdown_caret(true)
-                    .disabled(self.projects.edits_blocked())
-                    .dropdown_menu(move |menu, _, _| {
-                        options.into_iter().fold(menu, |menu, (option, name)| {
-                            let workspace = weak.clone();
-                            menu.item(
-                                PopupMenuItem::new(name)
-                                    .checked(Some(option) == current)
-                                    .on_click(move |_, window, cx| {
-                                        let _ = workspace.update(cx, |view, cx| {
-                                            let mut settings = view.history.document().settings;
-                                            select(&mut settings, option);
-                                            view.apply_settings(settings, window, cx);
-                                        });
-                                    }),
-                            )
-                        })
-                    }),
-            )
+        settings_field(label, PAGE_CONTROL_WIDTH).child(
+            Button::new(id)
+                .debug_selector(move || id.into())
+                .w_full()
+                .outline()
+                .label(value)
+                .accessibility_label(format!("{label}: {value}"))
+                .dropdown_caret(true)
+                .disabled(self.projects.edits_blocked())
+                .dropdown_menu(move |menu, _, _| {
+                    options.into_iter().fold(menu, |menu, (option, name)| {
+                        let workspace = weak.clone();
+                        menu.item(
+                            PopupMenuItem::new(name)
+                                .checked(Some(option) == current)
+                                .on_click(move |_, window, cx| {
+                                    let _ = workspace.update(cx, |view, cx| {
+                                        let mut settings = view.history.document().settings;
+                                        select(&mut settings, option);
+                                        view.apply_settings(settings, window, cx);
+                                    });
+                                }),
+                        )
+                    })
+                }),
+        )
     }
 }
 
-fn settings_group(title: &'static str, cx: &App) -> Div {
+fn settings_card(title: &'static str, description: &'static str, cx: &App) -> Div {
     div()
+        .min_w_0()
         .flex()
         .flex_col()
-        .flex_shrink_0()
-        .gap_1()
-        .border_t_1()
-        .border_color(cx.theme().sidebar_border)
-        .pt_2()
+        .gap_4()
+        .rounded_lg()
+        .border_1()
+        .border_color(cx.theme().border)
+        .p_4()
         .child(
-            Label::new(title)
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD),
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(Label::new(title).font_weight(FontWeight::SEMIBOLD))
+                .child(settings_hint(description, cx)),
         )
+}
+
+fn settings_field(label: &'static str, width: Pixels) -> Div {
+    div()
+        .w(width)
+        .max_w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(Label::new(label).text_sm().font_weight(FontWeight::MEDIUM))
+}
+
+fn settings_hint(text: &'static str, cx: &App) -> Div {
+    div()
+        .text_sm()
+        .text_color(cx.theme().muted_foreground)
+        .child(text)
 }

@@ -1,7 +1,7 @@
 use std::{cell::Cell, collections::BTreeSet};
 
 use gpui_kit::{
-    App, AppContext as _, Context, Div, Entity, Focusable as _, FontWeight,
+    App, AppContext as _, Context, Div, Entity, Focusable as _, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, PromptLevel, Render, ScrollStrategy,
     Stateful, Styled as _, Subscription, UniformListScrollHandle, WeakEntity, Window,
     assets::IconName,
@@ -23,7 +23,7 @@ use gpui_kit::{
 use super::{
     Workspace,
     package_backend::{self, RepositoryCatalog, StorePackage},
-    sidebar::SidebarPanel,
+    sidebar::WorkspacePage,
 };
 use crate::{
     document::PackageSource,
@@ -391,8 +391,7 @@ impl Workspace {
                         .debug_selector(|| "review-document-packages".into())
                         .label("Review packages")
                         .on_click(cx.listener(|view, _, _, cx| {
-                            view.sidebar_open = true;
-                            view.sidebar_panel = SidebarPanel::Packages;
+                            view.active_page = WorkspacePage::Packages;
                             view.packages.view = PackageView::Enabled;
                             cx.notify();
                         })),
@@ -615,21 +614,22 @@ impl Workspace {
         div()
             .id("packages-panel")
             .debug_selector(|| "packages-panel".into())
-            .size_full()
+            .w_full()
+            .flex_1()
+            .min_w_0()
             .min_h_0()
             .flex()
             .flex_col()
+            .gap_5()
             .child(
                 div()
+                    .self_start()
                     .flex_shrink_0()
                     .flex()
                     .gap_1()
-                    .mx_2()
-                    .mt_2()
-                    .rounded(cx.theme().radius)
-                    .border_1()
-                    .border_color(cx.theme().sidebar_border)
-                    .p(px(2.))
+                    .p_1()
+                    .rounded_lg()
+                    .bg(cx.theme().muted)
                     .children(
                         [
                             (
@@ -649,9 +649,8 @@ impl Workspace {
                             let selected = active == tab;
                             Button::new(id)
                                 .debug_selector(move || id.into())
-                                .flex_1()
-                                .min_w_0()
                                 .ghost()
+                                .px_4()
                                 .selected(selected)
                                 .when(selected, |button| button.bg(cx.theme().list_active))
                                 .toggled(selected)
@@ -667,11 +666,12 @@ impl Workspace {
             .child(
                 div()
                     .debug_selector(move || id.into())
+                    .id(id)
                     .flex_1()
                     .min_h_0()
-                    .p_2()
+                    .min_w_0()
+                    .pb_2()
                     .overflow_y_scrollbar()
-                    .id(id)
                     .child(content),
             )
     }
@@ -679,32 +679,40 @@ impl Workspace {
     fn enabled_packages(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let document = self.history.document();
         let imported = document.imported_latex().is_some();
-        let panel = div()
-            .flex()
-            .flex_col()
-            .flex_shrink_0()
-            .gap_2()
-            .child(small_label(
-                if imported {
-                    "This imported project loads packages in its LaTeX source."
-                } else {
-                    "Packages used by this document. Uncheck a managed package to disable it."
-                },
-                cx,
-            ))
-            .child(
-                Button::new("manage-installed-packages")
-                    .debug_selector(|| "manage-installed-packages".into())
-                    .outline()
-                    .self_start()
-                    .label("Manage installed…")
-                    .accessibility_label("Manage installed packages")
-                    .on_click(
-                        cx.listener(|view, _, window, cx| view.open_installed_packages(window, cx)),
-                    ),
-            );
+        let panel = package_view_body().child(
+            package_toolbar()
+                .child(
+                    package_heading(
+                        "Document packages",
+                        if imported {
+                            "View the packages available in your TeX installation."
+                        } else if document.packages.is_empty() {
+                            "No packages have been added to this document. Use Manage installed to enable one."
+                        } else {
+                            "Uncheck a managed package to disable it for this document."
+                        },
+                        cx,
+                    )
+                    .flex_basis(px(240.))
+                    .flex_grow_1(),
+                )
+                .child(
+                    Button::new("manage-installed-packages")
+                        .debug_selector(|| "manage-installed-packages".into())
+                        .outline()
+                        .label("Manage installed…")
+                        .accessibility_label("Manage installed packages")
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.open_installed_packages(window, cx)
+                        })),
+                ),
+        );
         if imported {
-            return panel;
+            return panel.child(package_message(
+                "Packages are managed in LaTeX",
+                "To enable or configure a package, edit the imported project's LaTeX source.",
+                cx,
+            ));
         }
         let sources = document.package_sources();
         // Geometry is always loaded for page layout, not stored as a managed choice.
@@ -714,17 +722,23 @@ impl Workspace {
         let page = page(names, self.packages.enabled_page);
         let workspace = cx.entity().downgrade();
         panel.child(
-            div()
+            package_view_body()
                 .id(List::Enabled.id())
-                .flex()
-                .flex_col()
-                .gap_1()
                 .children(pager(List::Enabled, &page, &workspace, cx, |packages| {
                     &mut packages.enabled_page
                 }))
-                .children(page.items.into_iter().map(|name| {
-                    self.local_package_row(List::Enabled, name, sources.get(name), &workspace, cx)
-                })),
+                .child(package_list(
+                    cx.theme().border,
+                    page.items.into_iter().map(|name| {
+                        self.local_package_row(
+                            List::Enabled,
+                            name,
+                            sources.get(name),
+                            &workspace,
+                            cx,
+                        )
+                    }),
+                )),
         )
     }
 
@@ -872,117 +886,147 @@ impl Workspace {
         let configure = workspace.clone();
         let curated = !options_for(name).is_empty();
         let id = format!("{prefix}-{name}");
+        let row = div().id(id).debug_selector(|| format!("{prefix}-{name}"));
         let row = if in_enabled_view {
-            package_list_row(id, cx)
+            package_row_layout(row)
         } else {
-            package_row(id).py_1()
-        }
-        .debug_selector(|| format!("{prefix}-{name}"));
+            row.flex()
+                .flex_col()
+                .flex_shrink_0()
+                .gap_1()
+                .min_w_0()
+                .py_1()
+        };
         if document.imported_latex().is_some() {
             return row.child(Label::new(shown_name.to_owned()).text_sm());
         }
+        let checkbox = Checkbox::new("package-enabled")
+            .debug_selector(|| format!("{prefix}-check-{name}"))
+            .when(!in_enabled_view, |checkbox| checkbox.small())
+            .label(shown_name.to_owned())
+            .accessibility_label(match status {
+                Some(status) if !in_enabled_view => format!("{shown_name}: {status}"),
+                _ if enabled && source.is_some() => {
+                    format!("Managed entry for {shown_name}")
+                }
+                _ => shown_name.to_owned(),
+            })
+            .when_some(status.filter(|_| !in_enabled_view), |checkbox, status| {
+                checkbox.tooltip(status)
+            })
+            .checked(enabled || source.is_some())
+            .disabled(busy || (!enabled && (!valid || source.is_some() || installed != Some(true))))
+            .on_change(move |checked, _, cx| {
+                let _ = toggle.update(cx, |view, cx| {
+                    view.set_package_enabled(&toggle_target, *checked, cx)
+                });
+            });
+        if !in_enabled_view {
+            return row.child(checkbox);
+        }
         row.child(
-            Checkbox::new("package-enabled")
-                .debug_selector(|| format!("{prefix}-check-{name}"))
-                .small()
-                .label(shown_name.to_owned())
-                .accessibility_label(match status {
-                    Some(status) if !in_enabled_view => format!("{shown_name}: {status}"),
-                    _ if enabled && source.is_some() => {
-                        format!("Managed entry for {shown_name}")
-                    }
-                    _ => shown_name.to_owned(),
-                })
-                .when_some(status.filter(|_| !in_enabled_view), |checkbox, status| {
-                    checkbox.tooltip(status)
-                })
-                .checked(enabled || source.is_some())
-                .disabled(
-                    busy || (!enabled && (!valid || source.is_some() || installed != Some(true))),
-                )
-                .on_change(move |checked, _, cx| {
-                    let _ = toggle.update(cx, |view, cx| {
-                        view.set_package_enabled(&toggle_target, *checked, cx)
-                    });
+            package_row_detail()
+                .child(checkbox)
+                .child(package_detail(
+                    status.unwrap_or("Enabled in this document"),
+                    cx,
+                ))
+                .when(installed == Some(false), |detail| {
+                    detail.child(
+                        Label::new("Missing from this TeX installation")
+                            .text_sm()
+                            .text_color(cx.theme().danger),
+                    )
                 }),
         )
-        .children(
-            status
-                .filter(|_| in_enabled_view)
-                .map(|status| small_label(status, cx)),
-        )
-        .when(in_enabled_view && installed == Some(false), |row| {
-            row.child(small_label("Missing from this TeX installation", cx))
-        })
-        .when(in_enabled_view, |row| {
-            row.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .when(curated && source.is_none(), |actions| {
-                        actions.child(
-                            Button::new("package-options")
-                                .debug_selector(|| format!("options-package-{name}"))
-                                .outline()
-                                .label("Configure…")
-                                .accessibility_label(format!("Configure {shown_name}"))
-                                .disabled(busy)
-                                .on_click(move |_, window, cx| {
-                                    let _ = configure.update(cx, |view, cx| {
-                                        view.open_package_options(&target, window, cx)
-                                    });
-                                }),
-                        )
-                    })
-                    .children(ctan_button(name, curated)),
-            )
-        })
+        .child(package_actions().children(ctan_button(name, curated)).when(
+            curated && source.is_none(),
+            |actions| {
+                actions.child(
+                    Button::new("package-options")
+                        .debug_selector(|| format!("options-package-{name}"))
+                        .outline()
+                        .label("Configure…")
+                        .accessibility_label(format!("Configure {shown_name}"))
+                        .disabled(busy)
+                        .on_click(move |_, window, cx| {
+                            let _ = configure.update(cx, |view, cx| {
+                                view.open_package_options(&target, window, cx)
+                            });
+                        }),
+                )
+            },
+        ))
     }
 
     fn browse_packages(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let packages = &self.packages;
         let query = search_query(&packages.repository_search.input.read(cx).value());
-        let mut panel = div().flex().flex_col().flex_shrink_0().gap_2().child(
-            div()
-                .debug_selector(|| "repository-package-search".into())
-                .min_w_0()
-                .flex_shrink_0()
-                .child(search_input(List::Repository, &packages.repository_search)),
+        let mut panel = package_view_body().child(
+            package_toolbar()
+                .child(
+                    package_heading(
+                        "TeX Live catalog",
+                        "Find packages to install on this device.",
+                        cx,
+                    )
+                    .flex_basis(px(240.))
+                    .flex_grow_1(),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "repository-package-search".into())
+                        .flex_basis(px(260.))
+                        .flex_grow_1()
+                        .max_w(px(440.))
+                        .min_w_0()
+                        .child(search_input(List::Repository, &packages.repository_search)),
+                ),
         );
         if packages.installer_available == Some(false) {
-            panel = panel.child(small_label(
+            panel = panel.child(package_message(
+                "Installation unavailable",
                 "In-app installs require the TeX Live package manager (tlmgr). It isn’t available for this TeX installation.",
                 cx,
             ));
         }
         let progress = match &packages.install {
             Install::Idle | Install::Confirming(_) => None,
-            Install::Running(name) => {
-                Some(format!("Installing {name} and checking local packages…"))
-            }
+            Install::Running(name) => Some((
+                "Installing package…",
+                format!("Installing {name} and checking local packages."),
+            )),
             Install::Finished(name, Ok(())) => {
                 let next_step = if self.history.document().imported_latex().is_some() {
                     "To use it, declare the package in your LaTeX source."
                 } else {
                     "Use Enabled → Manage installed… to add its packages to this document."
                 };
-                Some(format!("Installed {name}. {next_step}"))
+                Some((
+                    "Installation complete",
+                    format!("Installed {name}. {next_step}"),
+                ))
             }
-            Install::Finished(name, Err(error)) => {
-                Some(format!("Could not install {name}: {error}"))
-            }
+            Install::Finished(name, Err(error)) => Some((
+                "Installation failed",
+                format!("Could not install {name}: {error}"),
+            )),
         };
-        panel = panel.children(progress.map(|progress| small_label(progress, cx)));
+        panel = panel.children(progress.map(|(title, detail)| package_message(title, detail, cx)));
         match &packages.repository {
             Load::Idle => panel.child(store_search_help(cx)),
-            Load::Loading => panel.child(small_label("Loading the TeX Live catalog…", cx)),
-            Load::Failed(error) => panel
-                .child(store_message(
+            Load::Loading => panel.child(package_message(
+                "Loading the TeX Live catalog…",
+                "Results will appear here when the catalog is ready.",
+                cx,
+            )),
+            Load::Failed(error) => panel.child(
+                package_message(
                     "Couldn’t load the catalog",
                     "Press Return with a search term to retry, or browse CTAN in your browser.",
                     cx,
-                ))
+                )
+                .child(package_detail(error.clone(), cx))
                 .child(
                     Button::new("browse-ctan")
                         .outline()
@@ -990,11 +1034,11 @@ impl Workspace {
                         .label("Browse CTAN")
                         .accessibility_label("Browse CTAN in browser")
                         .on_click(|_, _, cx| cx.open_url("https://ctan.org/pkg")),
-                )
-                .child(small_label(error.clone(), cx)),
+                ),
+            ),
             Load::Ready(catalog) => {
                 if let Some(year) = catalog.source.archive_year() {
-                    panel = panel.child(small_label(
+                    panel = panel.child(package_detail(
                         format!("TeX Live {year} archive · frozen release"),
                         cx,
                     ));
@@ -1007,35 +1051,32 @@ impl Workspace {
                         || matches_query(&entry.description, &query, false)
                 });
                 let page = page(matches, packages.repository_page);
+                let list = package_view_body().id(List::Repository.id());
+                if page.items.is_empty() {
+                    return panel.child(list.child(package_message(
+                        "No matching packages",
+                        "Try a shorter name or a different keyword.",
+                        cx,
+                    )));
+                }
                 panel.child(
-                    div()
-                        .id(List::Repository.id())
-                        .flex()
-                        .flex_col()
-                        .flex_shrink_0()
-                        .gap_1()
-                        .when(!page.items.is_empty(), |list| {
-                            list.child(small_label("Press Return to refresh the catalog.", cx))
-                        })
-                        .children(pager(
-                            List::Repository,
-                            &page,
-                            &cx.entity().downgrade(),
-                            cx,
-                            |packages| &mut packages.repository_page,
-                        ))
-                        .when(page.items.is_empty(), |list| {
-                            list.child(store_message(
-                                "No matching packages",
-                                "Try a shorter name or a different keyword.",
+                    list.child(
+                        package_toolbar()
+                            .child(package_detail("Press Return to refresh the catalog.", cx))
+                            .children(pager(
+                                List::Repository,
+                                &page,
+                                &cx.entity().downgrade(),
                                 cx,
-                            ))
-                        })
-                        .children(
-                            page.items
-                                .into_iter()
-                                .map(|entry| self.store_package_row(entry, cx)),
-                        ),
+                                |packages| &mut packages.repository_page,
+                            )),
+                    )
+                    .child(package_list(
+                        cx.theme().border,
+                        page.items
+                            .into_iter()
+                            .map(|entry| self.store_package_row(entry, cx)),
+                    )),
                 )
             }
         }
@@ -1047,84 +1088,162 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let name = entry.name.clone();
-        package_list_row(format!("store-package-{name}"), cx)
-            .debug_selector(|| format!("store-package-{name}"))
-            .child(
-                Label::new(name.clone())
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM),
-            )
-            .when(!entry.description.is_empty(), |row| {
-                row.child(small_label(entry.description.clone(), cx))
-            })
-            .child(small_label(
-                if entry.installed {
-                    "Installed in TeX Live"
-                } else {
-                    "Not installed in TeX Live"
-                },
-                cx,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .when(!entry.installed, |actions| {
-                        actions.child(
-                            Button::new("install-package")
-                                .debug_selector(|| format!("install-store-package-{}", entry.name))
-                                .outline()
-                                .label("Install…")
-                                .accessibility_label(format!("Install TeX Live package {name}"))
-                                .disabled(!self.packages.installer_ready())
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.confirm_package_install(&name, window, cx)
-                                })),
+        package_row_layout(
+            div()
+                .id(format!("store-package-{name}"))
+                .debug_selector(|| format!("store-package-{name}")),
+        )
+        .child(
+            package_row_detail()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_x_3()
+                        .gap_y_1()
+                        .child(
+                            Label::new(name.clone())
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD),
                         )
-                    })
-                    .children(ctan_button(&entry.name, false)),
-            )
+                        .child(
+                            Label::new(if entry.installed {
+                                "Installed in TeX Live"
+                            } else {
+                                "Not installed in TeX Live"
+                            })
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .bg(cx.theme().muted)
+                            .rounded_full()
+                            .px_2()
+                            .py(px(2.)),
+                        ),
+                )
+                .when(!entry.description.is_empty(), |detail| {
+                    detail.child(package_detail(entry.description.clone(), cx))
+                }),
+        )
+        .child(
+            package_actions()
+                .children(ctan_button(&entry.name, false))
+                .when(!entry.installed, |actions| {
+                    actions.child(
+                        Button::new("install-package")
+                            .debug_selector(|| format!("install-store-package-{}", entry.name))
+                            .outline()
+                            .label("Install…")
+                            .accessibility_label(format!("Install TeX Live package {name}"))
+                            .disabled(!self.packages.installer_ready())
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.confirm_package_install(&name, window, cx)
+                            })),
+                    )
+                }),
+        )
     }
 }
 
-fn package_row(id: String) -> Stateful<Div> {
+fn package_view_body() -> Div {
+    div().flex().flex_col().gap_4().min_w_0()
+}
+
+fn package_toolbar() -> Div {
     div()
-        .id(id)
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_x_4()
+        .gap_y_3()
+}
+
+fn package_heading(
+    title: &'static str,
+    detail: impl Into<gpui_kit::SharedString>,
+    cx: &App,
+) -> Div {
+    div()
         .flex()
         .flex_col()
-        .flex_shrink_0()
-        .gap_1()
         .min_w_0()
+        .gap_1()
+        .child(Label::new(title).font_weight(FontWeight::SEMIBOLD))
+        .child(package_detail(detail, cx))
 }
 
-fn package_list_row(id: String, cx: &App) -> Stateful<Div> {
-    package_row(id)
-        .py_2()
-        .border_t_1()
-        .border_color(cx.theme().sidebar_border)
-}
-
-fn section_label(text: &'static str) -> Label {
-    Label::new(text).text_xs().font_weight(FontWeight::SEMIBOLD)
-}
-
-fn store_message(title: &'static str, detail: &'static str, cx: &App) -> Div {
+fn package_list(border: Hsla, rows: impl IntoIterator<Item = impl IntoElement>) -> Div {
     div()
         .flex()
         .flex_col()
-        .flex_shrink_0()
-        .gap_1()
-        .child(section_label(title))
-        .child(small_label(detail, cx))
+        .min_w_0()
+        .rounded_lg()
+        .border_1()
+        .border_color(border)
+        .children(rows.into_iter().enumerate().map(|(index, row)| {
+            div()
+                .when(index > 0, |row| row.border_t_1().border_color(border))
+                .child(row)
+        }))
 }
 
-fn store_search_help(cx: &App) -> Div {
-    store_message(
+fn package_row_layout(row: Stateful<Div>) -> Stateful<Div> {
+    row.flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_x_4()
+        .gap_y_2()
+        .px_4()
+        .py_3()
+}
+
+fn package_row_detail() -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_basis(px(220.))
+        .flex_grow_1()
+        .min_w_0()
+        .gap_1()
+}
+
+fn package_actions() -> Div {
+    div().flex().items_center().gap_2().flex_shrink_0()
+}
+
+fn package_message(
+    title: &'static str,
+    detail: impl Into<gpui_kit::SharedString>,
+    cx: &App,
+) -> Stateful<Div> {
+    div()
+        .id(title)
+        .flex()
+        .flex_col()
+        .gap_3()
+        .rounded_lg()
+        .border_1()
+        .border_color(cx.theme().border)
+        .px_5()
+        .py_4()
+        .child(package_heading(title, detail, cx))
+}
+
+fn store_search_help(cx: &App) -> Stateful<Div> {
+    package_message(
         "Find a package",
         "Search by name or description. Installing adds packages to TeX Live, not to this document.",
         cx,
     )
+}
+
+#[track_caller]
+fn package_detail(text: impl Into<gpui_kit::SharedString>, cx: &App) -> Label {
+    Label::new(text)
+        .text_sm()
+        .text_color(cx.theme().muted_foreground)
 }
 
 #[track_caller]
@@ -1408,8 +1527,8 @@ fn integer_controls(
 #[cfg(test)]
 mod tests {
     use gpui::{
-        Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, WindowOptions,
-        point, px,
+        Bounds, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext,
+        WindowBounds, WindowOptions, point, px, size,
     };
 
     use super::*;
@@ -1453,7 +1572,14 @@ mod tests {
         app.background_executor.allow_parking();
         let (window, workspace) = app.update(|cx| {
             gpui_kit::init(cx);
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.), px(0.)),
+                    size(px(960.), px(760.)),
+                ))),
+                ..WindowOptions::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| {
                     let mut view = Workspace::with_projects(
                         Projects::in_directory(data.path().into()),
@@ -1495,9 +1621,12 @@ mod tests {
         cx.run_until_parked();
         let packages = cx.debug_bounds("packages-tab").unwrap();
         let settings = cx.debug_bounds("settings-tab").unwrap();
-        assert!(settings.right() < packages.left());
+        assert!(settings.bottom() <= packages.top());
         cx.simulate_click(packages.center(), Modifiers::default());
-        assert!(cx.debug_bounds("packages-panel").is_some());
+        let panel = cx.debug_bounds("packages-panel").unwrap();
+        assert!(panel.left() >= packages.right());
+        assert!(panel.size.width >= px(540.));
+        assert!(cx.debug_bounds("editor-pane").is_none());
         assert!(cx.debug_bounds("packages-enabled-view").is_some());
         assert!(cx.debug_bounds("manage-installed-packages").is_some());
         assert!(cx.debug_bounds("repository-package-search").is_none());
@@ -1692,12 +1821,27 @@ mod tests {
             })
         });
         cx.run_until_parked();
-        assert!(cx.debug_bounds("package-warning").is_some());
         let browse = cx.debug_bounds("packages-browse-tab").unwrap();
         cx.simulate_click(browse.center(), Modifiers::default());
         assert!(cx.debug_bounds("packages-browse-view").is_some());
+        let editor = cx.debug_bounds("editor-tab").unwrap();
+        cx.simulate_click(editor.center(), Modifiers::default());
+        assert!(cx.debug_bounds("packages-panel").is_none());
+        cx.update(|_, cx| {
+            workspace.update(cx, |view, cx| {
+                view.sidebar_open = false;
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("package-warning").is_some());
         let review = cx.debug_bounds("review-document-packages").unwrap();
         cx.simulate_click(review.center(), Modifiers::default());
+        cx.update(|_, cx| {
+            let view = workspace.read(cx);
+            assert!(!view.sidebar_open);
+            assert!(view.active_page == WorkspacePage::Packages);
+        });
         assert!(cx.debug_bounds("packages-enabled-view").is_some());
         assert!(cx.debug_bounds("enabled-package-hyperref").is_some());
         assert!(cx.debug_bounds("enabled-package-xcolor").is_some());

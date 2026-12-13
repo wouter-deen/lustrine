@@ -302,8 +302,8 @@ fn live_preview_uses_custom_document_settings(app: &mut TestAppContext) {
         assert!((width - 297. * 96. / 25.4).abs() < 0.1, "width: {width}");
         assert!((height - 210. * 96. / 25.4).abs() < 0.1, "height: {height}");
     });
-    let pause = bounds(&mut cx, "typeset-control");
-    cx.simulate_click(pause.center(), Modifiers::default());
+    click(&mut cx, "editor-tab");
+    click(&mut cx, "typeset-control");
 }
 
 #[gpui::test]
@@ -1350,6 +1350,16 @@ fn start_section_drag(cx: &mut VisualTestContext, source: &'static str) {
     cx.update(|_, cx| assert_eq!(cx.has_active_drag(), source != "current-document"));
 }
 
+fn start_drag_to_editor(cx: &mut VisualTestContext, source: &'static str) {
+    assert!(cx.debug_bounds("section-source").is_none());
+    start_section_drag(cx, source);
+    let editor = bounds(cx, "editor-tab").center();
+    cx.simulate_mouse_move(editor, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("section-source").is_some());
+    cx.update(|_, cx| assert!(cx.has_active_drag()));
+}
+
 fn drop_on_row(cx: &mut VisualTestContext, target: &'static str, y: f32) {
     let target = bounds(cx, target);
     let end = point(target.center().x, target.origin.y + target.size.height * y);
@@ -2114,21 +2124,21 @@ fn sidebar_rail_and_tree_use_the_same_selected_color(app: &mut TestAppContext) {
             Theme::change(mode, None, cx);
             crate::apply_workspace_palette(cx);
         });
-        let rail = bounds(&mut cx, "outline-tab");
+        let rail = bounds(&mut cx, "editor-tab");
         let root = bounds(&mut cx, "current-document");
         let heading = bounds(&mut cx, "outline-heading-4");
         for (selected, unselected) in [(root, heading), (heading, root)] {
             cx.simulate_click(selected.center(), Modifiers::default());
             cx.update(|window, cx| {
                 let selected_color = cx.theme().list_active;
-                let zinc = if mode == ThemeMode::Light {
-                    0xe4e4e7
+                let neutral = if mode == ThemeMode::Light {
+                    0xe7e9e9
                 } else {
                     0x3f3f46
                 };
                 assert_eq!(
                     selected_color,
-                    gpui::Hsla::from(gpui::rgb(zinc)).opacity(0.78)
+                    gpui::Hsla::from(gpui::rgb(neutral)).opacity(0.78)
                 );
                 assert!(selected_color.a > 0. && selected_color.a < 1.);
                 assert_ne!(selected_color, cx.theme().sidebar);
@@ -2153,19 +2163,33 @@ fn sidebar_rail_and_tree_use_the_same_selected_color(app: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn sidebar_rail_switches_panels_and_stays_visible_when_collapsed(cx: &mut TestAppContext) {
+fn sidebar_pages_keep_the_outline_and_restore_the_editor_split(app: &mut TestAppContext) {
     let data = tempfile::tempdir().unwrap();
-    let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
+    let (workspace, mut cx) = open_workspace(app, px(1200.), data.path());
+    let project = bounds(&mut cx, "project-actions");
+    let search = bounds(&mut cx, "search-outline");
     let rail = bounds(&mut cx, "sidebar-rail");
-    let outline = bounds(&mut cx, "outline-tab");
-    let settings = bounds(&mut cx, "settings-tab");
     let pane = bounds(&mut cx, "sidebar-pane");
+    let outline = bounds(&mut cx, "sidebar-outline");
+    assert!(project.right() < search.left());
+    assert!(search.bottom() < rail.top());
+    assert!(rail.bottom() < outline.top());
+    let pages = [
+        ("references-tab", "reference-manager"),
+        ("assets-tab", "assets-panel"),
+        ("settings-tab", "document-settings"),
+        ("packages-tab", "packages-panel"),
+    ];
+    let mut previous = bounds(&mut cx, "editor-tab");
+    for (selector, _) in pages {
+        let row = bounds(&mut cx, selector);
+        assert_eq!(row.left(), previous.left());
+        assert_eq!(row.size.width, previous.size.width);
+        assert!(row.top() >= previous.bottom());
+        previous = row;
+    }
+    click(&mut cx, "outline-heading-4");
     let heading = bounds(&mut cx, "outline-heading-4");
-    assert!(pane.contains(&rail.center()));
-    assert_eq!(outline.center().y, settings.center().y);
-    assert!(outline.right() < settings.left());
-    assert!(cx.debug_bounds("document-settings").is_none());
-    cx.simulate_click(heading.center(), Modifiers::default());
     let (section, editor) = cx.update(|_, cx| {
         let view = workspace.read(cx);
         (
@@ -2173,35 +2197,114 @@ fn sidebar_rail_switches_panels_and_stays_visible_when_collapsed(cx: &mut TestAp
             view.source_editor().clone(),
         )
     });
+    let initial_width = bounds(&mut cx, "editor-pane").size.width;
+    drag_divider(&mut cx, "preview-pane", -2., 64.);
+    let editor_width = bounds(&mut cx, "editor-pane").size.width;
+    assert!(editor_width > initial_width);
 
-    cx.simulate_click(settings.center(), Modifiers::default());
-    assert_eq!(bounds(&mut cx, "sidebar-pane"), pane);
-    assert!(cx.debug_bounds("outline-heading-4").is_none());
-    assert!(bounds(&mut cx, "page-preset").bottom() < bounds(&mut cx, "font-size").top());
-    assert!(bounds(&mut cx, "section-source").size.height > px(0.));
-
-    cx.simulate_click(settings.center(), Modifiers::default());
-    assert!(cx.debug_bounds("sidebar-pane").is_none());
-    let compact = bounds(&mut cx, "compact-sidebar");
-    let rail = bounds(&mut cx, "sidebar-rail");
-    assert!(compact.contains(&rail.center()));
-    assert_eq!(bounds(&mut cx, "editor-pane").left(), compact.right());
-    assert!(compact.contains(&bounds(&mut cx, "project-actions").center()));
-    for id in ["projects-home", "save-document", "export-project"] {
-        assert!(cx.debug_bounds(id).is_none());
+    for (tab, panel) in pages {
+        click(&mut cx, tab);
+        let page = bounds(&mut cx, "management-page");
+        assert_eq!(page.left(), pane.right());
+        assert_eq!(page.right(), px(1200.));
+        assert!(page.contains(&bounds(&mut cx, panel).center()));
+        for (_, other) in pages.into_iter().filter(|&(_, other)| other != panel) {
+            assert!(cx.debug_bounds(other).is_none(), "unexpected page {other}");
+        }
+        assert!(cx.debug_bounds("editor-pane").is_none());
+        assert!(cx.debug_bounds("preview-pane").is_none());
+        assert_eq!(bounds(&mut cx, "outline-heading-4"), heading);
+        click(&mut cx, tab);
+        assert_eq!(bounds(&mut cx, "sidebar-pane"), pane);
+        assert_eq!(bounds(&mut cx, "management-page"), page);
     }
-    let toggle = bounds(&mut cx, "sidebar-toggle");
-    cx.simulate_click(toggle.center(), Modifiers::default());
-    assert!(cx.debug_bounds("document-settings").is_some());
-    cx.simulate_click(outline.center(), Modifiers::default());
-    assert_eq!(bounds(&mut cx, "sidebar-pane"), pane);
-    assert!(cx.debug_bounds("outline-heading-4").is_some());
-    assert!(cx.debug_bounds("document-settings").is_none());
+
+    click(&mut cx, "editor-tab");
+    assert!(cx.debug_bounds("management-page").is_none());
+    assert_eq!(bounds(&mut cx, "editor-pane").size.width, editor_width);
     cx.update(|_, cx| {
         let view = workspace.read(cx);
         assert_eq!(view.selected_section(), Some(section));
         assert_eq!(view.source_editor(), &editor);
         assert_eq!(view.source_revision, 0);
+    });
+
+    click(&mut cx, "settings-tab");
+    assert!(bounds(&mut cx, "page-preset").bottom() < bounds(&mut cx, "font-size").top());
+    click(&mut cx, "sidebar-toggle");
+    let compact = bounds(&mut cx, "compact-sidebar");
+    assert_eq!(bounds(&mut cx, "management-page").left(), compact.right());
+    assert!(cx.debug_bounds("sidebar-outline").is_none());
+    for selector in ["sidebar-rail", "project-actions", "search-outline"] {
+        assert!(compact.contains(&bounds(&mut cx, selector).center()));
+    }
+    for id in ["projects-home", "save-document", "export-project"] {
+        assert!(cx.debug_bounds(id).is_none());
+    }
+    click(&mut cx, "assets-tab");
+    assert!(cx.debug_bounds("assets-panel").is_some());
+    assert_eq!(bounds(&mut cx, "compact-sidebar"), compact);
+    click(&mut cx, "sidebar-toggle");
+    assert_eq!(bounds(&mut cx, "sidebar-pane"), pane);
+    click(&mut cx, "current-document");
+    assert!(cx.debug_bounds("management-page").is_none());
+    assert_eq!(bounds(&mut cx, "editor-pane").size.width, editor_width);
+    cx.update(|_, cx| assert_eq!(workspace.read(cx).selected_section(), None));
+}
+
+#[gpui::test]
+fn outline_search_filters_titles_and_opens_the_keyboard_selection(app: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(app, px(1200.), data.path());
+    let nested = cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            let mut document = Document::new();
+            document.title = "Field notes".into();
+            document.blocks = [
+                (BlockKind::RawLatex, "Body only"),
+                (BlockKind::Heading, "Study Methods"),
+                (BlockKind::Subheading, "Study Results"),
+                (BlockKind::RawLatex, "Nested body"),
+            ]
+            .map(|(kind, text)| Block {
+                text: text.into(),
+                ..Block::new(kind)
+            })
+            .into();
+            let nested = document.blocks[2].id;
+            view.replace_document(document, window, cx);
+            window.activate_window();
+            nested
+        })
+    });
+    click(&mut cx, "assets-tab");
+    click(&mut cx, "search-outline");
+    assert!(cx.debug_bounds("outline-search").is_some());
+    assert!(cx.debug_bounds("outline-search-root").is_some());
+
+    cx.simulate_input("Body only");
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("outline-search-empty").is_some());
+    cx.simulate_keystrokes("enter");
+    assert!(cx.debug_bounds("outline-search").is_some());
+
+    cx.simulate_keystrokes(&primary_key("a"));
+    cx.simulate_input("STUDY");
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("outline-search-root").is_none());
+    assert!(cx.debug_bounds("outline-search-empty").is_none());
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("outline-search").is_none());
+    assert!(cx.debug_bounds("section-source").is_some());
+    cx.update(|window, cx| {
+        let view = workspace.read(cx);
+        assert_eq!(view.selected_section(), Some(nested));
+        let source = view.source_editor().read(cx);
+        assert_eq!(source.value(), "Nested body");
+        assert!(source.focus_handle(cx).is_focused(window));
     });
 }
 
@@ -2223,7 +2326,7 @@ fn sidebar_tooltips_follow_the_navigation_layout(cx: &mut TestAppContext) {
             let toggle = bounds(&mut cx, "sidebar-toggle");
             cx.simulate_click(toggle.center(), Modifiers::default());
         }
-        for (selector, offset) in [("outline-tab", -4.), ("settings-tab", 4.)] {
+        for (selector, offset) in [("editor-tab", -4.), ("settings-tab", 4.)] {
             let button = bounds(&mut cx, selector);
             let cursor = point(button.center().x, button.center().y + px(offset));
             cx.simulate_mouse_move(cursor, None, Modifiers::default());
@@ -2234,11 +2337,12 @@ fn sidebar_tooltips_follow_the_navigation_layout(cx: &mut TestAppContext) {
                 let tip = window
                     .painted_quads()
                     .into_iter()
-                    .find(|quad| quad.background == gpui::Background::from(marker))
-                    .expect("hovered icon paints a tooltip")
-                    .bounds;
-                let button = button.scale(window.scale_factor());
+                    .find(|quad| quad.background == gpui::Background::from(marker));
                 if collapsed {
+                    let tip = tip
+                        .expect("compact navigation icon paints a tooltip")
+                        .bounds;
+                    let button = button.scale(window.scale_factor());
                     assert!(
                         tip.left() > button.right(),
                         "{selector}: {tip:?} vs {button:?}"
@@ -2246,10 +2350,9 @@ fn sidebar_tooltips_follow_the_navigation_layout(cx: &mut TestAppContext) {
                     assert!((tip.center().y - button.center().y).0.abs() <= window.scale_factor());
                 } else {
                     assert!(
-                        tip.top() > button.bottom(),
-                        "{selector}: {tip:?} vs {button:?}"
+                        tip.is_none(),
+                        "labeled row {selector} does not need a tooltip"
                     );
-                    assert!(tip.left() < button.right() && tip.right() > button.left());
                 }
             });
         }
@@ -2884,6 +2987,7 @@ fn library_import_attaches_a_document_copy_and_inserts_a_citation(app: &mut Test
     click(&mut cx, "reference-entry-0");
     click(&mut cx, "attach-reference");
     click(&mut cx, "reference-document");
+    click(&mut cx, "editor-tab");
     click(&mut cx, "section-cite");
     cx.simulate_keystrokes("f i x");
     click(&mut cx, "insert-citation-fixture");
@@ -2970,6 +3074,7 @@ fn external_files_and_asset_rows_drop_at_the_source_caret(app: &mut TestAppConte
         }
     };
     wait(&mut cx, "first.png");
+    start_drag_to_editor(&mut cx, "asset-row-0");
     let caret = cx.update(|_, cx| {
         let view = workspace.read(cx);
         assert_eq!(
@@ -2982,7 +3087,6 @@ fn external_files_and_asset_rows_drop_at_the_source_caret(app: &mut TestAppConte
             .unwrap()
     });
     let position = caret.center();
-    start_section_drag(&mut cx, "asset-row-0");
     cx.simulate_mouse_move(position, MouseButton::Left, Modifiers::default());
     cx.update(|_, cx| {
         assert_eq!(
@@ -2990,7 +3094,8 @@ fn external_files_and_asset_rows_drop_at_the_source_caret(app: &mut TestAppConte
             Some((position, caret))
         )
     });
-    cx.simulate_mouse_move(panel, MouseButton::Left, Modifiers::default());
+    let sidebar = bounds(&mut cx, "sidebar-outline").center();
+    cx.simulate_mouse_move(sidebar, MouseButton::Left, Modifiers::default());
     cx.update(|_, cx| assert!(workspace.read(cx).source_drop_caret(cx).is_none()));
     cx.simulate_mouse_move(position, MouseButton::Left, Modifiers::default());
     cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::default());
@@ -3076,6 +3181,7 @@ fn paste_saved_link_and_drag_attaches_and_cites_at_the_drop_point(app: &mut Test
         thread::sleep(Duration::from_millis(10));
         cx.run_until_parked();
     }
+    start_drag_to_editor(&mut cx, "reference-entry-0");
     let drop = cx.update(|_, cx| {
         workspace
             .read(cx)
@@ -3085,7 +3191,6 @@ fn paste_saved_link_and_drag_attaches_and_cites_at_the_drop_point(app: &mut Test
             .unwrap()
             .center()
     });
-    start_section_drag(&mut cx, "reference-entry-0");
     cx.simulate_mouse_move(drop, MouseButton::Left, Modifiers::default());
     cx.update(|_, cx| {
         let (_, caret) = workspace
@@ -3119,6 +3224,8 @@ fn paste_saved_link_and_drag_attaches_and_cites_at_the_drop_point(app: &mut Test
             assert!(view.history.document().latex_project.is_some());
         })
     });
+    click(&mut cx, "references-tab");
+    start_drag_to_editor(&mut cx, "reference-entry-0");
     let source_area = bounds(&mut cx, "section-source");
     let line_end = before.find('\n').unwrap();
     let y = cx.update(|_, cx| {
@@ -3132,7 +3239,6 @@ fn paste_saved_link_and_drag_attaches_and_cites_at_the_drop_point(app: &mut Test
             .y
     });
     let whitespace = point(source_area.right() - px(18.), y);
-    start_section_drag(&mut cx, "reference-entry-0");
     cx.simulate_mouse_move(whitespace, MouseButton::Left, Modifiers::default());
     cx.simulate_mouse_up(whitespace, MouseButton::Left, Modifiers::default());
     cx.run_until_parked();
@@ -3186,7 +3292,8 @@ fn first_literal_citation_restarts_running_preview_without_a_prompt(app: &mut Te
         cx.run_until_parked();
     }
 
-    drag_section_row(&mut cx, "reference-entry-0", "section-source", 0.1);
+    start_drag_to_editor(&mut cx, "reference-entry-0");
+    drop_on_row(&mut cx, "section-source", 0.1);
     assert!(!app.has_pending_prompt());
     cx.update(|_, cx| {
         let view = workspace.read(cx);
@@ -3213,7 +3320,9 @@ fn first_literal_citation_restarts_running_preview_without_a_prompt(app: &mut Te
         ) && frame.pages.len() == 2
     });
 
-    drag_section_row(&mut cx, "reference-entry-1", "section-source", 0.1);
+    click(&mut cx, "references-tab");
+    start_drag_to_editor(&mut cx, "reference-entry-1");
+    drop_on_row(&mut cx, "section-source", 0.1);
     cx.update(|_, cx| {
         let view = workspace.read(cx);
         assert!(!view.trusted);
@@ -3250,8 +3359,22 @@ fn imported_outline_selects_and_edits_nested_source(app: &mut TestAppContext) {
     app.simulate_path_prompt_response(|_| Some(vec![input.path().to_path_buf()]));
     wait_for_file_idle(&workspace, &mut cx);
     decline_preview(app, &workspace, &mut cx);
-    let methods = bounds(&mut cx, "outline-heading-1");
-    cx.simulate_click(methods.center(), Modifiers::default());
+    click(&mut cx, "settings-tab");
+    assert!(cx.debug_bounds("imported-layout-notice").is_some());
+    assert!(cx.debug_bounds("page-preset").is_none());
+    click(&mut cx, "settings-open-source");
+    cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        assert_eq!(view.selected_section(), None);
+        assert!(
+            view.source_editor()
+                .read(cx)
+                .value()
+                .contains(r"\documentclass{article}")
+        );
+    });
+
+    click(&mut cx, "outline-heading-1");
     cx.update(|_, cx| {
         let view = workspace.read(cx);
         assert_eq!(
@@ -3284,6 +3407,14 @@ fn imported_outline_selects_and_edits_nested_source(app: &mut TestAppContext) {
         assert!(generated.contains(r"\subsection{Data}"));
         assert!(generated.ends_with(r"\end{document}"));
     });
+    click(&mut cx, "search-outline");
+    cx.simulate_input("main.tex");
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("outline-search-root").is_some());
+    cx.simulate_keystrokes("enter");
+    assert!(cx.debug_bounds("outline-search").is_none());
+    cx.update(|_, cx| assert_eq!(workspace.read(cx).selected_section(), None));
 }
 
 #[gpui::test]

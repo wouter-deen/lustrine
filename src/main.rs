@@ -202,21 +202,21 @@ fn apply_workspace_palette(cx: &mut App) {
     Theme::update(cx, |theme| {
         let dark = theme.is_dark();
         let color = |light, night| -> Hsla { rgb(if dark { night } else { light }).into() };
-        let surface = color(0xffffff, 0x09090b);
-        let inset = color(0xfafafa, 0x18181b);
-        let border = color(0xe4e4e7, 0x27272a);
-        let hover = color(0xf4f4f5, 0x27272a);
+        let surface = color(0xfdfdfd, 0x09090b);
+        let inset = color(0xf5f6f6, 0x18181b);
+        let border = color(0xe8eaea, 0x27272a);
+        let hover = color(0xf0f1f1, 0x27272a);
         let hover_overlay = hover.opacity(0.76);
-        let selected = color(0xe4e4e7, 0x3f3f46).opacity(0.78);
-        let text = color(0x09090b, 0xfafafa);
+        let selected = color(0xe7e9e9, 0x3f3f46).opacity(0.78);
+        let text = color(0x202426, 0xfafafa);
 
         theme.background = surface;
         theme.foreground = text;
         theme.popover = color(0xffffff, 0x18181b);
         theme.popover_foreground = text;
-        theme.sidebar = color(0xffffff, 0x18181b);
+        theme.sidebar = inset;
         theme.sidebar_border = border;
-        theme.sidebar_foreground = text;
+        theme.sidebar_foreground = color(0x505658, 0xe4e4e7);
         theme.sidebar_accent = hover_overlay;
         theme.sidebar_accent_foreground = text;
         theme.title_bar = inset;
@@ -224,9 +224,9 @@ fn apply_workspace_palette(cx: &mut App) {
         theme.status_bar = inset;
         theme.status_bar_border = border;
         theme.border = border;
-        theme.input = color(0xe4e4e7, 0x3f3f46);
+        theme.input = color(0xdfe2e2, 0x3f3f46);
         theme.muted = hover;
-        theme.muted_foreground = color(0x71717a, 0xa1a1aa);
+        theme.muted_foreground = color(0x696f72, 0xa1a1aa);
         theme.accent = hover_overlay;
         theme.accent_foreground = text;
         theme.colors.list = surface;
@@ -239,20 +239,20 @@ fn apply_workspace_palette(cx: &mut App) {
         theme.secondary = hover;
         theme.secondary_foreground = text;
         theme.secondary_hover = selected;
-        theme.secondary_active = color(0xe4e4e7, 0x3f3f46);
+        theme.secondary_active = color(0xe7e9e9, 0x3f3f46);
         theme.button_secondary = theme.secondary;
         theme.button_secondary_foreground = theme.secondary_foreground;
         theme.button_secondary_hover = theme.secondary_hover;
         theme.button_secondary_active = theme.secondary_active;
-        theme.primary = text;
+        theme.primary = color(0x1b1e20, 0xfafafa);
         theme.primary_foreground = surface;
-        theme.primary_hover = color(0x27272a, 0xe4e4e7);
-        theme.primary_active = color(0x3f3f46, 0xd4d4d8);
+        theme.primary_hover = color(0x2d3234, 0xe4e4e7);
+        theme.primary_active = color(0x3e4548, 0xd4d4d8);
         theme.button_primary = theme.primary;
         theme.button_primary_foreground = theme.primary_foreground;
         theme.button_primary_hover = theme.primary_hover;
         theme.button_primary_active = theme.primary_active;
-        theme.ring = color(0x71717a, 0xa1a1aa);
+        theme.ring = color(0x696f72, 0xa1a1aa);
         // Keep the focused border or inset indicator instead of an outer halo.
         theme.focus_ring = false;
         theme.radius = px(8.);

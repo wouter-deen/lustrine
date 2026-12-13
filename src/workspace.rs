@@ -10,6 +10,7 @@ mod latex_completion;
 mod latex_symbols;
 mod launcher;
 mod menus;
+mod outline_search;
 mod package_backend;
 mod packages;
 mod projects;
@@ -24,7 +25,7 @@ use launcher::Screen;
 use menus::Menu;
 use projects::Projects;
 use sections::SectionTree;
-use sidebar::{COMPACT_SIDEBAR_WIDTH, SidebarPanel};
+use sidebar::{COMPACT_SIDEBAR_WIDTH, WorkspacePage};
 
 use writing_ui::WritingState;
 
@@ -41,7 +42,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         input::{InputEvent, TextareaState},
         menu::PopupMenuItem,
-        resizable::{h_resizable, resizable_panel},
+        resizable::{ResizableState, h_resizable, resizable_panel},
         scroll::{ScrollableElement as _, ScrollbarAxis},
         spinner::Spinner,
         status_bar::StatusBar,
@@ -62,7 +63,7 @@ use crate::{
 
 actions!(lustrine, [InsertCitation]);
 
-const DEFAULT_SIDEBAR_WIDTH: Pixels = px(266.);
+const DEFAULT_SIDEBAR_WIDTH: Pixels = px(272.);
 const MIN_SIDEBAR_WIDTH: Pixels = px(204.);
 const MIN_EDITOR_WIDTH: Pixels = px(340.);
 const MIN_PREVIEW_WIDTH: Pixels = px(280.);
@@ -87,7 +88,8 @@ pub(crate) struct Workspace {
     trusted: bool,
     trust_pending: bool,
     sidebar_open: bool,
-    sidebar_panel: SidebarPanel,
+    active_page: WorkspacePage,
+    editor_split: Entity<ResizableState>,
     frame: Option<Frame>,
     message: Option<String>,
     source_revision: u64,
@@ -216,7 +218,8 @@ impl Workspace {
             trusted: editing,
             trust_pending: false,
             sidebar_open: true,
-            sidebar_panel: SidebarPanel::Outline,
+            active_page: WorkspacePage::Editor,
+            editor_split: cx.new(|_| ResizableState::default()),
             frame: None,
             message: None,
             source_revision: 0,
@@ -309,7 +312,7 @@ impl Workspace {
         self.writing.refresh_completions(cx);
         self.source_revision += 1;
         self.message = None;
-        if self.sidebar_open && self.sidebar_panel == SidebarPanel::References {
+        if self.active_page == WorkspacePage::References {
             self.sync_references();
         }
         if let Some(flight) = self.flight.borrow().as_ref()
@@ -341,15 +344,10 @@ impl Workspace {
         self.trusted = false;
         self.trust_pending = false;
         self.settings_panel = SettingsPanel::new(document.settings, window, cx);
-        if document.imported_latex().is_some() && self.sidebar_panel == SidebarPanel::Settings {
-            self.sidebar_panel = SidebarPanel::Outline;
-        }
+        self.active_page = WorkspacePage::Editor;
         self.history = History::new(document);
         self.references = references::References::new(window, cx);
         self.assets = assets::Assets::new(window, cx);
-        if self.sidebar_open && self.sidebar_panel == SidebarPanel::References {
-            self.sync_references();
-        }
         self.package_document_replaced(cx);
         self.sections = SectionTree::new(self.history.document(), window, cx);
         self.writing = WritingState::new(
@@ -576,8 +574,17 @@ impl Workspace {
         })
     }
 
+    fn focus_editor_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((field, _)) = &self.metadata {
+            field.update(cx, |draft, cx| draft.focus(window, cx));
+        } else {
+            self.focus_body(window, cx);
+        }
+    }
+
     fn show_document_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.projects.edits_blocked() && self.history.document().imported_latex().is_none() {
+            self.active_page = WorkspacePage::Editor;
             self.set_target(EditTarget::Author, true, window, cx);
         }
     }
@@ -1011,22 +1018,7 @@ impl Workspace {
                     .border_color(cx.theme().border),
             )
             .children(self.project_notice())
-            .child(
-                div().flex_1().min_h_0().child(
-                    h_resizable("writing-split")
-                        .child(
-                            resizable_panel()
-                                .size(px(448.))
-                                .size_range(MIN_EDITOR_WIDTH..Pixels::MAX)
-                                .child(self.editor(cx)),
-                        )
-                        .child(
-                            resizable_panel()
-                                .size_range(MIN_PREVIEW_WIDTH..Pixels::MAX)
-                                .child(self.preview(cx)),
-                        ),
-                ),
-            )
+            .child(div().flex_1().min_h_0().child(self.workspace_page(cx)))
             .children(self.package_warning(cx));
         div()
             .relative()
@@ -1047,6 +1039,112 @@ impl Workspace {
                     .bg(sidebar::sidebar_background(cx)),
             )
             .child(surface)
+    }
+
+    fn workspace_page(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let (title, description, body) = match self.active_page {
+            WorkspacePage::Editor => {
+                return h_resizable("writing-split")
+                    .with_state(&self.editor_split)
+                    .child(
+                        resizable_panel()
+                            .size(px(448.))
+                            .size_range(MIN_EDITOR_WIDTH..Pixels::MAX)
+                            .child(self.editor(cx)),
+                    )
+                    .child(
+                        resizable_panel()
+                            .size_range(MIN_PREVIEW_WIDTH..Pixels::MAX)
+                            .child(self.preview(cx)),
+                    )
+                    .into_any_element();
+            }
+            WorkspacePage::References => (
+                "References",
+                "Collect sources and manage the bibliography for this document.",
+                self.reference_manager(cx).into_any_element(),
+            ),
+            WorkspacePage::Assets => (
+                "Assets",
+                "Manage the files bundled with this project.",
+                self.assets_panel(cx).into_any_element(),
+            ),
+            WorkspacePage::Settings => (
+                "Document Settings",
+                "Adjust the layout and typography of the typeset document.",
+                if self.history.document().imported_latex().is_some() {
+                    div().debug_selector(|| "imported-layout-notice".into())
+                        .p_5().rounded_xl().border_1().border_color(cx.theme().border)
+                        .flex().flex_col().gap_3()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child("Layout is managed in LaTeX"))
+                        .child(div().text_sm().text_color(cx.theme().muted_foreground)
+                            .child("This imported project keeps its original layout. Change its settings in the entry file."))
+                        .child(Button::new("settings-open-source")
+                            .debug_selector(|| "settings-open-source".into()).outline().self_start()
+                            .icon(IconName::Code).label("Open source")
+                            .on_click(cx.listener(|view, _, window, cx| view.jump_to_section(None, window, cx))))
+                        .into_any_element()
+                } else {
+                    self.document_settings(cx).into_any_element()
+                },
+            ),
+            WorkspacePage::Packages => (
+                "Packages",
+                "Manage document packages and browse the TeX Live catalog.",
+                self.packages_panel(cx).into_any_element(),
+            ),
+        };
+        div()
+            .debug_selector(|| "management-page".into())
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .px_8()
+            .pt_8()
+            .pb_4()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(1120.))
+                    .min_h_0()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .pb_5()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(29.))
+                                    .line_height(px(36.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(description),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            .child(body),
+                    ),
+            )
+            .into_any_element()
     }
 }
 

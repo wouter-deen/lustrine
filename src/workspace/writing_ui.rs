@@ -30,7 +30,7 @@ use uuid::Uuid;
 use crate::document::{Block, BlockKind, Document, MAX_SOURCE_BYTES};
 
 use super::{
-    EditTarget, InsertCitation, Workspace,
+    EditTarget, InsertCitation, Workspace, WorkspacePage,
     assets::{AssetDrag, asset_insertion},
     citation_picker::valid_citation_key,
     latex_catalog::{Catalog, InstalledCatalog, project_sources},
@@ -370,6 +370,7 @@ impl Workspace {
         if self.selected_section() != section {
             return;
         }
+        self.active_page = WorkspacePage::Editor;
         self.sections.show(section, cx);
         if !self.writing.renaming {
             self.writing.reset_context();
@@ -984,9 +985,14 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.projects.edits_blocked() {
+            return;
+        }
         self.select_section(section, true, window, cx);
         if self.selected_section() == section {
+            self.active_page = WorkspacePage::Editor;
             self.sections.show(section, cx);
+            cx.notify();
         }
     }
 
@@ -1086,7 +1092,9 @@ impl Workspace {
             }
             self.change_section(parent, window, cx);
             self.sections.show(parent, cx);
-            self.focus_body(window, cx);
+            if self.active_page == WorkspacePage::Editor {
+                self.focus_body(window, cx);
+            }
             self.record_after(self.body_bookmark(cx));
         }
     }

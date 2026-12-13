@@ -127,10 +127,8 @@ impl Workspace {
             return;
         }
         self.screen = Screen::Editing;
-        if let Some((field, _)) = &self.metadata {
-            field.update(cx, |draft, cx| draft.focus(window, cx));
-        } else {
-            self.focus_body(window, cx);
+        if self.active_page == super::WorkspacePage::Editor {
+            self.focus_editor_target(window, cx);
         }
         cx.notify();
     }

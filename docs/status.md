@@ -1,5 +1,10 @@
 # Status
 
+## Persistent outline and full-width workspace pages
+
+- The sidebar shows project actions and title search, five vertical destinations, and a persistent Outline when expanded. References, Assets, Document Settings, and Packages replace the Source/Preview split in the main area. Returning to Editor restores the selected section and split width. Imported Document Settings explains that layout is managed in LaTeX and links to the entry source. Drag a reference or asset row over Editor, then drop at the Source caret. The light palette uses cool near-white surfaces and a shared translucent selection. Project formats, native menus and material, and typesetting trust prompts are unchanged.
+- On Apple Silicon macOS 27.2.1, formatting, strict Clippy, editor diagnostics, `git diff --check`, the locked build, **249 standard tests**, **26 opt-in TeX/preview/export tests** (rtex 0.0.9 and TeX Live 2022), and the installed completion catalog passed. GPUI tests covered expanded and compact navigation, retained outline and split width, title search via keyboard, imported settings, and reference/asset drags through Editor. An isolated six-second `cargo run --locked` initialized project history without starting a typesetting process. Screen capture was not authorized, so the visual match, native material, and manual Finder drag were not verified. Other platforms, live network checks, the private AMAS sample, and timing benchmarks were not run.
+
 ## Rounded workspace edge, control sizing, and Packages
 
 - The workspace paints its own 20 px rounded left border; the sidebar resize handle keeps its hit area and a hover grip, without a straight line across the corners. Common labeled controls use Kit’s 32 px size, Document Settings aligns its value fields, and focused fields keep a tinted border without the outer ring. **Packages → Enabled** manages document packages and opens the installed inventory; **Packages → Browse** searches and installs from the existing verified TeX Live catalog. Missing-package warnings open Enabled directly. Package persistence and trust behavior are unchanged.

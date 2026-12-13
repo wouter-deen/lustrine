@@ -1,12 +1,12 @@
 use std::{cell::RefCell, collections::BTreeMap, io::Cursor, path::Path, sync::Arc};
 
 use gpui_kit::{
-    App, AppContext as _, ClipboardItem, Context, Entity, EntityId, ExternalPaths, FontWeight,
+    App, AppContext as _, ClipboardItem, Context, Div, Entity, EntityId, ExternalPaths, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
     RenderImage, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, Selectable as _,
+        ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputState},
         label::Label,
@@ -22,7 +22,8 @@ use image::{Frame, ImageFormat, ImageReader, Limits};
 use super::{
     Workspace,
     latex_symbols::asset_paths,
-    menus::{Menu, context_menu},
+    launcher::icon_tile,
+    menus::{Menu, context_menu, menu_button},
     writing_ui::SourceDrop,
 };
 use crate::{
@@ -37,6 +38,10 @@ pub(super) struct AssetDrag {
 }
 
 impl AssetDrag {
+    pub(super) fn drag_preview(&self, cx: &mut App) -> Entity<AssetDragPreview> {
+        cx.new(|_| AssetDragPreview(self.path.clone()))
+    }
+
     fn menu(&self, view: &WeakEntity<Workspace>, busy: bool, cx: &App) -> Menu {
         let copy = self.clone();
         let copy_view = view.clone();
@@ -84,7 +89,7 @@ impl AssetDrag {
     }
 }
 
-struct AssetDragPreview(String);
+pub(super) struct AssetDragPreview(String);
 
 impl Render for AssetDragPreview {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -115,7 +120,7 @@ pub(super) struct Assets {
     destination: Entity<InputState>,
     selected: Option<String>,
     preview: Option<(Arc<[u8]>, Preview)>,
-    status: Option<String>,
+    status: Option<AssetStatus>,
     picking: bool,
     audit: RefCell<Option<(u64, Audit)>>,
 }
@@ -133,6 +138,14 @@ impl Assets {
         }
     }
 }
+
+enum AssetStatus {
+    Info(&'static str),
+    Error(String),
+}
+
+const ASSET_SAVE_HINT: AssetStatus =
+    AssetStatus::Info("Bundled with the project. Save to persist changes.");
 
 #[derive(Default)]
 struct Audit {
@@ -264,6 +277,13 @@ fn preview(bytes: &[u8]) -> Preview {
 }
 
 impl Workspace {
+    pub(super) fn asset_drag(&self, path: String) -> AssetDrag {
+        AssetDrag {
+            project: self.assets.destination.entity_id(),
+            path,
+        }
+    }
+
     pub(super) fn has_asset_drag(&self, drag: &AssetDrag) -> bool {
         self.asset_for_row(drag).is_some()
     }
@@ -290,7 +310,12 @@ impl Workspace {
             return;
         }
         if paths.paths().len() > 32 {
-            self.projects.notice = Some("Drop up to 32 files at a time.".into());
+            let message = "Drop up to 32 files at a time.".into();
+            if target.is_some() {
+                self.projects.notice = Some(message);
+            } else {
+                self.assets.status = Some(AssetStatus::Error(message));
+            }
             cx.notify();
             return;
         }
@@ -348,6 +373,9 @@ impl Workspace {
                             this.pause_for_asset_trust(cx);
                             this.assets.selected = Some(last);
                             this.assets.preview = None;
+                            if !into_source {
+                                this.assets.status = Some(ASSET_SAVE_HINT);
+                            }
                         }
                     }
                     result => {
@@ -357,7 +385,7 @@ impl Workspace {
                         if into_source {
                             this.projects.notice = Some(message);
                         } else {
-                            this.assets.status = Some(message);
+                            this.assets.status = Some(AssetStatus::Error(message));
                         }
                     }
                 }
@@ -396,12 +424,12 @@ impl Workspace {
                     self.pause_for_asset_trust(cx);
                     self.assets.selected = Some(dest);
                     self.assets.preview = None;
-                    Some("Bundled with the project. Save to persist changes.".into())
+                    Some(ASSET_SAVE_HINT)
                 } else {
                     None
                 }
             }
-            Err(error) => Some(error),
+            Err(error) => Some(AssetStatus::Error(error)),
         };
         cx.notify();
     }
@@ -469,10 +497,12 @@ impl Workspace {
                         this.apply_asset(old.as_deref(), dest, Some(bytes), cx);
                     }
                     Ok(Some(_)) => {
-                        this.assets.status = Some("The project files changed. Try again.".into())
+                        this.assets.status = Some(AssetStatus::Error(
+                            "The project files changed. Try again.".into(),
+                        ));
                     }
                     Ok(None) => (),
-                    Err(error) => this.assets.status = Some(error),
+                    Err(error) => this.assets.status = Some(AssetStatus::Error(error)),
                 }
                 cx.notify();
             });
@@ -491,7 +521,7 @@ impl Workspace {
         let selected = self.assets.selected.clone();
         let input = self.assets.destination.clone();
         let executor = cx.background_executor().clone();
-        self.assets.status = Some("Loading preview…".into());
+        self.assets.status = Some(AssetStatus::Info("Loading preview…"));
         cx.notify();
         cx.spawn_in(window, async move |view, cx| {
             let sample = bytes.clone();
@@ -524,225 +554,394 @@ impl Workspace {
             *cache = Some((self.source_revision, audit(document)));
         }
         let (_, audit) = cache.as_ref().expect("audit is populated");
-        let muted = cx.theme().muted_foreground;
-        let divider = cx.theme().sidebar_border;
-        let mut panel = div()
+        let files = bundle
+            .into_iter()
+            .flat_map(Bundle::assets)
+            .collect::<Vec<_>>();
+        let mut content = div().flex().flex_col().gap_4().pb_4();
+        if files.is_empty() {
+            content = content
+                .children(self.asset_status(cx))
+                .child(self.empty_assets(busy, cx))
+                .child(self.asset_destination(None, busy, cx));
+        } else {
+            let count = files.len();
+            let list = asset_card(cx).flex_basis(px(236.)).flex_grow_1().child(
+                div()
+                    .max_h(px(336.))
+                    .overflow_y_scrollbar()
+                    .id("bundled-asset-rows")
+                    .p_2()
+                    .children(files.into_iter().enumerate().map(|(index, (path, bytes))| {
+                        self.asset_file_row(index, path, bytes.len(), busy, cx)
+                    })),
+            );
+            content = content
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(asset_heading("Bundled files"))
+                                .child(asset_hint(
+                                    format!(
+                                        "{count} project {} · Drop files from Finder to add them.",
+                                        if count == 1 { "file" } else { "files" }
+                                    ),
+                                    cx,
+                                )),
+                        )
+                        .child(self.add_asset_button(busy, cx)),
+                )
+                .children(self.asset_status(cx))
+                .child(self.asset_destination(selected.as_ref().map(|(path, _)| *path), busy, cx))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_start()
+                        .gap_4()
+                        .child(list)
+                        .child(self.asset_details(selected, audit, busy, cx)),
+                )
+                .child(asset_hint(
+                    "Drag a file row over Editor in the sidebar, then drop it in Source.",
+                    cx,
+                ));
+        }
+        if !audit.missing.is_empty() {
+            content = content.child(
+                asset_card(cx)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_4()
+                    .child(asset_heading("Paths not found in the bundle"))
+                    .child(asset_hint("Literal LaTeX paths, up to 100 matches.", cx))
+                    .children(
+                        audit
+                            .missing
+                            .iter()
+                            .cloned()
+                            .map(|message| asset_hint(message, cx)),
+                    ),
+            );
+        }
+        div()
             .debug_selector(|| "assets-panel".into())
-            .size_full()
-            .overflow_y_scrollbar()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_2()
+            .w_full()
+            .flex_1()
+            .min_h_0()
             .on_drop(cx.listener(|view, paths: &ExternalPaths, window, cx| {
                 view.drop_asset_files(paths, None, window, cx)
             }))
+            .on_key_down(cx.listener(|view, event: &gpui_kit::KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" && view.assets.status.take().is_some() {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .overflow_y_scrollbar()
+            .id("assets-panel")
+            .child(content)
+    }
+
+    fn add_asset_button(&self, busy: bool, cx: &Context<Self>) -> Button {
+        Button::new("add-asset")
+            .debug_selector(|| "add-asset".into())
+            .label("Add File…")
+            .icon(IconName::Plus)
+            .primary()
+            .disabled(busy)
+            .on_click(cx.listener(|this, _, window, cx| this.pick_asset(None, window, cx)))
+    }
+
+    fn empty_assets(&self, busy: bool, cx: &Context<Self>) -> impl IntoElement {
+        asset_card(cx)
+            .id("empty-assets")
+            .min_h(px(232.))
+            .border_dashed()
+            .when(!busy, |card| {
+                card.drag_over::<ExternalPaths>(|style, _, _, cx| {
+                    style.border_color(cx.theme().primary).bg(cx.theme().muted)
+                })
+            })
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .p_6()
+            .text_center()
+            .child(icon_tile(IconName::FolderOpen, cx).size(px(44.)))
+            .child(asset_heading("No bundled files yet"))
             .child(
-                Button::new("add-asset")
-                    .debug_selector(|| "add-asset".into())
-                    .label("Add File…")
-                    .icon(IconName::Plus)
-                    .outline()
-                    .self_start()
-                    .disabled(busy)
-                    .on_click(cx.listener(|this, _, window, cx| this.pick_asset(None, window, cx))),
+                asset_hint(
+                    "Add figures, data, or LaTeX companion files to keep them with this project. Choose a file or drop files from Finder here.",
+                    cx,
+                )
+                .max_w(px(360.)),
             )
-            .children(
-                self.assets
-                    .status
-                    .iter()
-                    .cloned()
-                    .map(|message| Label::new(message).text_xs().text_color(muted)),
-            );
-        let mut assets = bundle.into_iter().flat_map(Bundle::assets).peekable();
-        let empty = assets.peek().is_none();
-        if empty {
-            panel = panel.child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(divider)
-                    .child(Label::new("No files yet").text_sm().font_weight(FontWeight::MEDIUM))
-                    .child(
-                        Label::new("Choose Add File or drop files from Finder here. Drag a bundled file into the editor to use it in LaTeX.")
-                            .text_xs()
-                            .text_color(muted),
-                    ),
-            );
-        } else {
-            let rows = assets.enumerate().map(|(index, (path, _))| {
-                let path = path.to_owned();
-                let listed_path = path.clone();
-                let selected = self.assets.selected.as_deref() == Some(path.as_str());
-                let drag = AssetDrag {
-                    project: self.assets.destination.entity_id(),
-                    path: path.clone(),
-                };
-                let title = path.clone();
-                let row = drag.clone();
-                let view = cx.entity().downgrade();
-                let element = div()
-                    .id(("drag-asset", index))
-                    .cursor_grab()
-                    .on_drag(drag, move |_, _, _, cx| {
-                        cx.new(|_| AssetDragPreview(title.clone()))
-                    })
-                    .child(
-                        Button::new(("select-asset", index))
-                            .debug_selector(move || format!("asset-row-{index}"))
-                            .w_full()
-                            .min_w_0()
+            .child(self.add_asset_button(busy, cx))
+    }
+
+    fn asset_status(&self, cx: &Context<Self>) -> Option<Div> {
+        let (message, error) = match &self.assets.status {
+            Some(AssetStatus::Info(message)) => (*message, false),
+            Some(AssetStatus::Error(message)) => (message.as_str(), true),
+            None if self.assets.picking => ("Waiting for files…", false),
+            None => return None,
+        };
+        Some(
+            asset_card(cx)
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .bg(cx.theme().muted)
+                .child(
+                    asset_hint(message.to_owned(), cx)
+                        .flex_1()
+                        .min_w_0()
+                        .when(error, |message| message.text_color(cx.theme().danger)),
+                )
+                .when(self.assets.status.is_some(), |notice| {
+                    notice.child(
+                        Button::new("dismiss-asset-status")
+                            .label("Dismiss")
                             .ghost()
-                            .selected(selected)
-                            .when(selected, |button| button.bg(cx.theme().list_active))
-                            .accessibility_label(listed_path.clone())
-                            .tooltip(format!("{listed_path} · Drag into the editor to use"))
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .text_left()
-                                    .truncate()
-                                    .child(listed_path),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.select_asset(path.clone(), cx);
+                            .small()
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.assets.status = None;
+                                cx.notify();
                             })),
-                    );
-                context_menu(element, move |_, cx| row.menu(&view, busy, cx))
-            });
-            panel = panel.child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .border_t_1()
-                    .border_color(divider)
-                    .pt_2()
-                    .child(
-                        Label::new("Bundled files")
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM),
                     )
+                }),
+        )
+    }
+
+    fn asset_file_row(
+        &self,
+        index: usize,
+        path: &str,
+        size: usize,
+        busy: bool,
+        cx: &Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let (folder, name) = path.rsplit_once('/').unwrap_or(("Project root", path));
+        let selected = self.assets.selected.as_deref() == Some(path);
+        let path = path.to_owned();
+        let drag = self.asset_drag(path.clone());
+        let context = drag.clone();
+        let more = drag.clone();
+        let view = cx.weak_entity();
+        let more_view = view.clone();
+        let row = div()
+            .id(("drag-asset", index))
+            .flex()
+            .items_center()
+            .gap_1()
+            .rounded_md()
+            .when(selected, |row| row.bg(cx.theme().list_active))
+            .on_drag(drag, |drag, _, _, cx| drag.drag_preview(cx))
+            .child(
+                Button::new(("select-asset", index))
+                    .debug_selector(move || format!("asset-row-{index}"))
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(48.))
+                    .ghost()
+                    .selected(selected)
+                    .when(selected, |button| button.bg(cx.theme().list_active))
+                    .accessibility_label(path.clone())
+                    .tooltip(path.clone())
                     .child(
                         div()
-                            .max_h(px(180.))
-                            .overflow_y_scrollbar()
-                            .id("bundled-asset-rows")
-                            .children(rows),
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_3()
+                            .text_left()
+                            .child(icon_tile(IconName::FileText, cx))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(asset_heading(name.to_owned()).truncate())
+                                    .child(asset_hint(folder.to_owned(), cx).truncate()),
+                            )
+                            .child(asset_hint(asset_size(size), cx).flex_shrink_0()),
+                    )
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.select_asset(path.clone(), cx)),
                     ),
-            );
-        }
-        if let Some((path, bytes)) = selected.as_ref() {
-            let replacement = (*path).to_owned();
-            let preview_bytes = bytes.clone();
-            panel = panel
+            )
+            .child(menu_button(
+                Button::new(("asset-actions", index))
+                    .ghost()
+                    .small()
+                    .icon(IconName::Ellipsis)
+                    .accessibility_label(format!("Actions for {name}"))
+                    .tooltip("File actions"),
+                move |_, cx| more.menu(&more_view, busy, cx),
+            ));
+        context_menu(row, move |_, cx| context.menu(&view, busy, cx))
+    }
+
+    fn asset_details(
+        &self,
+        selected: Option<(&str, Arc<[u8]>)>,
+        audit: &Audit,
+        busy: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let divider = cx.theme().border;
+        let card = asset_card(cx)
+            .flex_basis(px(320.))
+            .flex_grow_1()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .p_4();
+        let Some((path, bytes)) = selected else {
+            return card
+                .min_h(px(168.))
+                .justify_center()
+                .items_center()
+                .text_center()
+                .gap_2()
+                .child(asset_heading("Select a file"))
+                .child(asset_hint(
+                    "Choose a bundled file to see its details and preview it.",
+                    cx,
+                ));
+        };
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let replacement = path.to_owned();
+        let preview_bytes = bytes.clone();
+        let uses = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .border_t_1()
+            .border_color(divider)
+            .pt_3()
+            .child(asset_heading("Used in"));
+        card.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(icon_tile(IconName::FileText, cx))
                 .child(
                     div()
-                        .border_t_1()
-                        .border_color(divider)
-                        .pt_2()
-                        .child(
-                            Label::new((*path).to_owned())
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .truncate(),
-                        )
-                        .child(
-                            Label::new(format!("{} bytes", bytes.len()))
-                                .text_xs()
-                                .text_color(muted),
-                        ),
+                        .flex_1()
+                        .min_w_0()
+                        .child(asset_heading(name.to_owned()).truncate())
+                        .when(path != name, |header| {
+                            header.child(asset_hint(path.to_owned(), cx).truncate())
+                        })
+                        .child(asset_hint(
+                            format!("{} · {}", asset_format(path), asset_size(bytes.len())),
+                            cx,
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(
+                    Button::new("preview-asset")
+                        .label("Preview")
+                        .icon(IconName::Eye)
+                        .outline()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.preview_asset(preview_bytes.clone(), window, cx)
+                        })),
                 )
                 .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .flex_wrap()
-                        .gap_1()
-                        .child(
-                            Button::new("preview-asset")
-                                .label("Preview")
-                                .outline()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.preview_asset(preview_bytes.clone(), window, cx)
-                                })),
-                        )
-                        .child(
-                            Button::new("replace-asset")
-                                .label("Replace File…")
-                                .ghost()
-                                .disabled(busy)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.pick_asset(Some(replacement.clone()), window, cx)
-                                })),
-                        ),
-                );
-            if let Some((_, preview)) = self
-                .assets
+                    Button::new("replace-asset")
+                        .label("Replace File…")
+                        .ghost()
+                        .disabled(busy)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.pick_asset(Some(replacement.clone()), window, cx)
+                        })),
+                ),
+        )
+        .when_some(
+            self.assets
                 .preview
                 .as_ref()
-                .filter(|(source, _)| Arc::ptr_eq(source, bytes))
-            {
-                panel = match preview {
-                    Preview::Image(image) => panel.child(img(image.clone()).w_full().h(px(140.))),
-                    Preview::Text(text) => {
-                        panel.child(div().whitespace_normal().child(text.clone()))
+                .filter(|(source, _)| Arc::ptr_eq(source, &bytes)),
+            |card, (_, preview)| {
+                let frame = div()
+                    .rounded_md()
+                    .bg(cx.theme().muted)
+                    .overflow_hidden()
+                    .p_3();
+                card.child(match preview {
+                    Preview::Image(image) => frame.child(img(image.clone()).w_full().h(px(240.))),
+                    Preview::Text(text) if text.is_empty() => {
+                        frame.child(asset_hint("This file is empty.", cx))
                     }
-                };
-            }
-            let uses = div().child(Label::new("Used in").text_xs().text_color(muted));
-            panel = panel.child(match audit.used.get(*path) {
-                Some(locations) => uses.children(locations.iter().cloned().enumerate().map(
-                    |(index, location)| {
-                        Label::new(location)
-                            .id(("asset-use", index))
-                            .text_xs()
-                            .text_color(muted)
-                    },
-                )),
-                None => uses.child(
-                    Label::new("No literal uses found.")
+                    Preview::Text(text) => {
+                        frame.child(div().text_sm().whitespace_normal().child(text.clone()))
+                    }
+                })
+            },
+        )
+        .child(match audit.used.get(path) {
+            Some(locations) => uses.children(locations.iter().cloned().enumerate().map(
+                |(index, location)| {
+                    Label::new(location)
+                        .id(("asset-use", index))
                         .text_xs()
-                        .text_color(muted),
-                ),
-            });
-        }
-        panel = panel.child(
-            div()
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .border_t_1()
-                .border_color(divider)
-                .pt_2()
-                .child(
-                    Label::new("Relative path")
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM),
-                )
-                .child(Input::new(&self.assets.destination).aria_label("Relative path"))
-                .child(
-                    Label::new("Leave blank to add a file using its original name.")
-                        .text_xs()
-                        .text_color(muted),
-                )
-                .when_some(selected, |section, (path, _)| {
-                    let move_path = path.to_owned();
-                    section
-                        .child(
+                        .text_color(muted)
+                },
+            )),
+            None => uses.child(asset_hint("No literal uses found.", cx)),
+        })
+    }
+
+    fn asset_destination(&self, selected: Option<&str>, busy: bool, cx: &Context<Self>) -> Div {
+        asset_card(cx)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .child(asset_heading("Relative path"))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_basis(px(200.))
+                            .flex_grow_1()
+                            .min_w_0()
+                            .child(Input::new(&self.assets.destination).aria_label("Relative path")),
+                    )
+                    .when_some(selected, |row, path| {
+                        let move_path = path.to_owned();
+                        row.child(
                             Button::new("move-asset")
                                 .label("Move to Relative Path")
-                                .compact()
-                                .ghost()
-                                .self_start()
-                                .max_w_full()
+                                .outline()
                                 .disabled(busy)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let dest =
@@ -755,32 +954,54 @@ impl Workspace {
                                     }
                                 })),
                         )
-                        .child(
-                            Label::new("Moving a file does not rewrite LaTeX paths.")
-                                .text_xs()
-                                .text_color(muted),
-                        )
-                }),
-        );
-        if !audit.missing.is_empty() {
-            panel = panel.child(
-                div()
-                    .border_t_1()
-                    .border_color(divider)
-                    .pt_2()
-                    .text_xs()
-                    .text_color(muted)
-                    .child("Paths not found in the bundle (first 100)")
-                    .children(
-                        audit
-                            .missing
-                            .iter()
-                            .cloned()
-                            .map(|message| div().child(message)),
-                    ),
-            );
-        }
-        panel
+                    }),
+            )
+            .child(asset_hint(
+                if selected.is_some() {
+                    "Set a path for Add File or move the selected file. Moving does not update LaTeX source."
+                } else {
+                    "Optional for Add File. Leave blank to use the file’s original name."
+                },
+                cx,
+            ))
+    }
+}
+
+fn asset_card(cx: &Context<Workspace>) -> Div {
+    div()
+        .min_w_0()
+        .rounded_lg()
+        .border_1()
+        .border_color(cx.theme().border)
+}
+
+fn asset_heading(text: impl Into<gpui_kit::SharedString>) -> Div {
+    div()
+        .text_sm()
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(text.into())
+}
+
+fn asset_hint(text: impl Into<gpui_kit::SharedString>, cx: &Context<Workspace>) -> Div {
+    div()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(text.into())
+}
+
+fn asset_format(path: &str) -> String {
+    Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .filter(|extension| !extension.is_empty() && extension.len() <= 12)
+        .map_or_else(|| "File".into(), str::to_ascii_uppercase)
+}
+
+fn asset_size(bytes: usize) -> String {
+    match bytes {
+        0..1024 => format!("{bytes} B"),
+        1024..1_048_576 => format!("{:.1} KiB", bytes as f64 / 1024.),
+        _ => format!("{:.1} MiB", bytes as f64 / 1_048_576.),
     }
 }
 
@@ -789,7 +1010,7 @@ mod tests {
     use super::*;
 
     #[gpui::test]
-    fn sidebar_row_menus_act_on_the_clicked_item(app: &mut gpui::TestAppContext) {
+    fn management_row_menus_act_on_the_clicked_item(app: &mut gpui::TestAppContext) {
         use gpui::{Modifiers, MouseButton, VisualTestContext, WindowOptions};
         use gpui_kit::component::WindowExt as _;
 

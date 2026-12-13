@@ -1,11 +1,11 @@
 use gpui_kit::{
-    App, Context, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    Pixels, Styled as _,
+    App, Context, Div, DragMoveEvent, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, Pixels, Styled as _, Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, Placement, Selectable as _, TitleBar,
+        ActiveTheme as _, Disableable as _, Icon, Placement, Selectable as _, Sizable as _,
+        TitleBar,
         button::{Button, ButtonVariants as _},
-        label::Label,
         sidebar::SidebarToggleButton,
     },
     div,
@@ -13,46 +13,49 @@ use gpui_kit::{
     px, transparent_black,
 };
 
-use super::{Workspace, launcher::project_title, menus, project_menu};
+use super::{
+    EditTarget, Workspace, assets::AssetDrag, launcher::project_title, menus, project_menu,
+    references::ReferenceDrag,
+};
 
 pub(super) const COMPACT_SIDEBAR_WIDTH: Pixels = px(88.);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum SidebarPanel {
-    Outline,
-    Settings,
-    Packages,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WorkspacePage {
+    Editor,
     References,
     Assets,
+    Settings,
+    Packages,
 }
 
-const RAIL_BUTTONS: [(SidebarPanel, &str, &str, IconName); 5] = [
+const DESTINATIONS: [(WorkspacePage, &str, &str, IconName); 5] = [
     (
-        SidebarPanel::Outline,
-        "outline-tab",
-        "Outline",
-        IconName::ListTree,
+        WorkspacePage::Editor,
+        "editor-tab",
+        "Editor",
+        IconName::FileText,
     ),
     (
-        SidebarPanel::References,
+        WorkspacePage::References,
         "references-tab",
         "References",
         IconName::BookOpen,
     ),
     (
-        SidebarPanel::Assets,
+        WorkspacePage::Assets,
         "assets-tab",
         "Assets",
         IconName::Folder,
     ),
     (
-        SidebarPanel::Settings,
+        WorkspacePage::Settings,
         "settings-tab",
         "Document Settings",
         IconName::Settings2,
     ),
     (
-        SidebarPanel::Packages,
+        WorkspacePage::Packages,
         "packages-tab",
         "Packages",
         IconName::Package,
@@ -68,22 +71,6 @@ pub(super) fn sidebar_background(cx: &App) -> Hsla {
     } else {
         theme.sidebar
     }
-}
-
-fn sidebar_heading(panel: SidebarPanel, cx: &App) -> Div {
-    let title = match panel {
-        SidebarPanel::Outline => "Outline",
-        SidebarPanel::References => "References",
-        SidebarPanel::Assets => "Assets",
-        SidebarPanel::Settings => "Document Settings",
-        SidebarPanel::Packages => "Packages",
-    };
-    div().flex_shrink_0().px_3().pt_2().pb_1().child(
-        Label::new(title)
-            .text_sm()
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(cx.theme().muted_foreground),
-    )
 }
 
 impl Workspace {
@@ -108,7 +95,7 @@ impl Workspace {
             &self.history.document().title,
             self.projects.path.as_deref(),
         );
-        let busy = self.projects.file_action_pending();
+        let busy = self.projects.file_action_pending() || self.trust_pending;
         let workspace = cx.weak_entity();
         let context_workspace = workspace.clone();
         let title_control = menus::menu_button(
@@ -118,8 +105,10 @@ impl Workspace {
                 .when(compact, |button| button.icon(IconName::Ellipsis))
                 .when(!compact, |button| {
                     button
+                        .w_full()
                         .min_w_0()
-                        .max_w_full()
+                        .h(px(36.))
+                        .px_2()
                         .label(title.to_owned())
                         .font_weight(FontWeight::SEMIBOLD)
                         .dropdown_caret(true)
@@ -130,16 +119,26 @@ impl Workspace {
                 } else {
                     title.to_owned()
                 })
-                .disabled(busy || self.trust_pending),
+                .disabled(busy),
             move |_, cx| project_menu(&workspace, cx),
         );
         let project_control = menus::context_menu(
             div()
                 .id("project-title-context")
                 .min_w_0()
+                .when(!compact, |project| project.flex_1())
                 .child(title_control),
             move |_, cx| project_menu(&context_workspace, cx),
         );
+        let search = Button::new("search-outline")
+            .debug_selector(|| "search-outline".into())
+            .ghost()
+            .icon(IconName::Search)
+            .text_color(cx.theme().muted_foreground)
+            .accessibility_label("Find a section")
+            .tooltip("Find a section")
+            .disabled(busy)
+            .on_click(cx.listener(|view, _, window, cx| view.open_outline_search(window, cx)));
         if compact {
             div()
                 .flex()
@@ -148,62 +147,113 @@ impl Workspace {
                 .gap_1()
                 .child(self.sidebar_toggle(cx))
                 .child(project_control)
+                .child(search)
         } else {
-            div().min_w_0().px_2().pt_2().child(project_control)
+            div()
+                .flex()
+                .items_center()
+                .min_w_0()
+                .gap_2()
+                .px_3()
+                .pt_2()
+                .child(project_control)
+                .child(search)
+        }
+    }
+
+    fn navigate_page(&mut self, page: WorkspacePage, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_page == page {
+            return;
+        }
+        self.active_page = page;
+        window.blur(cx);
+        match page {
+            WorkspacePage::Editor => self.focus_editor_target(window, cx),
+            WorkspacePage::Packages => self.ensure_package_scan(cx),
+            WorkspacePage::References => {
+                self.sync_references();
+                self.focus_reference_link(window, cx);
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn reveal_source_for_drop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.projects.edits_blocked()
+            && (self.active_page != WorkspacePage::Editor || self.target != EditTarget::Body)
+        {
+            self.active_page = WorkspacePage::Editor;
+            self.set_target(EditTarget::Body, false, window, cx);
         }
     }
 
     fn sidebar_navigation(&self, compact: bool, cx: &mut Context<Self>) -> Div {
-        let imported = self.history.document().imported_latex().is_some();
-        let nav = div()
+        div()
             .debug_selector(|| "sidebar-rail".into())
             .flex()
-            .gap_1();
-        let nav = if compact {
-            nav.flex_col().items_center()
-        } else {
-            nav.justify_between().px_3()
-        };
-        nav.children(
-            RAIL_BUTTONS
-                .into_iter()
-                .filter(|(panel, ..)| !imported || *panel != SidebarPanel::Settings)
-                .map(|(panel, id, label, icon)| {
-                    let selected = self.sidebar_open && self.sidebar_panel == panel;
+            .flex_col()
+            .gap_0p5()
+            .flex_shrink_0()
+            .when(compact, |nav| nav.items_center())
+            .when(!compact, |nav| nav.px_2())
+            .children(DESTINATIONS.map(|(page, id, label, icon)| {
+                let selected = self.active_page == page;
+                let color = if selected {
+                    cx.theme().foreground
+                } else {
+                    cx.theme().sidebar_foreground
+                };
+                let button =
                     Button::new(id)
                         .debug_selector(move || id.into())
                         .ghost()
                         .rounded(cx.theme().radius)
-                        .icon(icon)
                         .accessibility_label(label)
-                        .tooltip(label)
-                        .tooltip_placement(if compact {
-                            Placement::Right
-                        } else {
-                            Placement::Bottom
+                        .when(compact, |button| {
+                            button
+                                .icon(icon)
+                                .tooltip(label)
+                                .tooltip_placement(Placement::Right)
                         })
-                        .text_color(if selected {
-                            cx.theme().foreground
-                        } else {
-                            cx.theme().muted_foreground
+                        .when(!compact, |button| {
+                            button.w_full().h(px(34.)).px_3().child(
+                                div()
+                                    .flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_left()
+                                    .child(Icon::new(icon).small().flex_shrink_0())
+                                    .child(div().truncate().child(label)),
+                            )
                         })
+                        .text_color(color)
                         .selected(selected)
-                        .when(selected, |button| button.bg(cx.theme().list_active))
                         .toggled(selected)
+                        .when(selected, |button| button.bg(cx.theme().list_active))
                         .on_click(cx.listener(move |view, _, window, cx| {
-                            view.sidebar_open = !view.sidebar_open || view.sidebar_panel != panel;
-                            view.sidebar_panel = panel;
-                            if view.sidebar_open && panel == SidebarPanel::Packages {
-                                view.ensure_package_scan(cx);
-                            }
-                            if view.sidebar_open && panel == SidebarPanel::References {
-                                view.sync_references();
-                                view.focus_reference_link(window, cx);
-                            }
-                            cx.notify();
-                        }))
-                }),
-        )
+                            view.navigate_page(page, window, cx)
+                        }));
+                div()
+                    .when(!compact, |row| row.w_full())
+                    .when(page == WorkspacePage::Editor, |row| {
+                        row.on_drag_move(cx.listener(
+                            |view, _: &DragMoveEvent<ReferenceDrag>, window, cx| {
+                                view.reveal_source_for_drop(window, cx);
+                            },
+                        ))
+                        .on_drag_move(cx.listener(
+                            |view, event: &DragMoveEvent<AssetDrag>, window, cx| {
+                                if view.has_asset_drag(event.drag(cx)) {
+                                    view.reveal_source_for_drop(window, cx);
+                                }
+                            },
+                        ))
+                    })
+                    .child(button)
+            }))
     }
 
     pub(super) fn sidebar(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -238,62 +288,67 @@ impl Workspace {
             side.w_full()
                 .child(bar.child(self.sidebar_toggle(cx)))
                 .child(self.project_controls(false, cx))
-                .child(div().mt_2().child(self.sidebar_navigation(false, cx)))
-                .child(
-                    div()
-                        .mx_3()
-                        .mt_2()
-                        .border_t_1()
-                        .border_color(cx.theme().sidebar_border),
-                )
-                .child(sidebar_heading(self.sidebar_panel, cx))
-                .child(self.sidebar_panel_body(cx))
+                .child(div().mt_3().child(self.sidebar_navigation(false, cx)))
+                .child(self.sidebar_outline(cx))
         }
     }
 
-    fn sidebar_panel_body(&self, cx: &mut Context<Self>) -> Div {
-        let body = div().flex().flex_col().flex_1().min_h_0();
-        match self.sidebar_panel {
-            SidebarPanel::Outline => {
-                let document = self.history.document();
-                if document
-                    .imported_latex()
-                    .is_some_and(|bundle| bundle.footer().is_none())
-                {
-                    body.child(div().px_3().py_2().flex().flex_col().gap_1()
-                        .child(Label::new("Imported LaTeX project").text_sm().font_weight(FontWeight::MEDIUM))
-                        .child(Label::new("Edit the entry file directly. Its bundled files are in Assets and its bibliography is in References.")
-                            .text_sm().text_color(cx.theme().muted_foreground)))
-                } else {
-                    body.child(self.sections.render(
-                        document,
-                        self.selected_section(),
-                        self.projects.edits_blocked(),
-                        cx,
-                    ))
-                }
-            }
-            SidebarPanel::Settings => body.child(self.document_settings(cx)),
-            SidebarPanel::Packages => body.child(self.packages_panel(cx)),
-            SidebarPanel::References => body.child(self.reference_manager(cx)),
-            SidebarPanel::Assets => body.child(self.assets_panel(cx)),
+    fn sidebar_outline(&self, cx: &mut Context<Self>) -> Div {
+        let document = self.history.document();
+        let outline = div()
+            .debug_selector(|| "sidebar-outline".into())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .mt_5()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px_4()
+                    .pb_2()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Outline"),
+            );
+        if let Some(bundle) = document
+            .imported_latex()
+            .filter(|bundle| bundle.footer().is_none())
+        {
+            outline.child(
+                div().px_2().child(
+                    Button::new("imported-source")
+                        .ghost()
+                        .icon(IconName::FileText)
+                        .label(bundle.main().to_owned())
+                        .max_w_full()
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.jump_to_section(None, window, cx)
+                        })),
+                ),
+            )
+        } else {
+            outline.child(self.sections.render(
+                document,
+                self.selected_section(),
+                self.projects.edits_blocked(),
+                cx,
+            ))
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
+    use super::DESTINATIONS;
     use crate::app_assets::AppAssets;
     use gpui::{AssetSource as _, SvgRenderer};
-
-    use super::RAIL_BUTTONS;
+    use std::sync::Arc;
 
     #[test]
     fn sidebar_icons_render_from_application_assets() {
         let renderer = SvgRenderer::new(Arc::new(AppAssets));
-        for (_, _, _, icon) in RAIL_BUTTONS {
+        for (_, _, _, icon) in DESTINATIONS {
             let path = icon.path();
             let svg = AppAssets.load(&path).unwrap().unwrap();
             let image = renderer.render_single_frame(&svg, 1.).unwrap();

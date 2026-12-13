@@ -17,7 +17,8 @@ use gpui_kit::{
     Subscription, UniformListScrollHandle, WeakEntity, Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, WindowExt as _,
+        ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, Size,
+        WindowExt as _,
         button::{Button, ButtonVariants as _},
         dialog::DialogEntrance,
         input::{Editor, EditorState, Input, InputEvent, InputState},
@@ -43,6 +44,9 @@ use super::{
     menus::{Menu, context_menu, menu_button},
     reference_forms::{open_doi_reference, open_manual_reference},
 };
+
+const DRAG_GUIDANCE: &str =
+    "While dragging, hover over Editor in the sidebar, then drop in your text.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scope {
@@ -507,7 +511,13 @@ impl Workspace {
                     .link
                     .update(cx, |input, cx| input.set_value("", window, cx));
                 state.scroll.scroll_to_item(0, ScrollStrategy::Top);
-                state.status = Some(message.into());
+                // Keep the lookup result, but use this pane's citation instructions.
+                let summary = message
+                    .split_inclusive(". ")
+                    .next()
+                    .unwrap_or(message)
+                    .trim_end();
+                state.status = Some(format!("{summary} {DRAG_GUIDANCE}"));
                 Ok(())
             },
             window,
@@ -526,7 +536,9 @@ impl Workspace {
         let workspace = cx.entity().downgrade();
         div()
             .flex()
-            .gap_1()
+            .flex_1()
+            .min_w(px(256.))
+            .gap_2()
             .items_center()
             .child(
                 div()
@@ -535,6 +547,7 @@ impl Workspace {
                     .debug_selector(|| "reference-link".into())
                     .child(
                         Input::new(&self.references.link)
+                            .with_size(Size::Medium)
                             .readonly(busy)
                             .cleanable(true)
                             .aria_label("Paste a link or DOI to save in the library")
@@ -553,8 +566,9 @@ impl Workspace {
             .child(
                 Button::new("paste-reference-link")
                     .debug_selector(|| "paste-reference-link".into())
-                    .compact()
+                    .with_size(Size::Medium)
                     .primary()
+                    .icon(IconName::Clipboard)
                     .label("Paste")
                     .disabled(busy)
                     .tooltip("Look up the clipboard link and save it to the Library")
@@ -836,9 +850,7 @@ impl Workspace {
         let target = state.target(scope);
         let catalog = state.catalog(&target);
         let imported = self.history.document().imported_latex().is_some();
-        let has_entries = catalog.as_ref().is_ok_and(|catalog| {
-            catalog.is_some_and(|c| c.entries.as_ref().is_ok_and(|e| !e.is_empty()))
-        });
+
         let editable = !state.busy
             && !self.projects.edits_blocked()
             && catalog.is_ok()
@@ -847,109 +859,146 @@ impl Workspace {
                 .ok()
                 .and_then(|file| *file)
                 .is_none_or(|file| file.entries.is_ok());
+        let scopes = div()
+            .flex()
+            .gap_1()
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(cx.theme().border)
+            .p(px(2.))
+            .children(
+                [
+                    (
+                        Scope::Document,
+                        "reference-document",
+                        "Document",
+                        IconName::FileText,
+                    ),
+                    (
+                        Scope::Library,
+                        "reference-library",
+                        "Library",
+                        IconName::BookOpen,
+                    ),
+                ]
+                .map(|(item, id, label, icon)| {
+                    Button::new(id)
+                        .debug_selector(move || id.into())
+                        .ghost()
+                        .selected(item == scope)
+                        .toggled(item == scope)
+                        .when(item == scope && !state.busy, |button| {
+                            button.bg(cx.theme().list_active)
+                        })
+                        .icon(icon)
+                        .label(label)
+                        .disabled(state.busy)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.select_reference_scope(item, window, cx)
+                        }))
+                }),
+            );
         let panel = div()
             .debug_selector(|| "reference-manager".into())
-            .size_full()
+            .flex_1()
+            .w_full()
+            .min_w_0()
             .min_h_0()
             .flex()
             .flex_col()
-            .gap_2()
-            .p_2()
+            .gap_4()
             .child(
                 div()
-                    .flex_shrink_0()
                     .flex()
+                    .flex_shrink_0()
                     .flex_col()
-                    .gap_1()
-                    .child(note("Add to Library", cx).font_weight(FontWeight::MEDIUM))
-                    .child(self.link_action(cx)),
+                    .gap_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().muted.alpha(0.35))
+                    .p_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(reference_icon(IconName::Link, cx))
+                                    .child(
+                                        div()
+                                            .child(reference_heading("Add to Library"))
+                                            .child(note("Save metadata from a link or DOI.", cx)),
+                                    ),
+                            )
+                            .child(self.link_action(cx)),
+                    )
+                    .when_some(state.status.as_ref(), |card, status| {
+                        card.child(note(status.clone(), cx).whitespace_normal())
+                    }),
             )
             .child(
                 div()
-                    .flex_shrink_0()
                     .flex()
-                    .gap_1()
-                    .rounded(cx.theme().radius)
-                    .border_1()
-                    .border_color(cx.theme().sidebar_border)
-                    .p(px(2.))
-                    .children(
-                        [
-                            (Scope::Document, "reference-document", "Document"),
-                            (Scope::Library, "reference-library", "Library"),
-                        ]
-                        .map(|(item, id, label)| {
-                            Button::new(id)
-                                .debug_selector(move || id.into())
-                                .flex_1()
-                                .px_1p5()
-                                .min_w_0()
-                                .ghost()
-                                .selected(item == scope)
-                                .toggled(item == scope)
-                                .when(item == scope && !state.busy, |button| {
-                                    button.bg(cx.theme().list_active)
-                                })
-                                .label(label)
-                                .disabled(state.busy)
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.select_reference_scope(item, window, cx)
-                                }))
-                        }),
-                    ),
-            )
-            .when(scope == Scope::Document && state.files.len() > 1, |panel| {
-                panel.child(self.reference_files(cx))
-            })
-            .when(has_entries, |panel| {
-                panel.child(
-                    Input::new(&state.search)
-                        .flex_shrink_0()
-                        .cleanable(true)
-                        .aria_label("Search references"),
-                )
-            })
-            .child(self.reference_actions(target.clone(), editable, cx))
-            .when_some(state.status.as_ref(), |panel, status| {
-                panel.child(note(status.clone(), cx))
+                    .flex_shrink_0()
+                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(scopes)
+                    .child(self.reference_actions(target.clone(), editable, cx)),
+            );
+        let bibliography =
+            (scope == Scope::Document && (!imported || state.files.len() > 1)).then(|| {
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .when(state.files.len() > 1, |row| {
+                        row.child(self.reference_files(cx))
+                    })
+                    .when(!imported, |row| row.child(self.bibliography_style_menu(cx)))
             });
-        let empty_state = || {
-            let (title, help) = match scope {
-                Scope::Library => (
-                    "Your library is empty",
-                    "Paste a link or DOI above, or import a .bib file. Drag a saved reference into the editor to cite it.",
-                ),
-                Scope::Document if imported && state.files.is_empty() => (
-                    "No bundled bibliography",
-                    "Import a .bib file and configure it in your LaTeX source before dragging in a new Library reference.",
-                ),
-                Scope::Document => (
-                    "No references here yet",
-                    "Drag a reference from Library into the editor to cite it, or import a .bib file into this document.",
-                ),
-            };
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .border_t_1()
-                .border_color(cx.theme().sidebar_border)
-                .pt_2()
-                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title))
-                .child(note(help, cx))
-        };
-        let panel = match catalog {
-            Ok(None) => panel.child(empty_state()),
-            Ok(Some(catalog)) => match &catalog.entries {
-                Ok(entries) if entries.is_empty() => panel.child(empty_state()),
-                Ok(_) => panel.child(self.reference_list(target, catalog, editable, cx)),
-                Err(error) => panel.child(note(error.clone(), cx)),
-            },
-            Err(error) => panel.when(!state.busy, |panel| panel.child(note(error, cx))),
-        };
-        panel.when(scope == Scope::Document && !imported, |panel| {
-            panel.child(self.bibliography_style_menu(cx))
-        })
+        match catalog {
+            Ok(Some(catalog)) if catalog.entries.as_ref().is_ok_and(|e| !e.is_empty()) => {
+                panel.child(self.reference_list(target, catalog, editable, bibliography, cx))
+            }
+            _ => {
+                let (title, help, icon) = match catalog {
+                    Err(_) if state.busy => return panel.children(bibliography),
+                    Err(error) => ("Bibliography unavailable", error, IconName::FileText),
+                    Ok(Some(catalog)) if let Err(error) = &catalog.entries => {
+                        ("Couldn’t read this bibliography", error.clone(), IconName::FileText)
+                    }
+                    _ => match scope {
+                        Scope::Library => (
+                            "Your library is empty",
+                            "Paste a link or DOI above, or use Manual or Import .bib to add a reference.".into(),
+                            IconName::BookOpen,
+                        ),
+                        Scope::Document if imported && state.files.is_empty() => (
+                            "No bundled bibliography",
+                            "Import a .bib file and configure it in your LaTeX source before adding citations from Library.".into(),
+                            IconName::FileText,
+                        ),
+                        Scope::Document => (
+                            "No references in this bibliography",
+                            "Import a .bib file, or drag a Library reference over Editor in the sidebar before dropping it in your text.".into(),
+                            IconName::FileText,
+                        ),
+                    },
+                };
+                panel
+                    .children(bibliography)
+                    .child(reference_notice(icon, title, help, cx))
+            }
+        }
     }
 
     fn reference_actions(&self, target: Target, editable: bool, cx: &mut Context<Self>) -> Div {
@@ -972,8 +1021,8 @@ impl Workspace {
             .child(
                 Button::new("add-reference")
                     .debug_selector(|| "add-reference".into())
-                    .px_1p5()
-                    .ghost()
+                    .outline()
+                    .icon(IconName::Plus)
                     .label("Manual…")
                     .tooltip("Add a reference from BibTeX")
                     .disabled(!editable)
@@ -987,9 +1036,9 @@ impl Workspace {
             .child(
                 Button::new("import-bibtex")
                     .debug_selector(|| "import-bibtex".into())
-                    .px_1p5()
-                    .ghost()
-                    .label("Import…")
+                    .outline()
+                    .icon(IconName::FileInput)
+                    .label("Import .bib…")
                     .tooltip("Import a .bib file into this collection")
                     .disabled(!editable)
                     .on_click(cx.listener(move |view, _, window, cx| {
@@ -998,7 +1047,7 @@ impl Workspace {
             )
             .child(menu_button(
                 Button::new("reference-actions")
-                    .small()
+                    .debug_selector(|| "reference-actions".into())
                     .ghost()
                     .icon(IconName::Ellipsis)
                     .tooltip("More reference actions")
@@ -1065,9 +1114,9 @@ impl Workspace {
         let files = self.references.files.keys().cloned().collect::<Vec<_>>();
         let weak = cx.entity().downgrade();
         Button::new("bibliography-file")
-            .w_full()
+            .debug_selector(|| "bibliography-file".into())
             .min_w_0()
-            .compact()
+            .max_w(px(176.))
             .outline()
             .dropdown_caret(true)
             .label(current.clone())
@@ -1113,9 +1162,6 @@ impl Workspace {
         let weak = cx.entity().downgrade();
         Button::new("citation-style")
             .debug_selector(|| "citation-style".into())
-            .w_full()
-            .min_w_0()
-            .compact()
             .outline()
             .label(format!("Style: {label}"))
             .dropdown_caret(true)
@@ -1139,6 +1185,7 @@ impl Workspace {
         target: Target,
         catalog: &Rc<Catalog>,
         editable: bool,
+        bibliography: Option<Div>,
         cx: &Context<Self>,
     ) -> Div {
         let entries = catalog.entries.as_deref().unwrap_or_default();
@@ -1186,69 +1233,95 @@ impl Workspace {
             matches[..=index].rotate_right(1);
         }
         let weak = cx.entity().downgrade();
-        let list = div().flex().flex_col().flex_1().min_h_0().gap_1().child(
-            div()
-                .flex_shrink_0()
-                .flex()
-                .flex_wrap()
-                .justify_between()
-                .items_center()
-                .gap_1()
-                .border_t_1()
-                .border_color(cx.theme().sidebar_border)
-                .pt_1()
-                .child(
-                    note(
-                        if matches.len() == entries.len() {
-                            match entries.len() {
-                                1 => "1 reference".into(),
-                                count => format!("{count} references"),
-                            }
-                        } else {
-                            format!("{} of {}", matches.len(), entries.len())
-                        },
-                        cx,
-                    )
-                    .flex_shrink_0(),
-                )
-                .child(
-                    Button::new("reference-type-filter")
-                        .compact()
-                        .min_w_0()
-                        .max_w(px(144.))
-                        .outline()
-                        .dropdown_caret(true)
-                        .label(kind.as_deref().unwrap_or("All types").to_owned())
-                        .when_some(kind.clone(), |button, kind| button.tooltip(kind))
-                        .dropdown_menu(move |menu, _, _| {
-                            std::iter::once(None)
-                                .chain(kinds.iter().cloned().map(Some))
-                                .fold(menu, |menu, item| {
-                                    let weak = weak.clone();
-                                    menu.item(
-                                        PopupMenuItem::new(
-                                            item.as_deref().unwrap_or("All types").to_owned(),
-                                        )
-                                        .checked(item == kind)
-                                        .on_click(
-                                            move |_, _, cx| {
-                                                let _ = weak.update(cx, |view, cx| {
-                                                    view.references.kind = item.clone();
-                                                    view.references
-                                                        .scroll
-                                                        .scroll_to_item(0, ScrollStrategy::Top);
-                                                    cx.notify();
-                                                });
-                                            },
-                                        ),
+        let type_filter = Button::new("reference-type-filter")
+            .debug_selector(|| "reference-type-filter".into())
+            .min_w_0()
+            .max_w(px(144.))
+            .outline()
+            .dropdown_caret(true)
+            .label(kind.as_deref().unwrap_or("All types").to_owned())
+            .when_some(kind.clone(), |button, kind| button.tooltip(kind))
+            .dropdown_menu(move |menu, _, _| {
+                std::iter::once(None)
+                    .chain(kinds.iter().cloned().map(Some))
+                    .fold(menu, |menu, item| {
+                        let weak = weak.clone();
+                        menu.item(
+                            PopupMenuItem::new(item.as_deref().unwrap_or("All types").to_owned())
+                                .checked(item == kind)
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak.update(cx, |view, cx| {
+                                        view.references.kind = item.clone();
+                                        view.references
+                                            .scroll
+                                            .scroll_to_item(0, ScrollStrategy::Top);
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                    })
+            });
+        let count = if matches.len() == entries.len() {
+            match entries.len() {
+                1 => "1 reference".into(),
+                count => format!("{count} references"),
+            }
+        } else {
+            format!("{} of {} references", matches.len(), entries.len())
+        };
+        let list = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .debug_selector(|| "reference-search".into())
+                            .flex_1()
+                            .min_w(px(176.))
+                            .child(
+                                Input::new(&self.references.search)
+                                    .with_size(Size::Medium)
+                                    .prefix(
+                                        Icon::new(IconName::Search)
+                                            .small()
+                                            .text_color(cx.theme().muted_foreground),
                                     )
-                                })
-                        }),
-                ),
-        );
+                                    .cleanable(true)
+                                    .aria_label("Search references"),
+                            ),
+                    )
+                    .child(type_filter)
+                    .children(bibliography),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_x_3()
+                    .gap_y_1()
+                    .child(note(count, cx).font_weight(FontWeight::MEDIUM))
+                    .when(editable && !matches.is_empty(), |row| {
+                        row.child(note(DRAG_GUIDANCE, cx))
+                    }),
+            );
         if matches.is_empty() {
-            return list.child(note(
-                "No matches. Try another search or choose All types.",
+            return list.child(reference_notice(
+                IconName::Search,
+                "No matching references",
+                "Try another search or choose All types.",
                 cx,
             ));
         }
@@ -1259,6 +1332,8 @@ impl Workspace {
                 .flex_1()
                 .min_h_0()
                 .overflow_hidden()
+                .border_t_1()
+                .border_color(cx.theme().border)
                 .child(
                     uniform_list("reference-results", matches.len(), move |range, _, cx| {
                         let entries = catalog.entries.as_deref().unwrap_or_default();
@@ -1299,17 +1374,19 @@ fn reference_row(
     } else {
         &entry.title
     };
-    let byline = [&entry.publication, &entry.year, &entry.author]
+    let byline = [&entry.author, &entry.publication, &entry.year]
         .into_iter()
         .filter(|field| !field.is_empty())
         .map(String::as_str)
         .collect::<Vec<_>>()
         .join(" · ");
-    let byline = if byline.is_empty() {
-        entry.key.clone()
-    } else {
-        byline
+    let kind = entry.kind.to_ascii_lowercase();
+    let icon = match kind.as_str() {
+        "book" | "inbook" | "incollection" => IconName::BookOpen,
+        "online" => IconName::Link,
+        _ => IconName::FileText,
     };
+    let draggable = editable && valid_citation_key(&entry.key);
     let entry_target = EntryTarget {
         bibliography: target.clone(),
         source: catalog.source.clone(),
@@ -1326,7 +1403,7 @@ fn reference_row(
         .size_full()
         .flex()
         .items_center()
-        .when(editable && valid_citation_key(&entry.key), |row| {
+        .when(draggable, |row| {
             let title = title.clone();
             row.cursor_grab().on_drag(
                 ReferenceDrag {
@@ -1351,27 +1428,64 @@ fn reference_row(
                 .min_w_0()
                 .ghost()
                 .disabled(!editable)
-                .accessibility_label(format!("Edit reference {}", entry.key))
-                .tooltip(format!("{} · Drag into the editor to cite", entry.key))
+                .accessibility_label(format!("Edit reference {title}"))
+                .tooltip(if draggable {
+                    format!("{title}\n{DRAG_GUIDANCE}")
+                } else {
+                    title.clone()
+                })
                 .child(
                     div()
-                        .w_full()
+                        .flex()
+                        .flex_1()
                         .min_w_0()
+                        .items_center()
+                        .gap_3()
                         .text_left()
-                        .child(div().text_sm().truncate().child(title.clone()))
+                        .child(reference_icon(icon, cx))
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .truncate()
-                                .child(byline),
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    reference_heading(title.clone())
+                                        .whitespace_normal()
+                                        .line_clamp(2)
+                                        .text_ellipsis(),
+                                )
+                                .when(!byline.is_empty(), |body| {
+                                    body.child(note(byline, cx).truncate())
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            note(kind, cx)
+                                                .flex_shrink_0()
+                                                .max_w(px(112.))
+                                                .truncate()
+                                                .rounded_sm()
+                                                .bg(cx.theme().muted)
+                                                .px_1p5(),
+                                        )
+                                        .when(!entry.title.is_empty(), |metadata| {
+                                            metadata.child(
+                                                note(entry.key.clone(), cx).min_w_0().truncate(),
+                                            )
+                                        }),
+                                ),
                         ),
                 )
                 .on_click(move |_, window, cx| edit_target.edit(&edit_view, window, cx)),
         )
         .child(menu_button(
             Button::new(("reference-entry-actions", index))
-                .small()
+                .debug_selector(move || format!("reference-entry-actions-{index}"))
                 .flex_shrink_0()
                 .ghost()
                 .icon(IconName::Ellipsis)
@@ -1380,7 +1494,10 @@ fn reference_row(
             move |_, _| actions_target.menu(&actions_view, editable),
         ));
     div()
-        .h(px(42.))
+        .h(px(92.))
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .py_1()
         .pr_2()
         .child(context_menu(row, move |_, _| {
             entry_target.menu(&context_view, editable)
@@ -1586,6 +1703,50 @@ fn open_entry_dialog(entry: EntryTarget, window: &mut Window, cx: &mut Context<W
             .title(title.clone())
             .child(dialog.clone())
     });
+}
+
+fn reference_heading(text: impl Into<gpui_kit::SharedString>) -> Div {
+    div()
+        .text_sm()
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(text.into())
+}
+
+fn reference_icon(icon: IconName, cx: &App) -> Div {
+    div()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .size(px(36.))
+        .rounded_md()
+        .bg(cx.theme().muted)
+        .child(Icon::new(icon).text_color(cx.theme().muted_foreground))
+}
+
+fn reference_notice(
+    icon: IconName,
+    title: &'static str,
+    help: impl Into<gpui_kit::SharedString>,
+    cx: &App,
+) -> Div {
+    div()
+        .flex()
+        .items_start()
+        .gap_3()
+        .border_t_1()
+        .border_color(cx.theme().border)
+        .py_4()
+        .child(reference_icon(icon, cx))
+        .child(
+            div()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(reference_heading(title))
+                .child(note(help, cx).whitespace_normal()),
+        )
 }
 
 fn note(text: impl Into<gpui_kit::SharedString>, cx: &gpui_kit::App) -> Div {
