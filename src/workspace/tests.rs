@@ -2492,6 +2492,111 @@ fn library_import_attaches_a_document_copy_and_inserts_a_citation(app: &mut Test
 }
 
 #[gpui::test]
+fn paste_saved_link_and_drag_attaches_and_cites_at_the_drop_point(app: &mut TestAppContext) {
+    use crate::{latex_project::MANAGED_BIBTEX, reference_library};
+
+    let data = tempfile::tempdir().unwrap();
+    let source = "@online{story, title={A local story}, url={https://example.com/story}}";
+    reference_library::replace(data.path(), "", source).unwrap();
+    let (workspace, mut cx) = open_workspace(app, px(1200.), data.path());
+    let before = "First line.\nUne source é appears here.\nLast line.";
+    let offset = before.find(" appears").unwrap();
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            let mut document = Document::new();
+            document.replace_section_source(None, before.into());
+            view.replace_document(document, window, cx);
+            assert_eq!(view.source_editor().read(cx).cursor(), 0);
+        });
+    });
+    let tab = bounds(&mut cx, "references-tab");
+    cx.simulate_click(tab.center(), Modifiers::default());
+    app.write_to_clipboard(gpui::ClipboardItem::new_string(
+        "https://example.com/story?utm_source=newsletter#heading".into(),
+    ));
+    bounds(&mut cx, "reference-link");
+    cx.simulate_keystrokes(&primary_key("v"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while cx.debug_bounds("reference-entry-0").is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "pasting the saved URL did not reveal the library row"
+        );
+        thread::sleep(Duration::from_millis(10));
+        cx.run_until_parked();
+    }
+    let drop = cx.update(|_, cx| {
+        workspace
+            .read(cx)
+            .source_editor()
+            .read(cx)
+            .range_to_bounds(&(offset..offset))
+            .unwrap()
+            .center()
+    });
+    start_section_drag(&mut cx, "reference-entry-0");
+    cx.simulate_mouse_move(drop, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(drop, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    let expected = before.replace(" appears", r"\cite{story} appears");
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            assert_eq!(
+                view.history.document().section_source(None).as_deref(),
+                Some(expected.as_str())
+            );
+            let bundle = view.history.document().latex_project.as_ref().unwrap();
+            assert_eq!(bundle.bibtex_file(MANAGED_BIBTEX), Some(source.as_bytes()));
+            view.history_step(false, window, cx);
+            assert_eq!(
+                view.history.document().section_source(None).as_deref(),
+                Some(before)
+            );
+            assert!(view.history.document().latex_project.is_none());
+            view.history_step(true, window, cx);
+            assert_eq!(
+                view.history.document().section_source(None).as_deref(),
+                Some(expected.as_str())
+            );
+            assert!(view.history.document().latex_project.is_some());
+        })
+    });
+    let source_area = bounds(&mut cx, "section-source");
+    let line_end = before.find('\n').unwrap();
+    let y = cx.update(|_, cx| {
+        workspace
+            .read(cx)
+            .source_editor()
+            .read(cx)
+            .range_to_bounds(&(line_end..line_end))
+            .unwrap()
+            .center()
+            .y
+    });
+    let whitespace = point(source_area.right() - px(18.), y);
+    start_section_drag(&mut cx, "reference-entry-0");
+    cx.simulate_mouse_move(whitespace, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(whitespace, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let document = workspace.read(cx).history.document();
+        assert_eq!(
+            document.section_source(None).unwrap(),
+            expected.replace("First line.", r"First line.\cite{story}")
+        );
+        assert_eq!(
+            document
+                .latex_project
+                .as_ref()
+                .unwrap()
+                .bibtex_file(MANAGED_BIBTEX),
+            Some(source.as_bytes())
+        );
+    });
+    assert_eq!(reference_library::load(data.path()).unwrap(), source);
+}
+
+#[gpui::test]
 fn imported_outline_selects_and_edits_nested_source(app: &mut TestAppContext) {
     let input = tempfile::tempdir().unwrap();
     std::fs::write(

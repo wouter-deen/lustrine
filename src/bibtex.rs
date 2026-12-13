@@ -7,7 +7,9 @@ pub(crate) struct Entry {
     pub(crate) title: String,
     pub(crate) author: String,
     pub(crate) year: String,
+    pub(crate) publication: String,
     pub(crate) doi: String,
+    pub(crate) url: String,
     pub(crate) range: Range<usize>,
 }
 
@@ -80,7 +82,8 @@ impl<'a> Parser<'a> {
         if key.is_empty() {
             return Err(self.error(format!("expected a citation key in @{kind}")));
         }
-        let (mut title, mut author, mut year, mut doi) = (None, None, None, None);
+        let (mut title, mut author, mut year, mut doi, mut url) = (None, None, None, None, None);
+        let (mut container, mut publisher) = (None, None);
         loop {
             self.skip_trivia();
             if self.take(close) {
@@ -102,6 +105,18 @@ impl<'a> Parser<'a> {
                 &mut year
             } else if field.eq_ignore_ascii_case("doi") {
                 &mut doi
+            } else if field.eq_ignore_ascii_case("url") {
+                &mut url
+            } else if ["journal", "journaltitle", "booktitle"]
+                .iter()
+                .any(|name| field.eq_ignore_ascii_case(name))
+            {
+                &mut container
+            } else if ["organization", "publisher", "institution"]
+                .iter()
+                .any(|name| field.eq_ignore_ascii_case(name))
+            {
+                &mut publisher
             } else {
                 continue;
             };
@@ -113,7 +128,9 @@ impl<'a> Parser<'a> {
             title: title.unwrap_or_default().to_owned(),
             author: author.unwrap_or_default().to_owned(),
             year: year.unwrap_or_default().to_owned(),
+            publication: container.or(publisher).unwrap_or_default().to_owned(),
             doi: doi.unwrap_or_default().to_owned(),
+            url: url.unwrap_or_default().to_owned(),
             range: start..self.pos,
         })
     }
@@ -373,7 +390,9 @@ mod tests {
                     title: "A {LaTeX} title".into(),
                     author: "Ada {\\\"O}lsen".into(),
                     year: "2025".into(),
+                    publication: String::new(),
                     doi: String::new(),
+                    url: String::new(),
                     range: start..start + first.len(),
                 },
                 Entry {
@@ -382,7 +401,9 @@ mod tests {
                     title: "pub # % keep this, too\r\n { (European) }".into(),
                     author: String::new(),
                     year: "forthcoming".into(),
+                    publication: String::new(),
                     doi: String::new(),
+                    url: String::new(),
                     range: second_start..second_start + second.len(),
                 },
             ]

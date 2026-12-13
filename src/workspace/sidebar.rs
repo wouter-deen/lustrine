@@ -82,7 +82,7 @@ impl Workspace {
                             .selected(selected)
                             .when(selected, |button| button.bg(cx.theme().list_active))
                             .toggled(selected)
-                            .on_click(cx.listener(move |view, _, _, cx| {
+                            .on_click(cx.listener(move |view, _, window, cx| {
                                 view.sidebar_open =
                                     !view.sidebar_open || view.sidebar_panel != panel;
                                 view.sidebar_panel = panel;
@@ -96,6 +96,7 @@ impl Workspace {
                                 }
                                 if view.sidebar_open && panel == SidebarPanel::References {
                                     view.sync_references();
+                                    view.focus_reference_link(window, cx);
                                 }
                                 cx.notify();
                             }))

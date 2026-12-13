@@ -3750,8 +3750,10 @@ name = "lustrine"
 version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
+ "encoding_rs",
  "gpui-kit",
  "gpui-pre",
+ "html5ever",
  "image",
  "lsp-types",
  "objc2 0.6.5",
@@ -3765,6 +3767,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "ttf-parser",
+ "url",
  "uuid",
  "zip",
 ]

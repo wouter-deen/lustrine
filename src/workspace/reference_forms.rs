@@ -307,7 +307,7 @@ impl Render for ReferenceForm {
                     div()
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
-                        .child("Looking up this reference sends the DOI to Crossref."),
+                        .child("Looking up this reference sends the DOI to Crossref or DataCite if it isn’t saved locally."),
                 ),
         }
     }

@@ -10,8 +10,11 @@ mod package_options;
 mod pdf;
 mod preview;
 mod reference_library;
+mod reference_link;
 mod render;
 mod storage;
+mod web_fetch;
+mod web_metadata;
 
 mod workspace;
 

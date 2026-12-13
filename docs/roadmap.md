@@ -27,7 +27,7 @@ Passing checks does not approve v0.3.0.
 
 ## v0.4.0 — References (separately authorized)
 
-Review the device-local global library and document-owned BibTeX, manual and DOI entry, duplicate handling, the citation picker, and the style and bibliography output. The [References walkthrough](development.md#references-walkthrough) covers both native and imported projects. This milestone does not add broader styling or academic authoring features.
+Review paste-to-library lookup for DOI, publisher, and news links; dragging a reference into the editor; device-local and document-owned BibTeX; manual entry; duplicate handling; the citation picker; and style and bibliography output. The [References walkthrough](development.md#references-walkthrough) covers both native and imported projects. This milestone does not add broader styling or academic authoring features.
 
 ## v0.1.0 — Document Foundation (completed; Phase 2 history)
 

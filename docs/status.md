@@ -1,5 +1,17 @@
 # Status
 
+## Flower app icon
+
+- Fixed opaque black pixels inside the rounded corners by copying the grayscale mask into the alpha channel explicitly. The macOS icon now uses a separate continuous-corner outline. Unpacked all 10 macOS representations and decoded all 11 Windows and 8 Linux images. On the 128 px macOS and Linux icons, pixels inside the canvas inset but outside the plate now have zero alpha. Formatting, strict Clippy, editor diagnostics, all 233 standard tests, the locked build, and a five-second launch smoke check passed. The live Dock appearance, Windows/Linux launchers, and TeX integration tests were not checked for this icon change.
+
+Regenerated the icons from the square artwork. On macOS, iconutil and ImageMagick decoded all 10 macOS, 11 Windows and 8 Linux images at expected sizes with transparent top-left pixels. Reviewed 16 and 128 px macOS and Linux renders. Editor diagnostics were clean, but formatting flagged src/doi.rs and unrelated References compilation errors in src/workspace/writing_ui.rs blocked strict Clippy, tests, build and launch. Native launcher behavior was not verified.
+
+## Paste and drag references — operator review
+
+- Opening References focuses the paste field. A DOI or public page link is saved directly to the Library, or surfaced from the existing offline collection. Dragging the saved row places a citation at the release point and attaches a document copy only when needed. Both changes share one undo step. The [walkthrough](development.md#references-walkthrough) explains the metadata sources and the manual fallback.
+- On Apple Silicon macOS 27.2.1 with rtex 0.0.9 and TeX Live 2022, formatting, strict Clippy, editor diagnostics, `git diff --check`, the locked build, **233 standard tests**, **25 opt-in TeX/preview/export tests**, and the installed completion catalog passed. The GPUI regression pasted a saved link without networking, dropped beside Unicode and past a line end, and verified undo/redo and reuse of the document copy. Live public checks passed for Crossref, DataCite, a W3C page, and a BBC news article. An isolated launch observed SQLite and rtex.
+- Startup and typing benchmarks passed: 12.63–13.22 s to the first blank frame with `biblatex` (1.14–1.17 s without it), and 156/156 fast typing frames at 6.76 ms median pipeline latency. The private AMAS sample, network Package Store catalog, manual visual walkthrough, and other platforms were not checked in this pass.
+
 ## References — operator review
 
 - The authorized References checklist is implemented on the writing baseline, without opening the mathematics/styling or Academic Alpha gates. The book icon opens the local Library and Document collections. The [References walkthrough](development.md#references-walkthrough) covers manual and DOI entry, BibTeX import/export, search and type filtering, duplicate detection, attaching library entries, and the searchable citation picker. Native documents generate a BibLaTeX bibliography; imported LaTeX retains its own bibliography configuration.

@@ -12,8 +12,9 @@ use std::{
 
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Div, Entity, EntityId, Focusable as _,
-    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
-    ScrollStrategy, Styled as _, Subscription, UniformListScrollHandle, WeakEntity, Window,
+    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Pixels, Point,
+    Render, ScrollStrategy, StatefulInteractiveElement as _, Styled as _, Subscription,
+    UniformListScrollHandle, WeakEntity, Window,
     component::{
         ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
@@ -32,6 +33,7 @@ use crate::{
     doi, export,
     latex_project::{BibliographyStyle, Bundle, MANAGED_BIBTEX, MAX_BIBTEX_BYTES},
     reference_library,
+    reference_link::{Link, url_identity},
 };
 
 use super::{
@@ -53,6 +55,19 @@ struct Target {
     file: String,
 }
 
+#[derive(Clone)]
+pub(super) struct ReferenceDrag {
+    pub(super) generation: EntityId,
+    pub(super) file: Option<String>,
+    pub(super) key: String,
+    pub(super) entry: String,
+}
+
+pub(super) struct DropCitation {
+    pub(super) key: String,
+    pub(super) bundle: Option<Arc<Bundle>>,
+}
+
 struct Catalog {
     source: Rc<str>,
     entries: Result<Vec<Entry>, String>,
@@ -69,7 +84,9 @@ impl Catalog {
 
 pub(super) struct References {
     search: Entity<InputState>,
-    _events: Subscription,
+    link: Entity<InputState>,
+    _events: [Subscription; 2],
+    featured: Option<String>,
     scroll: UniformListScrollHandle,
     scope: Scope,
     kind: Option<String>,
@@ -84,7 +101,8 @@ pub(super) struct References {
 impl References {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search references…"));
-        let events = cx.subscribe_in(&search, window, |view, input, event, _, cx| {
+        let link = cx.new(|cx| InputState::new(window, cx).placeholder("Paste a link or DOI…"));
+        let search_events = cx.subscribe_in(&search, window, |view, input, event, _, cx| {
             if &view.references.search == input && matches!(event, InputEvent::Change) {
                 view.references
                     .scroll
@@ -92,9 +110,17 @@ impl References {
                 cx.notify();
             }
         });
+        let link_events = cx.subscribe_in(&link, window, |view, input, event, window, cx| {
+            if &view.references.link == input && matches!(event, InputEvent::PressEnter { .. }) {
+                let value = input.read(cx).value().to_string();
+                view.add_reference_link(&value, window, cx);
+            }
+        });
         Self {
             search,
-            _events: events,
+            link,
+            _events: [search_events, link_events],
+            featured: None,
             scroll: UniformListScrollHandle::new(),
             scope: Scope::Document,
             kind: None,
@@ -165,6 +191,109 @@ impl Workspace {
                 .into();
         }
         state.snapshot = bundle.clone();
+    }
+
+    pub(super) fn pause_for_external_references(&mut self) {
+        self.stop_worker();
+        self.session += 1;
+        self.trust_pending = false;
+        self.trusted = false;
+    }
+
+    pub(super) fn prepare_reference_drop(
+        &mut self,
+        drag: &ReferenceDrag,
+    ) -> Result<DropCitation, String> {
+        if self.references.busy || drag.generation != self.references.search.entity_id() {
+            return Err("The reference list changed. Drag the reference again.".into());
+        }
+        self.sync_references();
+        let target = Target {
+            generation: drag.generation,
+            scope: if drag.file.is_some() {
+                Scope::Document
+            } else {
+                Scope::Library
+            },
+            file: drag.file.clone().unwrap_or_default(),
+        };
+        let catalog = self
+            .references
+            .catalog(&target)?
+            .ok_or("The bibliography was removed.")?;
+        let entry = catalog
+            .entries
+            .as_ref()
+            .map_err(Clone::clone)?
+            .iter()
+            .find(|entry| {
+                entry.key == drag.key && catalog.source[entry.range.clone()] == drag.entry
+            })
+            .ok_or("The reference changed. Drag it again from the list.")?;
+        let document_entries = || {
+            self.references
+                .files
+                .values()
+                .filter_map(|file| file.as_ref().ok())
+                .flat_map(|file| {
+                    file.entries
+                        .as_deref()
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|entry| (&file.source, entry))
+                })
+        };
+        let key = if target.scope == Scope::Document {
+            Some(entry.key.as_str())
+        } else {
+            let mut matching = document_entries().filter(|(source, existing)| {
+                source[existing.range.clone()] == drag.entry || same_reference(existing, entry)
+            });
+            let first = matching.next().map(|(_, existing)| existing.key.as_str());
+            if matching.next().is_some() {
+                return Err(
+                    "Several document entries match this reference. Resolve the duplicates first."
+                        .into(),
+                );
+            }
+            first
+        };
+        if let Some(key) = key {
+            if document_entries()
+                .filter(|(_, entry)| entry.key.eq_ignore_ascii_case(key))
+                .count()
+                != 1
+            {
+                return Err("This citation key is ambiguous in the document.".into());
+            }
+            if !valid_citation_key(key) {
+                return Err(
+                    "This citation key contains characters the editor cannot insert safely.".into(),
+                );
+            }
+            return Ok(DropCitation {
+                key: key.into(),
+                bundle: None,
+            });
+        }
+        if document_entries().any(|(_, existing)| existing.key.eq_ignore_ascii_case(&entry.key)) {
+            return Err("This citation key belongs to a different document entry. Rename one of them first.".into());
+        }
+        if self.history.document().imported_latex().is_some() && self.references.files.is_empty() {
+            return Err("This LaTeX import has no bundled bibliography. Import a .bib and configure its LaTeX resource first.".into());
+        }
+        let dest = self.references.target(Scope::Document);
+        let old = self.references.source(&dest)?;
+        let updated = merge_bibtex(&old, &drag.entry)?;
+        let bundle = Bundle::with_bibtex(
+            self.history.document().latex_project.as_deref(),
+            dest.file,
+            updated,
+        )?;
+        Ok(DropCitation {
+            key: entry.key.clone(),
+            bundle: Some(bundle),
+        })
     }
 
     pub(super) fn citation_choices(&mut self) -> Vec<CitationChoice> {
@@ -246,6 +375,124 @@ impl Workspace {
         .detach();
     }
 
+    fn paste_reference_link(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if value.len() <= 8 * 1024 && !value.trim().contains(['\n', '\r']) && !self.references.busy
+        {
+            self.references
+                .link
+                .update(cx, |input, cx| input.set_value(value.trim(), window, cx));
+        }
+        self.add_reference_link(value, window, cx);
+    }
+
+    fn add_reference_link(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.references.busy || self.projects.edits_blocked() {
+            return;
+        }
+        let setup = Link::parse(value)
+            .and_then(|link| self.projects.reference_directory().map(|root| (link, root)));
+        let (link, root) = match setup {
+            Ok(value) => value,
+            Err(error) => {
+                self.references.status = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        let task = cx.background_executor().spawn(async move {
+            let source = reference_library::load(&root)?;
+            let found = link.resolve(&source)?;
+            let source = if let Some(entry) = found.entry {
+                let updated = merge_bibtex(&source, &entry)?;
+                reference_library::replace(&root, &source, &updated)?;
+                updated
+            } else {
+                source
+            };
+            Ok((source, found.key, found.message))
+        });
+        self.wait_for_references(
+            "Fetching source metadata…",
+            task,
+            |view, (source, key, message), window, cx| {
+                let state = &mut view.references;
+                state.library = Some(Rc::new(Catalog::new(&source)));
+                state.scope = Scope::Library;
+                state.featured = Some(key);
+                state.kind = None;
+                state
+                    .search
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                state
+                    .link
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                state.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                state.status = Some(message.into());
+                Ok(())
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn focus_reference_link(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.references.busy && !self.projects.edits_blocked() {
+            self.references.link.focus_handle(cx).focus(window, cx);
+        }
+    }
+
+    fn link_action(&self, cx: &mut Context<Self>) -> Div {
+        let busy = self.references.busy || self.projects.edits_blocked();
+        let workspace = cx.entity().downgrade();
+        div()
+            .flex()
+            .gap_1()
+            .items_center()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .debug_selector(|| "reference-link".into())
+                    .child(
+                        Input::new(&self.references.link)
+                            .small()
+                            .readonly(busy)
+                            .cleanable(true)
+                            .aria_label("Paste a link or DOI to save in the library")
+                            .on_paste(move |clipboard, window, cx| {
+                                if let Some(text) = clipboard.text() {
+                                    let _ = workspace.update(cx, |_, cx| {
+                                        cx.defer_in(window, move |view, window, cx| {
+                                            view.paste_reference_link(&text, window, cx)
+                                        });
+                                    });
+                                }
+                                true
+                            }),
+                    ),
+            )
+            .child(
+                Button::new("paste-reference-link")
+                    .debug_selector(|| "paste-reference-link".into())
+                    .xsmall()
+                    .primary()
+                    .label("Paste")
+                    .disabled(busy)
+                    .tooltip("Look up the clipboard link and save it to the Library")
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        if let Some(text) = cx
+                            .read_from_clipboard()
+                            .and_then(|clipboard| clipboard.text())
+                        {
+                            view.paste_reference_link(&text, window, cx);
+                        } else {
+                            view.references.status = Some("Copy a link or DOI first.".into());
+                            cx.notify();
+                        }
+                    })),
+            )
+    }
+
     fn load_reference_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.references.busy {
             return;
@@ -315,10 +562,7 @@ impl Workspace {
                     if external {
                         // Library and file imports may contain TeX. Do not feed new data to
                         // a running trusted session without another explicit trust decision.
-                        self.stop_worker();
-                        self.session += 1;
-                        self.trust_pending = false;
-                        self.trusted = false;
+                        self.pause_for_external_references();
                     } else {
                         self.recheck_preview_bundle(window, cx);
                     }
@@ -539,6 +783,7 @@ impl Workspace {
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .child("References"),
             )
+            .child(self.link_action(cx))
             .child(
                 div().flex().gap_1().children(
                     [
@@ -578,7 +823,7 @@ impl Workspace {
                 panel.child(note(status.clone(), cx))
             });
         match catalog {
-            Ok(None) => panel.child(note("Add a reference or import a BibTeX file. Document references travel with the project.", cx)),
+            Ok(None) => panel.child(note("Paste a link to save it in the Library, then drag the reference into your text to cite it.", cx)),
             Ok(Some(catalog)) => match &catalog.entries {
                 Ok(entries) if entries.is_empty() => panel.child(note("No references yet.", cx)),
                 Ok(_) => panel.child(self.reference_list(target, catalog, editable, cx)),
@@ -607,8 +852,8 @@ impl Workspace {
                 Button::new("add-reference")
                     .debug_selector(|| "add-reference".into())
                     .xsmall()
-                    .primary()
-                    .label("Add…")
+                    .outline()
+                    .label("Manual…")
                     .disabled(!editable)
                     .on_click(cx.listener(move |_, _, window, cx| {
                         let target = add_target.clone();
@@ -781,7 +1026,7 @@ impl Workspace {
             .kind
             .clone()
             .filter(|kind| kinds.contains(kind));
-        let matches = entries
+        let mut matches = entries
             .iter()
             .enumerate()
             .filter(|(_, entry)| {
@@ -792,14 +1037,22 @@ impl Workspace {
                             &entry.key,
                             &entry.title,
                             &entry.author,
+                            &entry.publication,
                             &entry.year,
                             &entry.doi,
+                            &entry.url,
                         ]
                         .into_iter()
                         .any(|field| field.to_lowercase().contains(&query)))
             })
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
+        if target.scope == Scope::Library
+            && let Some(key) = &self.references.featured
+            && let Some(index) = matches.iter().position(|&index| entries[index].key == *key)
+        {
+            matches[..=index].rotate_right(1);
+        }
         let weak = cx.entity().downgrade();
         let list = div().flex().flex_col().flex_1().min_h_0().gap_1().child(
             div()
@@ -890,54 +1143,107 @@ fn reference_row(
     } else {
         &entry.title
     };
-    let byline = [&entry.author, &entry.year, &entry.key]
+    let byline = [&entry.publication, &entry.year, &entry.author]
         .into_iter()
         .filter(|field| !field.is_empty())
         .map(String::as_str)
         .collect::<Vec<_>>()
         .join(" · ");
+    let byline = if byline.is_empty() {
+        entry.key.clone()
+    } else {
+        byline
+    };
     let edit_target = target.clone();
     let view = view.clone();
     let expected = catalog.source.clone();
     let entry_range = entry.range.clone();
     let key = entry.key.clone();
-    div().h(px(50.)).pr_2().flex().items_center().child(
-        Button::new(("reference-entry", index))
-            .debug_selector(move || format!("reference-entry-{index}"))
-            .w_full()
-            .h_full()
-            .min_w_0()
-            .ghost()
-            .disabled(!editable)
-            .accessibility_label(format!("Edit reference {}", entry.key))
-            .tooltip(entry.key.clone())
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .text_left()
-                    .child(div().text_sm().truncate().child(title.clone()))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .truncate()
-                            .child(byline),
-                    ),
+    let row = div()
+        .id(("drag-reference", index))
+        .size_full()
+        .when(editable && valid_citation_key(&entry.key), |row| {
+            let title = title.clone();
+            row.cursor_grab().on_drag(
+                ReferenceDrag {
+                    generation: target.generation,
+                    file: (target.scope == Scope::Document).then(|| target.file.clone()),
+                    key: entry.key.clone(),
+                    entry: catalog.source[entry.range.clone()].to_owned(),
+                },
+                move |_, grab, _, cx| {
+                    cx.new(|_| ReferenceDragPreview {
+                        title: title.clone(),
+                        grab,
+                    })
+                },
             )
-            .on_click(move |_, window, cx| {
-                let _ = view.update(cx, |_, cx| {
-                    open_entry_dialog(
-                        edit_target.clone(),
-                        expected.clone(),
-                        entry_range.clone(),
-                        key.clone(),
-                        window,
-                        cx,
-                    )
-                });
-            }),
-    )
+        })
+        .child(
+            Button::new(("reference-entry", index))
+                .debug_selector(move || format!("reference-entry-{index}"))
+                .w_full()
+                .h_full()
+                .min_w_0()
+                .ghost()
+                .disabled(!editable)
+                .accessibility_label(format!("Edit reference {}", entry.key))
+                .tooltip(format!("{} · Drag into the editor to cite", entry.key))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_left()
+                        .child(div().text_sm().truncate().child(title.clone()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .truncate()
+                                .child(byline),
+                        ),
+                )
+                .on_click(move |_, window, cx| {
+                    let _ = view.update(cx, |_, cx| {
+                        open_entry_dialog(
+                            edit_target.clone(),
+                            expected.clone(),
+                            entry_range.clone(),
+                            key.clone(),
+                            window,
+                            cx,
+                        )
+                    });
+                }),
+        );
+    div().h(px(50.)).pr_2().child(row)
+}
+
+struct ReferenceDragPreview {
+    title: String,
+    grab: Point<Pixels>,
+}
+
+impl Render for ReferenceDragPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div().size_0().child(
+            div()
+                .absolute()
+                .left(self.grab.x + px(12.))
+                .top(self.grab.y + px(12.))
+                .w(px(224.))
+                .rounded_md()
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().background)
+                .text_color(cx.theme().foreground)
+                .text_sm()
+                .px_2()
+                .py_1()
+                .truncate()
+                .child(self.title.clone()),
+        )
+    }
 }
 
 struct EntryDialog {
@@ -1168,6 +1474,14 @@ fn find_doi(source: &str, doi: &str) -> Result<Option<String>, String> {
         .into_iter()
         .find(|entry| doi::normalize(&entry.doi).is_ok_and(|value| value == doi))
         .map(|entry| source[entry.range].to_owned()))
+}
+
+fn same_reference(left: &Entry, right: &Entry) -> bool {
+    doi::normalize(&left.doi)
+        .ok()
+        .is_some_and(|doi| doi::normalize(&right.doi).is_ok_and(|value| value == doi))
+        || url_identity(&left.url)
+            .is_some_and(|url| url_identity(&right.url).as_ref() == Some(&url))
 }
 
 fn check_duplicates<'a>(

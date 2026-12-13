@@ -1,6 +1,6 @@
 # Lustrine app icons
 
-`lustrine-logo.png` is the original artwork. The generated icons keep the transparent corners and use different padding for macOS and for Windows/Linux.
+`lustrine-logo.png` is the original square artwork. The generator applies a mask for transparent corners. macOS uses a continuous-corner outline at approximately 80% of the canvas width; Windows and Linux use a rounded rectangle at approximately 94%.
 
 | Platform | Asset                              | How to use it                                                                                                                                                                                                                                |
 | -------- | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

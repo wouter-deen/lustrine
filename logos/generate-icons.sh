@@ -10,9 +10,20 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/lustrine-icons.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 
-# Clear the faint alpha noise outside the artwork, then recenter the plate.
-magick lustrine-logo.png -channel A -level 2%,99.2% +channel \
-    -background none -trim +repage "$work/artwork.miff"
+# Mask the full square before downsampling so even small corners are antialiased.
+magick lustrine-logo.png -resize 1024x1024 \
+    \( -size 1024x1024 xc:black -fill white -draw 'roundrectangle 0,0 1023,1023 230,230' \) \
+    -alpha off -compose CopyOpacity -composite "$work/artwork.miff"
+
+# Use continuous corners for the macOS plate rather than circular arcs.
+cat > "$work/mac-mask.svg" <<'EOF'
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <rect width="1024" height="1024" fill="black"/>
+  <path fill="white" d="M 294,0 H 730 C 926,0 1024,98 1024,294 V 730 C 1024,926 926,1024 730,1024 H 294 C 98,1024 0,926 0,730 V 294 C 0,98 98,0 294,0 Z"/>
+</svg>
+EOF
+magick lustrine-logo.png -resize 1024x1024 \
+    "$work/mac-mask.svg" -alpha off -compose CopyOpacity -composite "$work/mac-artwork.miff"
 
 render() {
     size=$1
@@ -22,7 +33,7 @@ render() {
     if [ "$art" -ge "$size" ]; then
         art=$((size - 2))
     fi
-    magick "$work/artwork.miff" -filter Lanczos -resize "${art}x${art}" \
+    magick "$work/${4:-artwork}.miff" -filter Lanczos -resize "${art}x${art}" \
         -background none -gravity center -extent "${size}x${size}" \
         -strip -define png:include-chunk=sRGB "PNG32:$3"
 }
@@ -30,7 +41,7 @@ render() {
 # Keep the rounded macOS plate inset on its canvas, including Retina sizes.
 mkdir "$work/Lustrine.iconset"
 for s in 16 32 64 128 256 512 1024; do
-    render "$s" 80 "$work/mac-${s}.png"
+    render "$s" 80 "$work/mac-${s}.png" mac-artwork
 done
 for s in 16 32 128 256 512; do
     cp "$work/mac-${s}.png" "$work/Lustrine.iconset/icon_${s}x${s}.png"

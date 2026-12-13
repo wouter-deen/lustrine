@@ -6,10 +6,12 @@ use std::{
 };
 
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, EntityInputHandler as _, Focusable as _,
+    App, AppContext as _, Context, Entity, EntityId, EntityInputHandler as _, Focusable as _,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point, Styled as _,
     Subscription, Task, Window,
-    base::input::{Backspace, Enter, IndentInline, InputEditsEvent, Redo, Undo},
+    base::input::{
+        Backspace, DisplayPoint, Enter, IndentInline, InputEditsEvent, Redo, RopeExt as _, Undo,
+    },
     component::{
         Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -29,6 +31,7 @@ use super::{
     citation_picker::valid_citation_key,
     latex_catalog::{Catalog, InstalledCatalog, project_sources},
     latex_completion::{LatexCompletion, accepted_completion},
+    references::{DropCitation, ReferenceDrag},
     sections::{SectionDrop, SectionMove, child_insertion, section_branch, section_parent},
 };
 
@@ -263,6 +266,58 @@ fn section_name(document: &Document, section: Option<Uuid>) -> String {
     name.replace(['\n', '\r', '\t'], " ")
 }
 
+fn source_drop_offset(
+    editor: &mut EditorState,
+    position: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut Context<EditorState>,
+) -> Option<usize> {
+    let bounds = editor.text_bounds()?;
+    if !editor.input_bounds().contains(&position) {
+        return None;
+    }
+    if editor.text().len() == 0 {
+        return Some(0);
+    }
+    if let Some(index) = editor.character_index_for_point(position, window, cx) {
+        let text = editor.text();
+        let start = text.offset_utf16_to_offset(index);
+        // Kit's platform hit-test finds a character, not the closest caret
+        // edge. Resolve the right half of a glyph to the next insertion point.
+        if let Some(glyph) = text.slice(start..).chars().next().filter(|ch| *ch != '\n') {
+            let end = start + glyph.len_utf8();
+            if let (Some(left), Some(right)) = (
+                editor.range_to_bounds(&(start..start)),
+                editor.range_to_bounds(&(end..end)),
+            ) && left.top() == right.top()
+                && (position.x - right.left()).abs() < (position.x - left.left()).abs()
+            {
+                return Some(end);
+            }
+        }
+        return Some(start);
+    }
+
+    // Glyph hit-testing misses empty rows and positions past the last glyph. Use
+    // the rendered row geometry and Kit's display map to resolve those to row ends.
+    if !bounds.contains(&position) {
+        return None;
+    }
+    let map = editor.display_map();
+    let first_line = editor.visible_row_range()?.start;
+    let first_row = map.buffer_line_to_display_row_range(first_line)?.start;
+    let text = editor.text();
+    let first_byte = text.line_start_offset(first_line);
+    let row_bounds = editor.range_to_bounds(&(first_byte..first_byte))?;
+    let row_delta = ((position.y - row_bounds.top()) / row_bounds.size.height).floor() as isize;
+    let row = first_row
+        .saturating_add_signed(row_delta)
+        .min(map.display_row_count().checked_sub(1)?);
+    // A column past the row is clamped to its end, including at a soft wrap.
+    let end = map.display_pos_to_buffer_pos(DisplayPoint::new(row, text.len()));
+    Some(text.line_start_offset(end.line) + end.col)
+}
+
 impl Workspace {
     pub(super) fn source_editor(&self) -> &Entity<EditorState> {
         &self.writing.editors.source
@@ -314,6 +369,92 @@ impl Workspace {
             // The queued InputEditsEvent stores the citation as its own undo step.
             self.writing.editors.source_selection = before;
             self.focus_body(window, cx);
+        }
+    }
+
+    fn drop_reference(
+        &mut self,
+        editor_id: EntityId,
+        drag: &ReferenceDrag,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.target != EditTarget::Body
+            || self.projects.edits_blocked()
+            || self.source_editor().entity_id() != editor_id
+        {
+            return;
+        }
+        let before = self.body_bookmark(cx);
+        let Some(mut text) = self.history.document().section_source(before.section) else {
+            return;
+        };
+        if text != self.writing.editors.source_text {
+            return;
+        }
+        let position = window.mouse_position();
+        let offset = self.source_editor().update(cx, |editor, cx| {
+            if !editor.is_editable()
+                || editor.marked_text_range(window, cx).is_some()
+                || !editor.text().bytes().eq(text.bytes())
+            {
+                // The layout must describe the committed source, not a queued edit or preedit.
+                return None;
+            }
+            source_drop_offset(editor, position, window, cx)
+        });
+        let Some(offset) = offset.filter(|&offset| text.is_char_boundary(offset)) else {
+            return;
+        };
+        let DropCitation { key, bundle } = match self.prepare_reference_drop(drag) {
+            Ok(citation) => citation,
+            Err(error) => {
+                self.projects.notice = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        if !valid_citation_key(&key) {
+            return;
+        }
+        let citation = format!(r"\cite{{{key}}}");
+        if text.len() + citation.len() > MAX_SOURCE_BYTES {
+            self.projects.notice = Some("The section exceeds the 2 MiB document limit.".into());
+            cx.notify();
+            return;
+        }
+        text.insert_str(offset, &citation);
+        let section = before.section;
+        let caret = offset + citation.len();
+        let after = Bookmark {
+            selection: Selection {
+                range: caret..caret,
+                reversed: false,
+            },
+            ..before.clone()
+        };
+        let attached = bundle.is_some();
+        if self.commit_edit(
+            |document| {
+                if document.replace_section_source(section, text.clone())
+                    && let Some(bundle) = bundle
+                {
+                    document.latex_project = Some(bundle);
+                }
+            },
+            before,
+            false,
+            cx,
+        ) {
+            if attached {
+                self.pause_for_external_references();
+            }
+            // set_value updates Kit without sending a second edit event to history.
+            self.source_editor()
+                .update(cx, |editor, cx| editor.set_value(text.as_str(), window, cx));
+            self.writing.editors.source_text = text;
+            self.apply_section_selection(&after, true, window, cx);
+            self.record_after(after);
         }
     }
 
@@ -1010,12 +1151,20 @@ impl Workspace {
                     }),
             )
             .when(!details, |pane| {
+                let editor_id = self.source_editor().entity_id();
                 pane.child(
                     div()
                         .id("section-source")
                         .debug_selector(|| "section-source".into())
                         .flex_1()
                         .min_h_0()
+                        .when(!readonly, |source| {
+                            source.on_drop(cx.listener(
+                                move |view, drag: &ReferenceDrag, window, cx| {
+                                    view.drop_reference(editor_id, drag, window, cx);
+                                },
+                            ))
+                        })
                         .capture_action(cx.listener(|view, _: &Backspace, window, cx| {
                             view.track_completion_backspace(window, cx);
                         }))
