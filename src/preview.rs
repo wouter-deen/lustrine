@@ -468,10 +468,16 @@ async fn prepare_page(
     };
     let drawing = match native {
         Ok(page) => Drawing::Native(Arc::new(page)),
-        Err(error) => match pdf_data {
-            Some(pdf_data) => fallback(pdf_data, page.number, size, revision).await,
-            None => Drawing::Unavailable(error),
-        },
+        Err(error) => {
+            #[cfg(test)]
+            if std::env::var_os("LUSTRINE_AMAS_ZIP").is_some() {
+                eprintln!("Native page {} rejected: {error}", page.number);
+            }
+            match pdf_data {
+                Some(pdf_data) => fallback(pdf_data, page.number, size, revision).await,
+                None => Drawing::Unavailable(error),
+            }
+        }
     };
     PreparedPage { size, drawing }
 }
@@ -562,6 +568,7 @@ mod tests {
         let bundle = doc.latex_project.clone();
         let worker =
             tokio::spawn(async move { run_project(input, output, bundle.as_deref()).await });
+        let mut diagnostics = Vec::new();
         let laid_out = tokio::time::timeout(Duration::from_secs(120), async {
             while let Some(update) = rx.recv().await {
                 match update {
@@ -576,33 +583,134 @@ mod tests {
                             }
                         }
                     }
-                    Update::Status { message, .. } => eprintln!("{message}"),
+                    Update::Status { message, .. } => diagnostics.push(message),
                     _ => (),
                 }
             }
-            panic!("the AMAS preview stopped before a converged layout");
+            panic!("the AMAS preview stopped before a converged layout: {diagnostics:?}");
         })
         .await
         .expect("AMAS preview did not converge within 120 seconds");
-        assert!(laid_out.pages.len() >= 26);
+        assert_eq!(laid_out.pages.len(), 27);
         for (index, page) in laid_out.pages.iter().enumerate() {
-            if let Drawing::Unavailable(reason) = &page.drawing {
-                panic!("AMAS preview page {} is unavailable: {reason}", index + 1);
-            }
+            assert!(
+                matches!(page.drawing, Drawing::Native(_)),
+                "AMAS page {} must render natively",
+                index + 1
+            );
         }
-        eprintln!("AMAS preview: {} rendered pages", laid_out.pages.len());
+        let Drawing::Native(cover) = &laid_out.pages[0].drawing else {
+            unreachable!()
+        };
+        assert_eq!(cover.images().len(), 1, "cover EPS logo was not painted");
+        assert!(laid_out.pages.iter().any(
+            |page| matches!(&page.drawing, Drawing::Native(native) if native.has_blue_glyphs())
+        ));
+        // The layout is published before its diagnostics; wait for its remaining box notices.
+        let Some(Update::Status { message, .. }) =
+            tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("AMAS did not report final layout notices");
+        };
+        diagnostics.push(message);
+        for message in diagnostics
+            .iter()
+            .filter(|message| message.as_str() != "Starting rtex…")
+        {
+            eprintln!("AMAS diagnostics: {message}");
+            assert!(
+                message.lines().all(|line| line.contains(r"Underfull \hbox")
+                    || (line.contains("destination") && line.contains("duplicate"))),
+                "Unexpected AMAS diagnostic: {message}"
+            );
+        }
+        eprintln!("AMAS preview: {} native pages", laid_out.pages.len());
         drop(source);
         worker.await.unwrap().unwrap();
 
         let pdf = dest.path().join("AMAS.pdf");
         tokio::task::spawn_blocking(move || {
-            export::pdf(&text, doc.latex_project.as_deref(), &pdf, false).unwrap();
+            let log =
+                export::pdf_with_log(&text, doc.latex_project.as_deref().unwrap(), &pdf).unwrap();
+            assert!(log.contains("(27 pages,"));
+            for line in log.lines() {
+                let folded = line.trim_start().to_ascii_lowercase();
+                let mut words = folded.split_whitespace();
+                let warning = match words.next() {
+                    Some("warning" | "warning:") => true,
+                    Some("latex") => words.next().is_some_and(|word| word.starts_with("warning")),
+                    Some("package" | "class") => {
+                        words.nth(1).is_some_and(|word| word.starts_with("warning"))
+                    }
+                    _ => false,
+                };
+                if warning
+                    || folded.starts_with('!')
+                    || folded.starts_with("overfull")
+                    || folded.starts_with("underfull")
+                {
+                    assert!(
+                        folded.starts_with("underfull \\hbox")
+                            || (folded.contains("duplicate") && folded.contains("destination")),
+                        "Unexpected AMAS export diagnostic: {line}"
+                    );
+                }
+            }
             let bytes = std::fs::read(&pdf).unwrap();
             assert!(bytes.starts_with(b"%PDF-"));
             eprintln!("AMAS PDF export: {} bytes", bytes.len());
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires rtex 0.0.9 and TeX Live with amsmath, hyperref, and Computer Modern"]
+    async fn real_pipeline_previews_imported_math_and_colored_links_natively() {
+        let input = tempfile::tempdir().unwrap();
+        std::fs::write(
+            input.path().join("main.tex"),
+            r"\documentclass{article}
+\usepackage{amsmath}
+\usepackage[colorlinks=true,urlcolor=blue]{hyperref}
+\begin{document}
+\section{Method}
+\href{https://example.org}{Blue link}. Inline math $x_j \le \Delta$.
+\[ \left(\frac{\sum_{k=1}^n x_k}{\sqrt{n}} \right) \]
+\end{document}",
+        )
+        .unwrap();
+        let doc = crate::latex_project::import(input.path()).unwrap();
+        let (source, input) = watch::channel(Source {
+            revision: 1,
+            text: doc.generate().source,
+        });
+        let (out, mut rx) = mpsc::channel(8);
+        let worker =
+            tokio::spawn(
+                async move { run_project(input, out, doc.latex_project.as_deref()).await },
+            );
+        let rendered = frame(&mut rx, |update| {
+            matches!(
+                update.timing,
+                Timing::Layout {
+                    converged: true,
+                    ..
+                }
+            )
+        })
+        .await;
+        let Drawing::Native(page) = &rendered.pages[0].drawing else {
+            panic!("legacy math or colored link caused PDF fallback");
+        };
+        assert!(
+            page.has_blue_glyphs(),
+            "the link's blue glyphs were not painted"
+        );
+        drop(source);
+        worker.await.unwrap().unwrap();
     }
 
     #[tokio::test]

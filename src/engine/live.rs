@@ -97,10 +97,13 @@ pub(crate) async fn run_live(
         result = async {
             emit(&events, status(initial_revision, "Starting rtex…".into())).await?;
             let project = project.insert(TempProject::prepare_guarded(initial_text?, bundle)?);
-            if let Some(bundle) = bundle {
-                bundle.prepare_graphics(&project.project).await?;
-            }
-            let (child, group) = project.start().await?;
+            let support = if let Some(bundle) = bundle {
+                bundle.prepare_preview_graphics(&project.project).await?;
+                Some(compat::support_dir(project).await?)
+            } else {
+                None
+            };
+            let (child, group) = project.start_with_support(support.as_deref()).await?;
             let (child, _) = server.insert((child, group));
             let mut wire = Wire::new(
                 BufReader::new(child.stdout.take().expect("rtex stdout is piped")),
@@ -380,7 +383,9 @@ impl<'a> Dialogue<'a> {
                         },
                     )
                     .await?;
-                    (!stale && !diagnostics.is_empty())
+                    // A provisional frame is useful, but a successful intermediate
+                    // pass can still have unset references and an empty bibliography.
+                    (!stale && !another_pass(&convergence) && !diagnostics.is_empty())
                         .then(|| status(revision, diagnostics.join("\n")))
                 } else if let Some(revision) = revision.filter(|_| !stale) {
                     rejected.map(|problem| status(revision, with_summaries(problem, &diagnostics)))

@@ -266,6 +266,22 @@ impl Page {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_blue_glyphs(&self) -> bool {
+        std::iter::once(&self.other)
+            .chain(self.rows.iter().map(|row| &row.marks))
+            .flat_map(|marks| marks.list.iter())
+            .any(|mark| {
+                matches!(
+                    mark,
+                    Mark::Glyph {
+                        ink: Ink(0., 0., 1.),
+                        ..
+                    }
+                )
+            })
+    }
+
     pub(crate) fn images(&self) -> &[Arc<RenderImage>] {
         &self.images
     }
@@ -676,14 +692,14 @@ impl<'list, 'cache> Decoder<'list, 'cache> {
             let ink = self.graphics.ink;
             match tag {
                 Some("g") => {
-                    let (_, font, _, index, x, y, _, expansion) =
+                    let (_, font, slot, index, x, y, _, expansion) =
                         GlyphRecord::deserialize(item).map_err(invalid)?;
                     let font = self
                         .dl
                         .fonts
                         .get(&font)
                         .ok_or("A glyph references a missing font.")?;
-                    let index = index.ok_or("A glyph has no OpenType/TrueType glyph index.")?;
+                    let index = font.glyph_key(slot, index)?;
                     let (stretch, slant) = font.horizontal(expansion)?;
                     let outline = self.assets.glyph(font, index)?;
                     if !outline.is_empty() {

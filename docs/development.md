@@ -118,7 +118,9 @@ This is a test plan, not a verification report. Use disposable files and a separ
 
 3. Cancel the preview trust prompt to verify that import and Save require no TeX execution. Choose **Save**, cancel the Save dialog once, then save a new `.lus`. Edit a nested section and Save again; only the `.lus` should change. Move the original folder or ZIP away and reopen the saved copy. On trusted input, confirm preview and PDF export resolve relative files. EPS graphics referenced with their extension can be converted in the temporary build using Ghostscript, without enabling shell escape. PDF export runs Biber from the selected TeX Live installation when an imported project uses a local bundled BibTeX bibliography with BibLaTeX. **Export LaTeX…** writes a ZIP with the edited entry source and the original companions.
 
-    The private AMAS sample is not checked in. To repeat the end-to-end import, `.lus` reopen, preview, and PDF export test, set `LUSTRINE_AMAS_ZIP` to the absolute path of the trusted archive and run `cargo test --locked real_amas_import -- --ignored --nocapture`.
+    Imported previews can draw standard TeX Live Type 1 fonts from unreencoded `pdftex.map` entries and preserve LaTeX link colors. EPS images are converted in the private workspace; the native page uses an image for the graphic only, not for the whole page. Unknown font mappings and unsupported drawing operations still take the normal PDF fallback path. Successful intermediate passes can show provisional pages but do not report temporary citation and rerun warnings as final diagnostics.
+
+    The private AMAS sample is not checked in. To repeat the end-to-end import, `.lus` reopen, all-native 27-page preview, and PDF export test, set `LUSTRINE_AMAS_ZIP` to the absolute path of the trusted archive and run `cargo test --locked real_amas_import -- --ignored --nocapture`. Use `RTEX_TEXLIVE_BIN` to select the TeX Live installation to test.
 
 ### Package Store walkthrough
 

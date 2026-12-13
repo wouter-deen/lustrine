@@ -8,6 +8,8 @@ use std::{
 
 use gpui_kit::{FillOptions, FillRule, PathBuilder, PathStyle, Pixels, Point, RenderImage};
 use image::{DynamicImage, Frame, ImageDecoder, ImageFormat, ImageReader, Limits};
+use pdfrum_common::{DiagKind, Diagnostics, kurbo::PathEl};
+use pdfrum_type1::Type1Font;
 use serde::Deserialize;
 use ttf_parser::{Face, GlyphId, OutlineBuilder};
 
@@ -35,7 +37,7 @@ pub(super) struct Font {
 
 impl Font {
     pub(super) fn validate(&self) -> Result<(), String> {
-        if !matches!(self.format.as_str(), "opentype" | "truetype")
+        if !matches!(self.format.as_str(), "opentype" | "truetype" | "type1")
             || self.subfont > 1
             || !(-8000. ..=8000.).contains(&self.slant)
             || !(0. ..=16_000.).contains(&self.extend)
@@ -46,14 +48,32 @@ impl Font {
         }
         if !self.filename.is_absolute()
             || !self.filename.extension().is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("otf") || ext.eq_ignore_ascii_case("ttf")
+                if self.type1() {
+                    ext.eq_ignore_ascii_case("pfb")
+                } else {
+                    ext.eq_ignore_ascii_case("otf") || ext.eq_ignore_ascii_case("ttf")
+                }
             })
         {
             return Err(
-                "rtex did not provide an absolute path to the exact .otf or .ttf font.".into(),
+                "rtex did not provide an absolute path to an exact SFNT or Type 1 font.".into(),
             );
         }
         Ok(())
+    }
+
+    pub(super) fn glyph_key(&self, slot: u32, index: Option<u16>) -> Result<u16, String> {
+        if self.type1() {
+            u8::try_from(slot)
+                .map(u16::from)
+                .map_err(|_| "A Type 1 glyph slot exceeds its 8-bit encoding.".into())
+        } else {
+            index.ok_or_else(|| "A glyph has no OpenType/TrueType glyph index.".into())
+        }
+    }
+
+    fn type1(&self) -> bool {
+        self.format == "type1"
     }
 
     pub(super) fn horizontal(&self, expansion: i32) -> Result<(f64, f64), String> {
@@ -144,10 +164,16 @@ pub(crate) struct FontCache {
 
 struct CachedFont {
     metadata: fs::Metadata,
-    bytes: Box<[u8]>,
+    bytes: usize,
+    program: FontProgram,
     glyphs: HashMap<u16, Arc<[Segment]>>,
     outline_cost: usize,
     last_list: u64,
+}
+
+enum FontProgram {
+    Sfnt(Box<[u8]>),
+    Type1(Box<Type1Font>),
 }
 
 impl FontCache {
@@ -160,7 +186,7 @@ impl FontCache {
 
     fn remove(&mut self, path: &Path) {
         if let Some(font) = self.files.remove(path) {
-            self.bytes -= font.bytes.len();
+            self.bytes -= font.bytes;
             self.outline_cost -= font.outline_cost;
         }
     }
@@ -177,7 +203,7 @@ impl FontCache {
         if let Some(font) = self.files.get_mut(path)
             && same_file(&font.metadata, &metadata)
         {
-            *list_bytes += font.bytes.len();
+            *list_bytes += font.bytes;
             if *list_bytes > MAX_TOTAL_FONT_BYTES {
                 return Err(FONT_LIMIT.into());
             }
@@ -205,12 +231,42 @@ impl FontCache {
                 .ok_or(FONT_LIMIT)?;
             self.remove(&path);
         }
-        self.bytes += bytes.len();
+        let size = bytes.len();
+        let program = if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pfb"))
+        {
+            let mut diagnostics = Diagnostics::with_limit(258);
+            let parsed = Type1Font::parse(&bytes, &Default::default(), &mut diagnostics)
+                .map_err(|e| format!("Invalid Type 1 font {}: {e}", path.display()))?;
+            // The parser expects six bytes even at a valid two-byte PFB terminator.
+            // Missing glyph names are also harmless until TeX uses one of those slots.
+            let terminal = bytes
+                .ends_with(&[0x80, 0x03])
+                .then_some(bytes.len().saturating_sub(2) as u64);
+            if diagnostics.entries().iter().any(|d| match d.what {
+                DiagKind::Type1EncodingGlyphMissing => false,
+                DiagKind::Type1PfbTruncated => terminal.is_none() || d.at != terminal,
+                _ => true,
+            }) || parsed.mm_axes().is_some()
+            {
+                return Err(format!(
+                    "Unsupported or invalid Type 1 font {}: {:?}",
+                    path.display(),
+                    diagnostics.entries()
+                ));
+            }
+            FontProgram::Type1(Box::new(parsed))
+        } else {
+            FontProgram::Sfnt(bytes.into_boxed_slice())
+        };
+        self.bytes += size;
         self.files.insert(
             path.to_owned(),
             CachedFont {
                 metadata,
-                bytes: bytes.into_boxed_slice(),
+                bytes: size,
+                program,
                 glyphs: HashMap::new(),
                 outline_cost: 0,
                 last_list: self.list,
@@ -231,7 +287,10 @@ impl FontCache {
             return Ok(outline.clone());
         }
 
-        let outline = parse_outline(&font.bytes, path, index)?;
+        let outline = match &font.program {
+            FontProgram::Sfnt(bytes) => parse_outline(bytes, path, index)?,
+            FontProgram::Type1(font) => type1_outline(font, index as u8)?,
+        };
         // Charge even empty glyphs for their allocation and map entry.
         let cost = outline.len().max(16);
         while self.outline_cost + cost > MAX_CACHED_OUTLINE_COST {
@@ -284,6 +343,51 @@ fn parse_outline(bytes: &[u8], path: &Path, index: u16) -> Result<Arc<[Segment]>
         segment.normalize(scale);
     }
     Ok(outline.0.into())
+}
+
+fn type1_outline(font: &Type1Font, slot: u8) -> Result<Arc<[Segment]>, String> {
+    let error = || format!("Invalid or oversized Type 1 outline for TeX slot {slot}.");
+    let id = font.code_to_gid(slot).ok_or_else(error)?;
+    let mut diagnostics = Diagnostics::with_limit(1);
+    let (path, _) = font
+        .outline_with_diagnostics(id, &mut diagnostics)
+        .ok_or_else(error)?;
+    if !diagnostics.is_empty() || path.elements().len() > MAX_OUTLINE_SEGMENTS {
+        return Err(error());
+    }
+    let at = |point: pdfrum_common::kurbo::Point| {
+        let p = font.font_matrix() * point;
+        if !(-32. ..=32.).contains(&p.x) || !(-32. ..=32.).contains(&p.y) {
+            return Err(error());
+        }
+        Ok((p.x as f32, p.y as f32))
+    };
+    let mut segments = Vec::with_capacity(path.elements().len());
+    for &el in path.elements() {
+        segments.push(match el {
+            PathEl::MoveTo(p) => {
+                let (x, y) = at(p)?;
+                Segment::Move(x, y)
+            }
+            PathEl::LineTo(p) => {
+                let (x, y) = at(p)?;
+                Segment::Line(x, y)
+            }
+            PathEl::QuadTo(a, p) => {
+                let (ax, ay) = at(a)?;
+                let (x, y) = at(p)?;
+                Segment::Quad(ax, ay, x, y)
+            }
+            PathEl::CurveTo(a, b, p) => {
+                let (ax, ay) = at(a)?;
+                let (bx, by) = at(b)?;
+                let (x, y) = at(p)?;
+                Segment::Cubic(ax, ay, bx, by, x, y)
+            }
+            PathEl::ClosePath => Segment::Close,
+        });
+    }
+    Ok(segments.into())
 }
 
 pub(super) struct Assets<'list, 'cache> {

@@ -23,6 +23,7 @@ use tokio::{
 
 const PASSES: usize = 2;
 const COMPILE_TIMEOUT: Duration = Duration::from_secs(45);
+const BIBER_ALLOWANCE: Duration = Duration::from_secs(30);
 const REAP_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_CONSOLE_BYTES: usize = 1024 * 1024;
@@ -49,6 +50,26 @@ pub(crate) fn pdf(
     path: &Path,
     replace: bool,
 ) -> Result<(), String> {
+    pdf_job(source, bundle, path, replace, |_| {})
+}
+
+#[cfg(test)]
+pub(crate) fn pdf_with_log(source: &str, bundle: &Bundle, path: &Path) -> Result<String, String> {
+    let mut log = None;
+    pdf_job(source, Some(bundle), path, false, |path| {
+        log = Some(fs::read_to_string(path));
+    })?;
+    log.expect("inspected final pass")
+        .map_err(|error| error.to_string())
+}
+
+fn pdf_job(
+    source: &str,
+    bundle: Option<&Bundle>,
+    path: &Path,
+    replace: bool,
+    inspect_log: impl FnOnce(&Path),
+) -> Result<(), String> {
     check_source(source)?;
     if !cfg!(unix) {
         return Err("LuaLaTeX PDF export currently requires a Unix host.".into());
@@ -68,7 +89,7 @@ pub(crate) fn pdf(
         .path()
         .canonicalize()
         .map_err(|e| format!("Cannot resolve the TeX export directory: {e}"))?;
-    for name in ["tmp", "texmf-var", "texmf-cache", "texmf-config"] {
+    for name in ["tmp", "texmf-var", "texmf-config"] {
         fs::create_dir(root.join(name))
             .map_err(|e| format!("Cannot prepare the TeX export directory: {e}"))?;
     }
@@ -97,6 +118,9 @@ pub(crate) fn pdf(
         (root.clone(), "main.tex", root.clone())
     };
 
+    // TeX Live 2026 checks Lua file writes against TEXMFOUTPUT under openout_any=p.
+    fs::create_dir(output.join("texmf-cache"))
+        .map_err(|error| format!("Cannot prepare the private LuaLaTeX font cache: {error}"))?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
@@ -109,7 +133,7 @@ pub(crate) fn pdf(
         if let Some(bundle) = bundle {
             bundle.prepare_graphics(&project).await?;
         }
-        let deadline = Instant::now() + COMPILE_TIMEOUT;
+        let mut deadline = Instant::now() + COMPILE_TIMEOUT;
         let mut passes = PASSES;
         let mut pass = 1;
         while pass <= passes {
@@ -128,17 +152,19 @@ pub(crate) fn pdf(
             run_tool(
                 &mut tex.command(&root, &project, &output, entry.as_os_str()),
                 &format!("LuaLaTeX pass {pass}/{passes}"),
-                deadline,
+                deadline.min(Instant::now() + COMPILE_TIMEOUT),
             )
             .await?;
             if pass == 1 && bundle.is_some() {
                 // The separate, initially empty output directory excludes archived .bcf files.
                 let control = compiled.with_extension("bcf");
                 if has_local_bibliography(&control, &project)? {
+                    // Reserve time for the added bibliography tool and its extra TeX pass.
+                    deadline += BIBER_ALLOWANCE;
                     run_tool(
                         &mut tex.biber_command(&root, &project, &output, &control)?,
                         "Biber",
-                        deadline,
+                        deadline.min(Instant::now() + BIBER_ALLOWANCE),
                     )
                     .await?;
                     // Read the new .bbl, then resolve references produced while reading it.
@@ -151,6 +177,7 @@ pub(crate) fn pdf(
     })?;
 
     let mut pdf = open_pdf(&compiled)?;
+    inspect_log(&compiled.with_extension("log"));
     publish(path, replace, |output| {
         let count = io::copy(&mut (&mut pdf).take(MAX_FILE_BYTES + 1), output)?;
         if count > MAX_FILE_BYTES {
@@ -351,7 +378,7 @@ impl Tex {
     }
 
     fn command(&self, root: &Path, project: &Path, output: &Path, main: &OsStr) -> Command {
-        let mut command = self.limited_command(root, project, output);
+        let mut command = self.limited_command(root, project, output, "32768");
         let mut output_arg = OsString::from("-output-directory=");
         output_arg.push(output);
         command
@@ -382,7 +409,9 @@ impl Tex {
                 binary.display()
             ));
         }
-        let mut command = self.limited_command(root, project, output);
+        // MacTeX's universal Biber extracts a native executable exceeding the
+        // TeX pass's file limit. Keep a separate bounded allowance for this step.
+        let mut command = self.limited_command(root, project, output, "262144");
         // Biber finds the .bcf in the output directory and data files relative to the project.
         // Pass a basename: older Biber versions prepend the output directory to its log path.
         command
@@ -394,15 +423,16 @@ impl Tex {
         Ok(command)
     }
 
-    fn limited_command(&self, root: &Path, project: &Path, output: &Path) -> Command {
+    fn limited_command(&self, root: &Path, project: &Path, output: &Path, blocks: &str) -> Command {
         let mut command = Command::new("/bin/sh");
         // Install a hard per-file limit before exec. The shell sees only fixed code; the binary
         // path and arguments are separate words. sh implementations use 512- or 1024-byte blocks.
         command
             .args([
                 "-c",
-                "ulimit -f 32768 || exit 125; exec \"$@\"",
+                "ulimit -f \"$1\" || exit 125; shift; exec \"$@\"",
                 "lustrine-export",
+                blocks,
             ])
             .current_dir(project)
             .env_clear()
@@ -412,7 +442,7 @@ impl Tex {
             .env("TMPDIR", root.join("tmp"))
             .env("XDG_CACHE_HOME", root.join("cache"))
             .env("TEXMFVAR", root.join("texmf-var"))
-            .env("TEXMFCACHE", root.join("texmf-cache"))
+            .env("TEXMFCACHE", output.join("texmf-cache"))
             .env("TEXMFCONFIG", root.join("texmf-config"))
             .env("TEXMFOUTPUT", output)
             .stdin(Stdio::null())
@@ -481,10 +511,7 @@ async fn run_tool(command: &mut Command, step: &str, deadline: Instant) -> Resul
 }
 
 fn timeout_message() -> String {
-    format!(
-        "PDF compilation exceeded {} seconds across all steps.",
-        COMPILE_TIMEOUT.as_secs()
-    )
+    "PDF compilation exceeded its time limit.".into()
 }
 
 async fn read_console(

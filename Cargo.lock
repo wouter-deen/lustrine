@@ -3757,6 +3757,8 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
+ "pdfrum-common",
+ "pdfrum-type1",
  "rusqlite",
  "serde",
  "serde_json",
@@ -4786,6 +4788,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "pdfrum-common"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8085a06ea0cd26d607b71519182f7c918608ae18d9d8378d2156ec258119cad6"
+dependencies = [
+ "kurbo 0.13.1",
+]
+
+[[package]]
+name = "pdfrum-type1"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26d1c1d4896097f7aa47076b3fbcd71bd597d8c3b407795b7fb5e2c6069bb432"
+dependencies = [
+ "pdfrum-common",
+ "read-fonts 0.44.0",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5506,6 +5528,17 @@ name = "read-fonts"
 version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "046a7d674daf459825b32f5062056d6882db0d2f5a479fbd76ccfc870ac18709"
+dependencies = [
+ "bytemuck",
+ "font-types 0.12.7",
+ "once_cell",
+]
+
+[[package]]
+name = "read-fonts"
+version = "0.44.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d5a0cf4bb6cbce4c29756270d189a5e400ac05e91192161d83a0bcb6e68492e8"
 dependencies = [
  "bytemuck",
  "font-types 0.12.7",

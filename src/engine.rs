@@ -1,6 +1,7 @@
 //! Typesetting for trusted scratch source only. The temporary project and disabled shell
 //! escape are not a sandbox: LuaLaTeX can still access files as the current user.
 
+mod compat;
 mod live;
 pub(crate) use live::{LiveEvent, LiveFragment, LivePage, Source, run_live};
 
@@ -189,9 +190,20 @@ impl TempProject {
         })
     }
 
+    #[cfg(test)]
     async fn start(&self) -> Result<(Child, ProcessGroup), String> {
+        self.start_with_support(None).await
+    }
+
+    async fn start_with_support(
+        &self,
+        support: Option<&Path>,
+    ) -> Result<(Child, ProcessGroup), String> {
         check_version(self.config.command(&self.root, &self.project)).await?;
         let mut command = self.config.command(&self.root, &self.project);
+        if let Some(support) = support {
+            command.env("RTEX_TEXDIR", support);
+        }
         // Opening the session already schedules the initial background pass.
         command
             .arg("serve")

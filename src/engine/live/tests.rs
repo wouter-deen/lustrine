@@ -325,6 +325,55 @@ fn stale_capture_uses_snapshot_revision_and_anchors_current_paragraphs() {
 }
 
 #[test]
+fn provisional_citation_diagnostics_do_not_replace_final_layout_warnings() {
+    run(async {
+        let (events, mut output) = mpsc::channel(10);
+        let mut dialogue = Dialogue::new(1, &events);
+        let report = |message| {
+            json!({"event": "Diagnostics", "source": "background", "items": [
+                {"severity": "warning", "message": message}
+            ]})
+        };
+        event(&mut dialogue, report("Citation 'key' undefined")).await;
+        event(
+            &mut dialogue,
+            layout(
+                1,
+                1,
+                1,
+                vec![page(1, true)],
+                json!({"state": "Converging", "pass": 1, "reasons": ["another pass is running"]}),
+            ),
+        )
+        .await;
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            LiveEvent::Layout {
+                converged: false,
+                ..
+            }
+        ));
+        assert!(output.try_recv().is_err());
+        event(&mut dialogue, report("A persistent document warning")).await;
+        event(
+            &mut dialogue,
+            layout(1, 2, 1, vec![], json!({"state": "Converged"})),
+        )
+        .await;
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            LiveEvent::Layout {
+                converged: true,
+                ..
+            }
+        ));
+        assert!(
+            matches!(output.try_recv().unwrap(), LiveEvent::Status { message, .. } if message == "A persistent document warning")
+        );
+    });
+}
+
+#[test]
 fn error_and_unmapped_passes_repair_the_next_delta_without_replacing_preview() {
     run(async {
         let (events, mut output) = mpsc::channel(10);
