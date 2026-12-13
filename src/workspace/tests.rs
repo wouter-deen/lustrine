@@ -329,6 +329,15 @@ fn new_section_tracks_typing_in_its_first_paragraph(app: &mut TestAppContext) {
 }
 
 fn wait_for_frame(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, revision: u64) {
+    wait_for_preview_frame(workspace, cx, revision, |_| true);
+}
+
+fn wait_for_preview_frame(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    revision: u64,
+    matches: impl Fn(&Frame) -> bool,
+) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
     loop {
         cx.run_until_parked();
@@ -338,7 +347,7 @@ fn wait_for_frame(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, rev
                 workspace
                     .frame
                     .as_ref()
-                    .is_some_and(|frame| frame.revision >= revision),
+                    .is_some_and(|frame| frame.revision >= revision && matches(frame)),
                 workspace
                     .message
                     .clone()
@@ -2594,6 +2603,83 @@ fn paste_saved_link_and_drag_attaches_and_cites_at_the_drop_point(app: &mut Test
         );
     });
     assert_eq!(reference_library::load(data.path()).unwrap(), source);
+}
+
+#[gpui::test]
+#[ignore = "requires rtex 0.0.9 and TeX Live with BibLaTeX and Biber"]
+fn first_literal_citation_restarts_running_preview_without_a_prompt(app: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    crate::reference_library::replace(data.path(), "", r"@online{story, title={A local story}, organization={News Desk}, url={https://example.com/story}}
+@book{raw, title={\textit{Needs trust}}}").unwrap();
+    let (workspace, mut cx) = open_workspace(app, px(1200.), data.path());
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            let mut document = Document::new();
+            document.replace_section_source(None, "A cited story.".into());
+            // A second page can appear only after Biber resolves and prints the entry.
+            document.preamble = r"\AtEveryBibitem{\global\let\FixturePrinted\relax}
+\AtEndDocument{\ifdefined\FixturePrinted\newpage Bibliography printed.\fi}"
+                .into();
+            view.replace_document(document, window, cx);
+            view.trusted = true;
+            view.request_live_preview(window, cx);
+        })
+    });
+    wait_for_frame(&workspace, &mut cx, 0);
+    let tab = bounds(&mut cx, "references-tab");
+    cx.simulate_click(tab.center(), Modifiers::default());
+    let library = bounds(&mut cx, "reference-library");
+    cx.simulate_click(library.center(), Modifiers::default());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while cx.debug_bounds("reference-entry-1").is_none() {
+        assert!(Instant::now() < deadline, "library rows did not load");
+        thread::sleep(Duration::from_millis(10));
+        cx.run_until_parked();
+    }
+
+    drag_section_row(&mut cx, "reference-entry-0", "section-source", 0.1);
+    assert!(!app.has_pending_prompt());
+    cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        assert!(view.trusted);
+        assert!(
+            view.flight.borrow().is_some(),
+            "attaching a literal entry paused preview"
+        );
+        assert!(
+            view.history
+                .document()
+                .generate()
+                .source
+                .contains(r"\cite{story}")
+        );
+    });
+    wait_for_preview_frame(&workspace, &mut cx, 1, |frame| {
+        matches!(
+            frame.timing,
+            Timing::Layout {
+                converged: true,
+                ..
+            }
+        ) && frame.pages.len() == 2
+    });
+
+    drag_section_row(&mut cx, "reference-entry-1", "section-source", 0.1);
+    cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        assert!(!view.trusted);
+        assert!(
+            view.flight.borrow().is_none(),
+            "raw BibTeX reached the running worker"
+        );
+        assert!(
+            view.history
+                .document()
+                .generate()
+                .source
+                .contains(r"\cite{raw}")
+        );
+    });
 }
 
 #[gpui::test]

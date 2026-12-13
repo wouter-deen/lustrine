@@ -6,6 +6,11 @@
 
 Regenerated the icons from the square artwork. On macOS, iconutil and ImageMagick decoded all 10 macOS, 11 Windows and 8 Linux images at expected sizes with transparent top-left pixels. Reviewed 16 and 128 px macOS and Linux renders. Editor diagnostics were clean, but formatting flagged src/doi.rs and unrelated References compilation errors in src/workspace/writing_ui.rs blocked strict Clippy, tests, build and launch. Native launcher behavior was not verified.
 
+## Live preview after the first citation
+
+- Attaching a literal library entry now restages an already-running preview without another **Start live** click. A paused or untrusted preview remains paused; raw `.bib` imports and library entries with non-literal content still require trust. The GPUI/rtex regression dropped the first reference into a running document, waited for Biber to produce a resolved bibliography, and verified that dropping a TeX-bearing entry still pauses the worker.
+- On Apple Silicon macOS 27.2.1 with rtex 0.0.9 and TeX Live 2022, formatting, strict Clippy, editor diagnostics, `git diff --check`, the locked build, **234 standard tests**, **26 opt-in TeX/preview/export tests**, the installed completion catalog, and an isolated launch smoke passed. Both benchmarks passed: 14.75–16.48 s to the first blank frame with `biblatex` (1.15–1.32 s without), and 156/156 fast typing frames at 3.18 ms median pipeline latency. The private AMAS sample, network lookups, manual visual walkthrough, and other platforms were not rerun.
+
 ## Paste and drag references — operator review
 
 - Opening References focuses the paste field. A DOI or public page link is saved directly to the Library, or surfaced from the existing offline collection. Dragging the saved row places a citation at the release point and attaches a document copy only when needed. Both changes share one undo step. The [walkthrough](development.md#references-walkthrough) explains the metadata sources and the manual fallback.

@@ -66,6 +66,7 @@ pub(super) struct ReferenceDrag {
 pub(super) struct DropCitation {
     pub(super) key: String,
     pub(super) bundle: Option<Arc<Bundle>>,
+    pub(super) needs_trust: bool,
 }
 
 struct Catalog {
@@ -193,11 +194,25 @@ impl Workspace {
         state.snapshot = bundle.clone();
     }
 
-    pub(super) fn pause_for_external_references(&mut self) {
-        self.stop_worker();
-        self.session += 1;
-        self.trust_pending = false;
-        self.trusted = false;
+    pub(super) fn refresh_reference_preview(
+        &mut self,
+        needs_trust: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if needs_trust {
+            // Raw BibTeX can execute TeX. Do not feed it into a trusted worker
+            // just because the user dragged a title from the library.
+            if self.stop_worker() {
+                self.message = Some("Preview paused after adding raw BibTeX. Start live again only if you trust the source.".into());
+            }
+            self.session += 1;
+            self.trust_pending = false;
+            self.trusted = false;
+            cx.notify();
+        } else {
+            self.recheck_preview_bundle(window, cx);
+        }
     }
 
     pub(super) fn prepare_reference_drop(
@@ -274,6 +289,7 @@ impl Workspace {
             return Ok(DropCitation {
                 key: key.into(),
                 bundle: None,
+                needs_trust: false,
             });
         }
         if document_entries().any(|(_, existing)| existing.key.eq_ignore_ascii_case(&entry.key)) {
@@ -293,6 +309,7 @@ impl Workspace {
         Ok(DropCitation {
             key: entry.key.clone(),
             bundle: Some(bundle),
+            needs_trust: !bibtex::is_literal_reference(&drag.entry),
         })
     }
 
@@ -522,14 +539,14 @@ impl Workspace {
         &mut self,
         target: &Target,
         added: &str,
-        external: bool,
+        needs_trust: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         self.sync_references();
         let old = self.references.source(target)?;
         let source = merge_bibtex(&old, added)?;
-        self.commit_references(target, &old, source, external, window, cx)
+        self.commit_references(target, &old, source, needs_trust, window, cx)
     }
 
     fn commit_references(
@@ -537,7 +554,7 @@ impl Workspace {
         target: &Target,
         expected: &str,
         source: String,
-        external: bool,
+        needs_trust: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
@@ -559,14 +576,8 @@ impl Workspace {
                     source,
                 )?;
                 if self.edit(|doc| doc.latex_project = Some(bundle), cx) {
-                    if external {
-                        // Library and file imports may contain TeX. Do not feed new data to
-                        // a running trusted session without another explicit trust decision.
-                        self.pause_for_external_references();
-                    } else {
-                        self.recheck_preview_bundle(window, cx);
-                    }
-                    self.references.status = Some(if external {
+                    self.refresh_reference_preview(needs_trust, window, cx);
+                    self.references.status = Some(if needs_trust {
                         "Added to the document. Start live preview again to trust the new BibTeX."
                             .into()
                     } else {
@@ -629,7 +640,8 @@ impl Workspace {
             "Looking up DOI metadata…",
             task,
             move |view, (source, cached), window, cx| {
-                view.append_references(&target, &source, cached, window, cx)
+                let needs_trust = cached && !bibtex::is_literal_reference(&source);
+                view.append_references(&target, &source, needs_trust, window, cx)
             },
             window,
             cx,
@@ -1332,8 +1344,13 @@ impl Render for EntryDialog {
                                         .update(cx, |view, cx| {
                                             view.sync_references();
                                             let target = view.references.target(Scope::Document);
+                                            let needs_trust = !bibtex::is_literal_reference(source);
                                             view.append_references(
-                                                &target, source, true, window, cx,
+                                                &target,
+                                                source,
+                                                needs_trust,
+                                                window,
+                                                cx,
                                             )
                                         })
                                         .map_err(|error| error.to_string())

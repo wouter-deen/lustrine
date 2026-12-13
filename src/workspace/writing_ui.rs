@@ -406,7 +406,11 @@ impl Workspace {
         let Some(offset) = offset.filter(|&offset| text.is_char_boundary(offset)) else {
             return;
         };
-        let DropCitation { key, bundle } = match self.prepare_reference_drop(drag) {
+        let DropCitation {
+            key,
+            bundle,
+            needs_trust,
+        } = match self.prepare_reference_drop(drag) {
             Ok(citation) => citation,
             Err(error) => {
                 self.projects.notice = Some(error);
@@ -447,7 +451,7 @@ impl Workspace {
             cx,
         ) {
             if attached {
-                self.pause_for_external_references();
+                self.refresh_reference_preview(needs_trust, window, cx);
             }
             // set_value updates Kit without sending a second edit event to history.
             self.source_editor()

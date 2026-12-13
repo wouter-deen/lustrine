@@ -17,7 +17,22 @@ pub(crate) struct Entry {
 /// closing delimiter. Single literals display without their outer delimiters;
 /// macros and concatenations are shown as written.
 pub(crate) fn parse(source: &str) -> Result<Vec<Entry>, String> {
-    let mut parser = Parser { source, pos: 0 };
+    parse_records(source, false)
+}
+
+/// Recognition of the literal metadata subset used by the app's reference
+/// generators. This is not a sanitizer or a sandbox for running LaTeX.
+pub(crate) fn is_literal_reference(source: &str) -> bool {
+    let source = source.trim();
+    matches!(parse_records(source, true).as_deref(), Ok([entry]) if entry.range == (0..source.len()))
+}
+
+fn parse_records(source: &str, literal_only: bool) -> Result<Vec<Entry>, String> {
+    let mut parser = Parser {
+        source,
+        pos: 0,
+        literal_only,
+    };
     let mut entries = Vec::new();
     while let Some(next) = source[parser.pos..].find(['@', '%']) {
         parser.pos += next;
@@ -56,6 +71,9 @@ pub(crate) fn parse(source: &str) -> Result<Vec<Entry>, String> {
             parser.comment()?;
             continue;
         }
+        if literal_only && (start != 0 || !is_literal_kind(kind)) {
+            return Err(parser.error("expected one literal reference"));
+        }
         parser.bump(); // { or (
         parser.skip_trivia();
         if kind.eq_ignore_ascii_case("string") {
@@ -71,9 +89,103 @@ pub(crate) fn parse(source: &str) -> Result<Vec<Entry>, String> {
     Ok(entries)
 }
 
+fn is_literal_kind(kind: &str) -> bool {
+    [
+        "article",
+        "book",
+        "dataset",
+        "incollection",
+        "inproceedings",
+        "misc",
+        "online",
+        "proceedings",
+        "software",
+        "techreport",
+        "thesis",
+        "unpublished",
+    ]
+    .iter()
+    .any(|name| kind.eq_ignore_ascii_case(name))
+}
+
+fn is_literal_field(name: &str, value: &str) -> bool {
+    if name.eq_ignore_ascii_case("url") || name.eq_ignore_ascii_case("doi") {
+        // Biber treats these fields as verbatim. Allow URL punctuation, but
+        // neither TeX delimiters nor alternate executable URL schemes.
+        return !value.contains(['{', '}', '\\', '^'])
+            && !value
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace())
+            && if name.eq_ignore_ascii_case("url") {
+                url::Url::parse(value)
+                    .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+            } else {
+                crate::doi::normalize(value).is_ok_and(|doi| doi.eq_ignore_ascii_case(value))
+            };
+    }
+    [
+        "title",
+        "author",
+        "editor",
+        "journal",
+        "journaltitle",
+        "booktitle",
+        "publisher",
+        "organization",
+        "institution",
+        "year",
+        "date",
+        "urldate",
+        "month",
+        "volume",
+        "number",
+        "issue",
+        "pages",
+        "eid",
+        "series",
+        "howpublished",
+        "note",
+    ]
+    .iter()
+    .any(|field| name.eq_ignore_ascii_case(field))
+        && is_literal_text(value)
+}
+
+fn is_literal_text(mut value: &str) -> bool {
+    // These are fixed text escapes, not arbitrary commands with arguments.
+    const TEXT_ESCAPES: &[&str] = &[
+        r"\textbackslash{}",
+        r"\textbraceleft{}",
+        r"\textbraceright{}",
+        r"\textasciitilde{}",
+        r"\textasciicircum{}",
+        r"\textless{}",
+        r"\textgreater{}",
+        r"\#",
+        r"\$",
+        r"\%",
+        r"\&",
+        r"\_",
+    ];
+    while let Some(index) = value.find(|ch: char| {
+        matches!(ch, '\\' | '#' | '$' | '%' | '&' | '_' | '^' | '~')
+            || (ch.is_control() && !matches!(ch, '\r' | '\n' | '\t'))
+    }) {
+        let Some(rest) = TEXT_ESCAPES
+            .iter()
+            .find_map(|escape| value[index..].strip_prefix(escape))
+        else {
+            return false;
+        };
+        value = rest;
+    }
+    true
+}
+
 struct Parser<'a> {
     source: &'a str,
     pos: usize,
+    literal_only: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -81,6 +193,13 @@ impl<'a> Parser<'a> {
         let key = self.token(is_token_char);
         if key.is_empty() {
             return Err(self.error(format!("expected a citation key in @{kind}")));
+        }
+        if self.literal_only
+            && !key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_:./+".contains(&byte))
+        {
+            return Err(self.error("expected a literal citation key"));
         }
         let (mut title, mut author, mut year, mut doi, mut url) = (None, None, None, None, None);
         let (mut container, mut publisher) = (None, None);
@@ -145,16 +264,26 @@ impl<'a> Parser<'a> {
         if !self.take('=') {
             return Err(self.error(format!("expected '=' after '{name}'")));
         }
-        Ok((name, self.value()?))
+        let value = self.value()?;
+        if self.literal_only && !is_literal_field(name, value) {
+            return Err(self.error("expected a literal metadata field"));
+        }
+        Ok((name, value))
     }
 
     fn value(&mut self) -> Result<&'a str, String> {
         self.skip_trivia();
         let start = self.pos;
+        if self.literal_only && !matches!(self.peek(), Some('{' | '"' | '0'..='9')) {
+            return Err(self.error("expected a literal value, not a string macro"));
+        }
         let first = self.atom()?;
         self.skip_trivia();
         if !self.take('#') {
             return Ok(first);
+        }
+        if self.literal_only {
+            return Err(self.error("expected a literal value without concatenation"));
         }
         loop {
             self.skip_trivia();
@@ -416,6 +545,34 @@ mod tests {
             edited,
             [prefix, "@book{replacement}", gap, second, suffix].concat()
         );
+    }
+
+    #[test]
+    fn live_preview_recognizes_literal_reference_metadata() {
+        assert!(is_literal_reference(
+            r"@online{web:example, title={Café \& {LaTeX}},
+            author={{Research and Publishing}}, organization={Publisher}, date={2026-04-04},
+            url={https://example.org/news?id=1&name=caf%C3%A9#section}, year=2026}"
+        ));
+        assert!(is_literal_reference(
+            r#"@article{doi:10.1234/42, title="Methods", doi={10.1234/42},
+            journal={Research}, pages={15--19}, volume={3}, number={1}}"#
+        ));
+        for raw in [
+            r"@misc{key, title={\input{notes}}}",
+            r"@misc{key, title={{\csname input\endcsname}}}",
+            r"@misc{key, title={\textbackslash{}\input{notes}}}",
+            r"@misc{key, title={^^5cinput}}",
+            r"@book{key, title=macroname}",
+            r"@book{key, title={One} # {Two}}",
+            r"@book{key, crossref={other}}",
+            r"@book{key, title={One}} @preamble{{\input{notes}}}",
+            r"@online{key, url={run:command}}",
+            r"@online{key, url={https://example.org/\input}}",
+            r"@book{key, doi={10.1234/^^5cinput}}",
+        ] {
+            assert!(!is_literal_reference(raw), "{raw}");
+        }
     }
 
     #[test]
