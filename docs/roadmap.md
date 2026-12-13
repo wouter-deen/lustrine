@@ -1,8 +1,8 @@
 # Roadmap
 
-The operator approved **v0.0.3 — Real-time Preview**, authorized **Phase 2** for **v0.1.0 — Document Foundation**, and has authorized **Phase 3** for **v0.2.0 — Writing Experience**. Stop at the v0.2.0 review boundary. Do not begin **v0.3.0 — Mathematics and styling** without explicit operator approval.
+The operator approved **v0.0.3 — Real-time Preview**, authorized **Phase 2** for **v0.1.0 — Document Foundation**, and authorized **Phase 3** for **v0.2.0 — Writing Experience**. The operator separately authorized the **v0.4.0 — References** checklist against the current writing baseline. This does not open **v0.3.0 — Mathematics and styling** or **v0.5.0 — Academic Alpha**. Stop at the References review boundary.
 
-## v0.2.0 — Writing Experience (current release)
+## v0.2.0 — Writing Experience (current baseline)
 
 Phase 3 provides one native GPUI Kit code editor with line numbers. It shows the immediate body of the selected section as LaTeX, excluding that section's title, children, and siblings; the root source is the leading content before the first section. Users type LaTeX directly, without block cards, block-type dropdowns, or slash commands. A nested sidebar provides the section tree and actions to add a section, subsection, or subsubsection. A new item is named in a separate one-line field; Enter focuses its source. An always-visible icon rail switches the sidebar between the outline, Document settings, and Package Store. New/Open are in the File menu. Details retains author and custom preamble, while Project history in the title bar provides recents and recovery when entries exist. The app follows system appearance at launch and on change, using Kit's default theme with a shared gray highlight for the selected rail icon and outline row.
 
@@ -24,6 +24,10 @@ The operator approved **fine-grained page layout and numeric body size** as anot
 - Whole-document preview and export retain their trust prompts.
 
 Passing checks does not approve v0.3.0.
+
+## v0.4.0 — References (separately authorized)
+
+Review the device-local global library and document-owned BibTeX, manual and DOI entry, duplicate handling, the citation picker, and the style and bibliography output. The [References walkthrough](development.md#references-walkthrough) covers both native and imported projects. This milestone does not add broader styling or academic authoring features.
 
 ## v0.1.0 — Document Foundation (completed; Phase 2 history)
 
@@ -55,7 +59,7 @@ Verify genuine rtex/LuaLaTeX output, decoded into exact OpenType/TrueType glyph 
 ## Subsequent planned releases
 
 - **v0.3.0 — Mathematics and styling:** advanced equation workflows, templates, document settings, light theme, editor/split/preview view modes, and human-readable diagnostics.
-- **v0.4.0 — References:** reference management, metadata, citation workflows and bibliography generation.
+
 - **v0.5.0 — Academic Alpha:** figures, tables, cross-references, academic templates, integrated reliability and performance work.
 
-These are planned milestones, not current-release features or commitments. Do not cross the v0.3.0 review gate without explicit authorization, or begin Phase 5 and commercial feature development without separate authorization. See [Architecture](architecture.md), [Rendering](rendering.md) and [Performance](performance.md).
+These are planned milestones, not current-release features or commitments. Do not start either without separate authorization. See [Architecture](architecture.md), [Rendering](rendering.md) and [Performance](performance.md).

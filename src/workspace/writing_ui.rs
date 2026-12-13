@@ -26,6 +26,7 @@ use crate::document::{Block, BlockKind, Document, MAX_SOURCE_BYTES};
 
 use super::{
     EditTarget, Workspace,
+    citation_picker::valid_citation_key,
     latex_catalog::{Catalog, InstalledCatalog, project_sources},
     latex_completion::{LatexCompletion, accepted_completion},
     sections::{SectionDrop, SectionMove, child_insertion, section_branch, section_parent},
@@ -278,6 +279,42 @@ impl Workspace {
     pub(super) fn focus_body(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.source_editor()
             .update(cx, |editor, cx| editor.focus(window, cx));
+    }
+
+    pub(super) fn insert_citation(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.target != EditTarget::Body
+            || self.projects.edits_blocked()
+            || !valid_citation_key(key)
+        {
+            return;
+        }
+        let source = self.source_editor().clone();
+        let before = self.body_bookmark(cx).selection;
+        let replaced = source.update(cx, |editor, cx| {
+            if editor.marked_text_range(window, cx).is_some()
+                || !editor
+                    .text()
+                    .bytes()
+                    .eq(self.writing.editors.source_text.bytes())
+            {
+                // Leave IME preedit and queued editor edits to the normal editing path.
+                return false;
+            }
+            // Use the active selection only; a citation is a single insertion.
+            editor.set_selected_range_with_direction(before.range.clone(), before.reversed, cx);
+            editor.replace(format!(r"\cite{{{key}}}"), window, cx);
+            true
+        });
+        if replaced {
+            // The queued InputEditsEvent stores the citation as its own undo step.
+            self.writing.editors.source_selection = before;
+            self.focus_body(window, cx);
+        }
     }
 
     fn body_bookmark(&self, cx: &App) -> Bookmark {
@@ -859,6 +896,7 @@ impl Workspace {
         self.settings_panel
             .sync(self.history.document().settings, window, cx);
         self.document_changed(cx);
+        self.recheck_preview_bundle(window, cx);
         self.restore_editor(bookmark, window, cx);
     }
 
@@ -898,7 +936,7 @@ impl Workspace {
     pub(super) fn writing_surface(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let readonly = self.projects.edits_blocked();
         let details = self.target != EditTarget::Body;
-        let imported = self.history.document().latex_project.as_deref();
+        let imported = self.history.document().imported_latex();
         let name = if self.selected_section().is_some() {
             "Section name"
         } else {
@@ -921,46 +959,55 @@ impl Workspace {
                 view.history_step(true, window, cx);
                 cx.stop_propagation();
             }))
-            .when_some(
-                imported.filter(|_| self.selected_section().is_none()),
-                |pane, bundle| pane.child(Label::new(bundle.main().to_owned())),
-            )
-            .when(
-                imported.is_none() || self.selected_section().is_some(),
-                |pane| {
-                    pane.child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .items_center()
-                            .child(div().flex_1().min_w_0().when(!details, |header| {
-                                header.child(Label::new(name)).child(
-                                    div().debug_selector(|| "section-name".into()).child(
-                                        Input::new(self.section_name_input())
-                                            .readonly(readonly)
-                                            .aria_label(name),
-                                    ),
-                                )
-                            }))
-                            .when(imported.is_none(), |header| {
-                                header.child(
-                                    Button::new("section-details")
-                                        .ghost()
-                                        .small()
-                                        .label(if details { "Back to source" } else { "Details" })
-                                        .disabled(readonly)
-                                        .on_click(cx.listener(|view, _, window, cx| {
-                                            let target = if view.target == EditTarget::Body {
-                                                EditTarget::Author
-                                            } else {
-                                                EditTarget::Body
-                                            };
-                                            view.set_target(target, true, window, cx);
-                                        })),
-                                )
-                            }),
-                    )
-                },
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_1().min_w_0().when(!details, |header| {
+                        if let Some(bundle) = imported.filter(|_| self.selected_section().is_none())
+                        {
+                            header.child(Label::new(bundle.main().to_owned()))
+                        } else {
+                            header.child(Label::new(name)).child(
+                                div().debug_selector(|| "section-name".into()).child(
+                                    Input::new(self.section_name_input())
+                                        .readonly(readonly)
+                                        .aria_label(name),
+                                ),
+                            )
+                        }
+                    }))
+                    .when(!details, |header| {
+                        header.child(
+                            Button::new("section-cite")
+                                .debug_selector(|| "section-cite".into())
+                                .ghost()
+                                .small()
+                                .label("Cite…")
+                                .disabled(readonly)
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.open_citation_picker(window, cx);
+                                })),
+                        )
+                    })
+                    .when(imported.is_none(), |header| {
+                        header.child(
+                            Button::new("section-details")
+                                .ghost()
+                                .small()
+                                .label(if details { "Back to source" } else { "Details" })
+                                .disabled(readonly)
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    let target = if view.target == EditTarget::Body {
+                                        EditTarget::Author
+                                    } else {
+                                        EditTarget::Body
+                                    };
+                                    view.set_target(target, true, window, cx);
+                                })),
+                        )
+                    }),
             )
             .when(!details, |pane| {
                 pane.child(

@@ -960,7 +960,7 @@ fn check_decoded_path(path: PathBuf) -> Result<PathBuf, &'static str> {
     Ok(path)
 }
 
-fn data_directory() -> Result<PathBuf, String> {
+pub(crate) fn data_directory() -> Result<PathBuf, String> {
     if let Some(directory) = nonempty_env("LUSTRINE_DATA_DIR") {
         return Ok(directory);
     }

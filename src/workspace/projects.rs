@@ -82,6 +82,13 @@ impl Projects {
             .map_or(self.edited, |baseline| baseline != document)
     }
 
+    pub(super) fn reference_directory(&self) -> Result<PathBuf, String> {
+        self.worker
+            .0
+            .clone()
+            .map_or_else(storage::data_directory, Ok)
+    }
+
     pub(super) fn edits_blocked(&self) -> bool {
         self.file_action == FileAction::Blocking
     }
@@ -361,7 +368,7 @@ impl Workspace {
         let replace = known_path.is_some();
         let picker = known_path.is_none().then(|| {
             let document = self.history.document();
-            let name = if document.latex_project.is_some() {
+            let name = if document.imported_latex().is_some() {
                 document.title.as_str()
             } else {
                 "Untitled"

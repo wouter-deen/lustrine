@@ -1,7 +1,8 @@
-use std::{cell::RefCell, rc::Rc, thread};
+use std::{cell::RefCell, rc::Rc, sync::Arc, thread};
 
 use tokio::sync::{mpsc, oneshot, watch};
 
+mod citation_picker;
 mod document_settings;
 mod latex_catalog;
 mod latex_completion;
@@ -9,6 +10,8 @@ mod latex_symbols;
 mod package_backend;
 mod packages;
 mod projects;
+mod reference_forms;
+mod references;
 mod sections;
 mod sidebar;
 mod writing_ui;
@@ -47,6 +50,7 @@ use gpui_kit::{
 use crate::{
     document::{Document, History},
     engine::Source,
+    latex_project::Bundle,
     preview::{self, Drawing, Frame, PreparedPage, Timing, Update},
 };
 
@@ -67,6 +71,7 @@ pub(crate) struct Workspace {
     writing: WritingState,
     sections: SectionTree,
     packages: packages::Packages,
+    references: references::References,
     settings_panel: SettingsPanel,
     trusted: bool,
     trust_pending: bool,
@@ -119,6 +124,7 @@ impl EditTarget {
 struct Compilation {
     source: watch::Sender<Source>,
     done: oneshot::Receiver<()>,
+    bundle: Option<Arc<Bundle>>,
 }
 
 impl Workspace {
@@ -170,6 +176,7 @@ impl Workspace {
             writing,
             sections,
             packages: packages::Packages::new(window, cx),
+            references: references::References::new(window, cx),
             trusted: true,
             trust_pending: false,
             sidebar_open: true,
@@ -266,7 +273,12 @@ impl Workspace {
         self.writing.refresh_completions(cx);
         self.source_revision += 1;
         self.message = None;
-        if let Some(flight) = self.flight.borrow().as_ref() {
+        if self.sidebar_open && self.sidebar_panel == SidebarPanel::References {
+            self.sync_references();
+        }
+        if let Some(flight) = self.flight.borrow().as_ref()
+            && Bundle::same_snapshot(&flight.bundle, &self.history.document().latex_project)
+        {
             flight.source.send_replace(self.source());
         }
         self.autosave_document(cx);
@@ -293,10 +305,14 @@ impl Workspace {
         self.trusted = false;
         self.trust_pending = false;
         self.settings_panel = SettingsPanel::new(document.settings, window, cx);
-        if document.latex_project.is_some() && self.sidebar_panel == SidebarPanel::Settings {
+        if document.imported_latex().is_some() && self.sidebar_panel == SidebarPanel::Settings {
             self.sidebar_panel = SidebarPanel::Outline;
         }
         self.history = History::new(document);
+        self.references = references::References::new(window, cx);
+        if self.sidebar_open && self.sidebar_panel == SidebarPanel::References {
+            self.sync_references();
+        }
         self.package_document_replaced(cx);
         self.sections = SectionTree::new(self.history.document(), window, cx);
         self.writing = WritingState::new(
@@ -326,6 +342,15 @@ impl Workspace {
             true
         } else {
             false
+        }
+    }
+
+    fn recheck_preview_bundle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let changed = self.flight.borrow().as_ref().is_some_and(|flight| {
+            !Bundle::same_snapshot(&flight.bundle, &self.history.document().latex_project)
+        });
+        if changed && self.stop_worker() {
+            self.start_live_preview(window, cx);
         }
     }
 
@@ -382,6 +407,7 @@ impl Workspace {
         let session = self.session;
         let (source, input) = watch::channel(self.source());
         let bundle = self.history.document().latex_project.clone();
+        let staged = bundle.clone();
         let (complete, done) = oneshot::channel();
         let (output, mut rx) = mpsc::channel(8);
         let started = thread::Builder::new()
@@ -395,7 +421,7 @@ impl Workspace {
                         runtime.block_on(preview::run_project(
                             input,
                             output.clone(),
-                            bundle.as_deref(),
+                            staged.as_deref(),
                         ))
                     });
                 let _ = output.blocking_send(Update::Stopped(result));
@@ -403,7 +429,11 @@ impl Workspace {
             });
         match started {
             Ok(_) => {
-                self.flight.replace(Some(Compilation { source, done }));
+                self.flight.replace(Some(Compilation {
+                    source,
+                    done,
+                    bundle,
+                }));
             }
             Err(e) => {
                 self.message = Some(format!("Cannot start live preview: {e}"));

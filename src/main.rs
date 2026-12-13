@@ -1,12 +1,15 @@
+mod bibtex;
 #[cfg(target_os = "macos")]
 mod dock_icon;
 mod document;
+mod doi;
 mod engine;
 mod export;
 mod latex_project;
 mod package_options;
 mod pdf;
 mod preview;
+mod reference_library;
 mod render;
 mod storage;
 

@@ -2405,6 +2405,93 @@ fn imported_latex_is_untrusted_and_first_save_prompts_for_a_lus_copy(app: &mut T
 }
 
 #[gpui::test]
+fn library_import_attaches_a_document_copy_and_inserts_a_citation(app: &mut TestAppContext) {
+    use crate::{latex_project::MANAGED_BIBTEX, reference_library};
+
+    let data = tempfile::tempdir().unwrap();
+    let input = tempfile::tempdir().unwrap();
+    let bib = input.path().join("sources.bib");
+    let entry = "@book{fixture, author={Ada Example}, title={Local Reference}, year={2026}}";
+    let source = format!("% Preserve this comment\r\n{entry}\r\n");
+    std::fs::write(&bib, &source).unwrap();
+    let (workspace, mut cx) = open_workspace(app, px(1200.), data.path());
+    make_blank_project(&workspace, &mut cx);
+    let click = |cx: &mut VisualTestContext, id| {
+        let element = bounds(cx, id);
+        cx.simulate_click(element.center(), Modifiers::default());
+    };
+    let wait = |cx: &mut VisualTestContext, id| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            if cx.debug_bounds(id).is_some() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "missing rendered bounds for {id}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    click(&mut cx, "references-tab");
+    click(&mut cx, "reference-library");
+    // Cold library load does not touch disk; wait for its background task before importing.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !app.did_prompt_for_paths() {
+        click(&mut cx, "import-bibtex");
+        assert!(Instant::now() < deadline, "the BibTeX picker did not open");
+        thread::sleep(Duration::from_millis(10));
+        cx.run_until_parked();
+    }
+    app.simulate_path_prompt_response(|_| Some(vec![bib.clone()]));
+    wait(&mut cx, "reference-entry-0");
+    assert_eq!(reference_library::load(data.path()).unwrap(), source);
+    assert!(workspace.read_with(&cx, |view, _| {
+        view.history.document().latex_project.is_none()
+    }));
+
+    click(&mut cx, "reference-entry-0");
+    click(&mut cx, "attach-reference");
+    click(&mut cx, "reference-document");
+    click(&mut cx, "section-cite");
+    cx.simulate_keystrokes("f i x");
+    click(&mut cx, "insert-citation-fixture");
+    cx.run_until_parked();
+    let saved = data.path().join("Citations.lus");
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            assert_eq!(
+                view.history.document().section_source(None).as_deref(),
+                Some(r"\cite{fixture}")
+            );
+            assert!(!view.trusted);
+            let generated = view.history.document().generate().source;
+            assert!(generated.contains(r"\addbibresource{references.bib}"));
+            assert!(generated.contains(r"\printbibliography"));
+            view.save_document(false, window, cx);
+        });
+    });
+    app.simulate_new_path_selection(|_| Some(saved.clone()));
+    wait_for_file_idle(&workspace, &mut cx);
+    drop(input);
+    let reopened = storage::load_project(&saved).unwrap();
+    assert_eq!(
+        reopened
+            .latex_project
+            .as_deref()
+            .unwrap()
+            .bibtex_file(MANAGED_BIBTEX),
+        Some(entry.as_bytes())
+    );
+    assert_eq!(
+        reopened.section_source(None).as_deref(),
+        Some(r"\cite{fixture}")
+    );
+    assert_eq!(reference_library::load(data.path()).unwrap(), source);
+}
+
+#[gpui::test]
 fn imported_outline_selects_and_edits_nested_source(app: &mut TestAppContext) {
     let input = tempfile::tempdir().unwrap();
     std::fs::write(

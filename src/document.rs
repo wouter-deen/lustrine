@@ -11,7 +11,7 @@ use serde::{
 };
 use uuid::Uuid;
 
-use crate::latex_project::Bundle;
+use crate::latex_project::{Bundle, MANAGED_BIBTEX};
 
 mod layout;
 pub(crate) use layout::{
@@ -385,7 +385,7 @@ impl Document {
             ));
         }
 
-        if let Some(bundle) = &self.latex_project {
+        if let Some(bundle) = self.imported_latex() {
             if bundle.footer().is_none() {
                 if !matches!(
                     self.blocks.as_slice(),
@@ -501,6 +501,12 @@ impl Document {
             .any(|block| matches!(block.kind, BlockKind::Equation | BlockKind::RawLatex))
     }
 
+    pub(crate) fn imported_latex(&self) -> Option<&Bundle> {
+        self.latex_project
+            .as_deref()
+            .filter(|bundle| !bundle.generated_entry())
+    }
+
     /// Generates the entry file; imported LaTeX keeps its own class and preamble.
     pub(crate) fn generate(&self) -> Generated {
         let mut source = String::new();
@@ -521,7 +527,7 @@ impl Document {
         out: &mut Output<'_>,
         mut map: impl FnMut(Uuid, Range<usize>),
     ) -> fmt::Result {
-        if let Some(bundle) = &self.latex_project {
+        if let Some(bundle) = self.imported_latex() {
             for block in &self.blocks {
                 let start = out.len;
                 if let Some(command) = heading_command(block.kind) {
@@ -549,7 +555,17 @@ impl Document {
         writeln!(out, r"\documentclass[{size}]{{article}}")?;
         self.settings.write_geometry(out)?;
         out.write_str("\\usepackage{fontspec}\n")?;
-        let sources = (!self.packages.is_empty()).then(|| self.package_sources());
+        let bibliography_style = self
+            .latex_project
+            .as_deref()
+            .filter(|bundle| {
+                bundle.bibtex_file(MANAGED_BIBTEX).is_some_and(|bytes| {
+                    !std::str::from_utf8(bytes).is_ok_and(|text| text.trim().is_empty())
+                })
+            })
+            .map(Bundle::bibliography_style);
+        let sources = (bibliography_style.is_some() || !self.packages.is_empty())
+            .then(|| self.package_sources());
         let managed_amsmath = self.packages.contains_key("amsmath")
             && sources
                 .as_ref()
@@ -576,6 +592,10 @@ impl Document {
                 .packages
                 .get_key_value("csquotes")
                 .filter(|_| self.packages.contains_key("biblatex"));
+            let default_biblatex_options = BTreeMap::new();
+            let fallback_biblatex = (bibliography_style.is_some()
+                && !self.packages.contains_key("biblatex"))
+            .then_some(("biblatex", &default_biblatex_options));
             for (name, options) in self
                 .packages
                 .iter()
@@ -590,10 +610,25 @@ impl Document {
                         .into_iter()
                         .chain([entry])
                 })
-                .chain(self.packages.get_key_value("hyperref"))
+                .map(|(name, options)| (name.as_str(), options))
+                .chain(fallback_biblatex)
+                .chain(
+                    self.packages
+                        .get("hyperref")
+                        .map(|options| ("hyperref", options)),
+                )
             {
                 if sources.get(name).is_some() {
                     continue;
+                }
+                if let Some(style) = bibliography_style.filter(|_| name == "biblatex") {
+                    // A manual load controls its own style and backend. Keep the
+                    // managed loader's validated options (such as sorting) separate.
+                    writeln!(
+                        out,
+                        r"\PassOptionsToPackage{{backend=biber,style={}}}{{biblatex}}",
+                        style.latex_name()
+                    )?;
                 }
                 for line in crate::package_options::package_lines(name, options) {
                     writeln!(out, "{line}")?;
@@ -611,6 +646,9 @@ impl Document {
         if !self.preamble.is_empty() {
             writeln!(out, "\n{}", self.preamble)?;
         }
+        if bibliography_style.is_some() && !declares_managed_resource(&self.preamble) {
+            writeln!(out, r"\addbibresource{{{MANAGED_BIBTEX}}}")?;
+        }
         out.write_str("\n\\begin{document}\n")?;
         if has_title {
             out.write_str("\\maketitle\n")?;
@@ -620,6 +658,14 @@ impl Document {
         if !write_blocks(&self.blocks, out, map)? && !has_title {
             // An empty document still exports a blank page, not an empty PDF job.
             out.write_str("\\null\n")?;
+        }
+        if bibliography_style.is_some()
+            && !self
+                .blocks
+                .iter()
+                .any(|block| block.kind == BlockKind::RawLatex && prints_bibliography(&block.text))
+        {
+            out.write_str("\\printbibliography\n")?;
         }
         out.write_str("\\end{document}\n")
     }
@@ -673,54 +719,82 @@ pub(crate) fn latex_entry(mut source: &str) -> Option<LatexEntry> {
     entry
 }
 
-// A lexical scan under ordinary LaTeX catcodes, not macro expansion: only
-// literal declarations and names count, not packages loaded via other files.
 fn manual_package_lists(mut source: &str) -> impl Iterator<Item = Cow<'_, str>> {
     std::iter::from_fn(move || {
-        while let Some(index) = source.find(['\\', '%']) {
-            let (token, rest) = source[index..].split_at(1);
-            source = rest;
-            if token == "%" {
-                source = after_tex_comment(source);
-                continue;
-            }
-            match take_tex_command(&mut source) {
-                "usepackage" | "RequirePackage" => {
-                    skip_tex_argument_space(&mut source);
-                    if source.starts_with('[') {
-                        take_tex_argument(&mut source, '[', ']')?;
-                        skip_tex_argument_space(&mut source);
-                    }
-                    if let Some(list) = take_tex_argument(&mut source, '{', '}') {
-                        return Some(strip_tex_comments(list));
-                    }
-                }
-                "string" | "meaning" => {
-                    skip_tex_argument_space(&mut source);
-                    if let Some(rest) = source.strip_prefix('\\') {
-                        source = rest;
-                        take_tex_command(&mut source);
-                    } else if let Some(token) = source.chars().next() {
-                        source = &source[token.len_utf8()..];
-                    }
-                }
-                "verb" => {
-                    let text = source.strip_prefix('*').unwrap_or(source);
-                    if let Some(delimiter) = text.chars().next().filter(|c| !c.is_whitespace()) {
-                        let body = &text[delimiter.len_utf8()..];
-                        source = body
-                            .find([delimiter, '\r', '\n'])
-                            .map_or("", |end| &body[end..]);
-                        if source.starts_with(delimiter) {
-                            source = &source[delimiter.len_utf8()..];
-                        }
-                    }
-                }
-                _ => {}
+        while let Some(command) = next_source_command(&mut source) {
+            if matches!(command, "usepackage" | "RequirePackage")
+                && let Some(list) = take_optional_then_required(&mut source)
+            {
+                return Some(strip_tex_comments(list));
             }
         }
         None
     })
+}
+
+fn declares_managed_resource(mut source: &str) -> bool {
+    while let Some(command) = next_source_command(&mut source) {
+        if command == "addbibresource"
+            && let Some(path) = take_optional_then_required(&mut source)
+        {
+            let path = strip_tex_comments(path);
+            let path = path.trim();
+            if path.strip_prefix("./").unwrap_or(path) == MANAGED_BIBTEX {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn prints_bibliography(mut source: &str) -> bool {
+    std::iter::from_fn(|| next_source_command(&mut source)).any(|cmd| cmd == "printbibliography")
+}
+
+fn take_optional_then_required<'a>(source: &mut &'a str) -> Option<&'a str> {
+    skip_tex_argument_space(source);
+    if source.starts_with('[') {
+        take_tex_argument(source, '[', ']')?;
+        skip_tex_argument_space(source);
+    }
+    take_tex_argument(source, '{', '}')
+}
+
+// A lexical scan under ordinary LaTeX catcodes, not macro expansion.
+fn next_source_command<'a>(source: &mut &'a str) -> Option<&'a str> {
+    while let Some(index) = source.find(['\\', '%']) {
+        let (token, rest) = source[index..].split_at(1);
+        *source = rest;
+        if token == "%" {
+            *source = after_tex_comment(source);
+            continue;
+        }
+        match take_tex_command(source) {
+            "string" | "meaning" => {
+                skip_tex_argument_space(source);
+                if let Some(rest) = source.strip_prefix('\\') {
+                    *source = rest;
+                    take_tex_command(source);
+                } else if let Some(token) = source.chars().next() {
+                    *source = &source[token.len_utf8()..];
+                }
+            }
+            "verb" => {
+                let text = source.strip_prefix('*').unwrap_or(source);
+                if let Some(delimiter) = text.chars().next().filter(|c| !c.is_whitespace()) {
+                    let body = &text[delimiter.len_utf8()..];
+                    *source = body
+                        .find([delimiter, '\r', '\n'])
+                        .map_or("", |end| &body[end..]);
+                    if source.starts_with(delimiter) {
+                        *source = &source[delimiter.len_utf8()..];
+                    }
+                }
+            }
+            command => return Some(command),
+        }
+    }
+    None
 }
 
 fn literal_package_names(mut list: &str) -> impl Iterator<Item = &str> {
@@ -1320,6 +1394,105 @@ mod tests {
         assert!(source.contains(&document.preamble));
         assert_eq!(source.matches("{csquotes}").count(), 1);
         assert_eq!(source.matches("{biblatex}").count(), 1);
+    }
+
+    const MANAGED_REFERENCE: &str =
+        "@book{fixture,author={Ada Author},title={Local Reference},year={2026}}";
+
+    #[test]
+    fn native_bibliography_uses_the_bundle_style_and_preserves_managed_sorting() {
+        use crate::latex_project::BibliographyStyle;
+
+        let mut document = Document::new();
+        document
+            .packages
+            .get_mut("biblatex")
+            .unwrap()
+            .insert("sorting".into(), "nyt".into());
+        document.blocks[0].kind = BlockKind::RawLatex;
+        document.blocks[0].text = r"A citation \cite{fixture}.".into();
+        let bundle =
+            Bundle::with_bibtex(None, MANAGED_BIBTEX.into(), MANAGED_REFERENCE.into()).unwrap();
+        for (style, name) in [
+            (BibliographyStyle::Numeric, "numeric"),
+            (BibliographyStyle::AuthorYear, "authoryear"),
+            (BibliographyStyle::Alphabetic, "alphabetic"),
+        ] {
+            document.latex_project = Some(bundle.with_bibliography_style(style).unwrap());
+            assert!(document.imported_latex().is_none());
+            document.validate().unwrap();
+            let generated = document.generate();
+            let source = &generated.source;
+            assert!(source.contains(&format!(
+                "\\PassOptionsToPackage{{backend=biber,style={name}}}{{biblatex}}\n\\usepackage[sorting=nyt]{{biblatex}}"
+            )));
+            let resource = source.find(r"\addbibresource{references.bib}").unwrap();
+            assert!(resource < source.find(r"\begin{document}").unwrap());
+            assert!(source.ends_with("\\printbibliography\n\\end{document}\n"));
+            assert_eq!(
+                source[generated.blocks[0].range.clone()],
+                document.blocks[0].text
+            );
+            assert_eq!(document.generate().source, *source);
+        }
+    }
+
+    #[test]
+    fn only_a_nonempty_managed_bibtex_file_wires_a_native_bibliography() {
+        let mut document = Document::new();
+        document.packages.remove("biblatex");
+        let before = document.generate().source;
+        for (path, text) in [
+            ("other.bib", MANAGED_REFERENCE),
+            (MANAGED_BIBTEX, ""),
+            (MANAGED_BIBTEX, " \r\n\t"),
+        ] {
+            document.latex_project =
+                Some(Bundle::with_bibtex(None, path.into(), text.into()).unwrap());
+            assert_eq!(document.generate().source, before);
+        }
+
+        document.latex_project = Some(
+            Bundle::with_bibtex(None, MANAGED_BIBTEX.into(), MANAGED_REFERENCE.into()).unwrap(),
+        );
+        document.preamble = r"% \addbibresource{references.bib}".into();
+        document.blocks[0].kind = BlockKind::RawLatex;
+        document.blocks[0].text = "% \\printbibliography\n\\verb|\\printbibliography|".into();
+        let source = document.generate().source;
+        let load = source.find(r"\usepackage{biblatex}").unwrap();
+        assert!(source.find(r"\usepackage{csquotes}").unwrap() < load);
+        assert!(load < source.find("{hyperref}").unwrap());
+        assert!(source.contains("\n\\addbibresource{references.bib}\n"));
+        assert!(source.ends_with("\\printbibliography\n\\end{document}\n"));
+    }
+
+    #[test]
+    fn native_bibliography_leaves_custom_load_resource_and_print_commands_in_place() {
+        use crate::latex_project::BibliographyStyle;
+
+        let mut document = Document::new();
+        let bundle =
+            Bundle::with_bibtex(None, MANAGED_BIBTEX.into(), MANAGED_REFERENCE.into()).unwrap();
+        document.latex_project = Some(
+            bundle
+                .with_bibliography_style(BibliographyStyle::AuthorYear)
+                .unwrap(),
+        );
+        document.preamble = concat!(
+            "\\RequirePackage[style=alphabetic,sorting=nyt]{biblatex}\n",
+            "\\addbibresource % custom options\n",
+            " [location=local]{./references.bib}",
+        )
+        .into();
+        document.blocks[0].kind = BlockKind::RawLatex;
+        document.blocks[0].text = r"\cite{fixture}\printbibliography[title={Works cited}]".into();
+        let source = document.generate().source;
+        assert!(source.contains(&document.preamble));
+        assert!(source.contains(&document.blocks[0].text));
+        assert!(!source.contains("style=authoryear"));
+        assert_eq!(source.matches("{biblatex}").count(), 1);
+        assert_eq!(source.matches(r"\addbibresource").count(), 1);
+        assert_eq!(source.matches(r"\printbibliography").count(), 1);
     }
 
     #[test]

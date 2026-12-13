@@ -759,6 +759,60 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires rtex 0.0.9 and TeX Live with the new-project default packages and Biber"]
+    async fn real_pipeline_resolves_native_bibliography() {
+        use crate::{
+            document::{BlockKind, Document},
+            latex_project::MANAGED_BIBTEX,
+        };
+
+        let mut document = Document::new();
+        document.blocks[0].kind = BlockKind::RawLatex;
+        document.blocks[0].text = r"A citation \cite{fixture}.".into();
+        // An unresolved citation can still typeset, but only a printed entry adds page two.
+        document.preamble = r"\AtEveryBibitem{\global\let\FixturePrinted\relax}
+\AtEndDocument{\ifdefined\FixturePrinted\newpage Bibliography printed.\fi}"
+            .into();
+        document.latex_project = Some(
+            Bundle::with_bibtex(
+                None,
+                MANAGED_BIBTEX.into(),
+                "@book{fixture,author={Ada Author},title={Local Reference},year={2026}}".into(),
+            )
+            .unwrap(),
+        );
+        let (source, input) = watch::channel(Source {
+            revision: 1,
+            text: document.generate().source,
+        });
+        let (output, mut rx) = mpsc::channel(8);
+        let worker = tokio::spawn(async move {
+            run_project(input, output, document.latex_project.as_deref()).await
+        });
+        let rendered = frame(&mut rx, |update| {
+            update.revision == 1
+                && matches!(
+                    update.timing,
+                    Timing::Layout {
+                        converged: true,
+                        ..
+                    }
+                )
+        })
+        .await;
+        assert_eq!(rendered.pages.len(), 2, "the cited entry was not printed");
+        assert!(
+            rendered
+                .pages
+                .iter()
+                .all(|page| matches!(page.drawing, Drawing::Native(_))),
+            "both pages must render natively"
+        );
+        drop(source);
+        worker.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     #[ignore = "requires rtex 0.0.9 and TeX Live with the new-project default packages and xcolor"]
     async fn real_pipeline_applies_managed_package_preamble_changes() {
         use crate::document::{BlockKind, Document};

@@ -1,5 +1,5 @@
-//! Portable snapshots of imported LaTeX projects. Reading a project never runs TeX
-//! or extracts an archive onto the user's filesystem.
+//! Portable LaTeX project companions. Reading a project never runs TeX or
+//! extracts an archive onto the user's filesystem.
 
 use std::{
     collections::{BTreeMap, btree_map::Entry},
@@ -24,6 +24,32 @@ const MAX_PROJECT_BYTES: usize = 24 * 1024 * 1024;
 const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 512;
 const MAX_DEPTH: usize = 32;
+pub(crate) const MAX_BIBTEX_BYTES: usize = 1024 * 1024;
+pub(crate) const MANAGED_BIBTEX: &str = "references.bib";
+const GENERATED_MAIN: &str = "main.tex";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BibliographyStyle {
+    #[default]
+    Numeric,
+    AuthorYear,
+    Alphabetic,
+}
+
+impl BibliographyStyle {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub(crate) fn latex_name(self) -> &'static str {
+        match self {
+            Self::Numeric => "numeric",
+            Self::AuthorYear => "authoryear",
+            Self::Alphabetic => "alphabetic",
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "BundleData")]
@@ -31,7 +57,11 @@ pub(crate) struct Bundle {
     main: String,
     files: BTreeMap<String, Contents>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    outline: Option<outline::Outline>,
+    outline: Option<Arc<outline::Outline>>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    generated_entry: bool,
+    #[serde(skip_serializing_if = "BibliographyStyle::is_default")]
+    bibliography_style: BibliographyStyle,
 }
 
 #[derive(Deserialize)]
@@ -40,21 +70,31 @@ struct BundleData {
     main: String,
     files: BTreeMap<String, Contents>,
     #[serde(default)]
-    outline: Option<outline::Outline>,
+    outline: Option<Arc<outline::Outline>>,
+    #[serde(default)]
+    generated_entry: bool,
+    #[serde(default)]
+    bibliography_style: BibliographyStyle,
 }
 
 impl TryFrom<BundleData> for Bundle {
     type Error = String;
 
     fn try_from(data: BundleData) -> Result<Self, String> {
-        Self::new(data.main, data.files, data.outline)
+        Self::new(
+            data.main,
+            data.files,
+            data.outline,
+            data.generated_entry,
+            data.bibliography_style,
+        )
     }
 }
 
 // Only the wire representation is base64. History and compilation share the
 // decoded immutable bundle instead of copying assets for every source edit.
-#[derive(Debug, PartialEq, Eq)]
-struct Contents(Vec<u8>);
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Contents(Arc<[u8]>);
 
 impl Serialize for Contents {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -70,7 +110,7 @@ impl<'de> Deserialize<'de> for Contents {
         }
         STANDARD
             .decode(encoded)
-            .map(Self)
+            .map(|bytes| Self(bytes.into()))
             .map_err(de::Error::custom)
     }
 }
@@ -79,8 +119,23 @@ impl Bundle {
     fn new(
         main: String,
         files: BTreeMap<String, Contents>,
-        outline: Option<outline::Outline>,
+        outline: Option<Arc<outline::Outline>>,
+        generated_entry: bool,
+        bibliography_style: BibliographyStyle,
     ) -> Result<Self, String> {
+        if !generated_entry && !bibliography_style.is_default() {
+            return Err(
+                "Bibliography style is set in the source of an imported LaTeX project.".into(),
+            );
+        }
+        if generated_entry
+            && (main != GENERATED_MAIN
+                || outline.is_some()
+                || files.is_empty()
+                || files.keys().any(|path| !is_bibtex_path(path)))
+        {
+            return Err("A generated LaTeX bundle can contain only BibTeX companions.".into());
+        }
         if !is_tex_path(&main) {
             return Err("The LaTeX entry point must be a .tex file.".into());
         }
@@ -113,7 +168,80 @@ impl Bundle {
             main,
             files,
             outline,
+            generated_entry,
+            bibliography_style,
         })
+    }
+
+    pub(crate) fn same_snapshot(a: &Option<Arc<Self>>, b: &Option<Arc<Self>>) -> bool {
+        match (a, b) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn generated_entry(&self) -> bool {
+        self.generated_entry
+    }
+
+    pub(crate) fn bibliography_style(&self) -> BibliographyStyle {
+        self.bibliography_style
+    }
+
+    pub(crate) fn with_bibliography_style(
+        &self,
+        style: BibliographyStyle,
+    ) -> Result<Arc<Self>, String> {
+        if !self.generated_entry {
+            return Err(
+                "Bibliography style is set in the source of an imported LaTeX project.".into(),
+            );
+        }
+        Self::new(
+            self.main.clone(),
+            self.files.clone(),
+            self.outline.clone(),
+            self.generated_entry,
+            style,
+        )
+        .map(Arc::new)
+    }
+
+    pub(crate) fn bibtex_files(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        self.files.iter().filter_map(|(path, file)| {
+            is_bibtex_path(path).then_some((path.as_str(), file.0.as_ref()))
+        })
+    }
+
+    pub(crate) fn bibtex_file(&self, path: &str) -> Option<&[u8]> {
+        self.files
+            .get(path)
+            .filter(|_| is_bibtex_path(path))
+            .map(|file| file.0.as_ref())
+    }
+
+    pub(crate) fn with_bibtex(
+        current: Option<&Self>,
+        path: String,
+        source: String,
+    ) -> Result<Arc<Self>, String> {
+        if !is_bibtex_path(&path) {
+            return Err("Choose a .bib file.".into());
+        }
+        if source.len() > MAX_BIBTEX_BYTES {
+            return Err("BibTeX files edited or added here must be at most 1 MiB.".into());
+        }
+        let mut files = current.map_or_else(BTreeMap::new, |bundle| bundle.files.clone());
+        files.insert(path, Contents(source.into_bytes().into()));
+        Self::new(
+            current.map_or_else(|| GENERATED_MAIN.into(), |bundle| bundle.main.clone()),
+            files,
+            current.and_then(|bundle| bundle.outline.clone()),
+            current.is_none_or(|bundle| bundle.generated_entry),
+            current.map_or_else(BibliographyStyle::default, Self::bibliography_style),
+        )
+        .map(Arc::new)
     }
 
     pub(crate) fn main(&self) -> &str {
@@ -162,7 +290,7 @@ impl Bundle {
         std::iter::once((self.main.as_str(), source.as_bytes())).chain(
             self.files
                 .iter()
-                .map(|(path, file)| (path.as_str(), file.0.as_slice())),
+                .map(|(path, file)| (path.as_str(), file.0.as_ref())),
         )
     }
 }
@@ -181,8 +309,10 @@ pub(crate) fn import(path: &Path) -> Result<Document, String> {
     }
     let mut files = snapshot.files;
     let main = entry_point(&files)?;
-    let source = String::from_utf8(files.remove(&main).expect("selected entry exists").0)
-        .expect("entry selection checks UTF-8");
+    let entry = files.remove(&main).expect("selected entry exists");
+    let source = std::str::from_utf8(&entry.0)
+        .expect("entry selection checks UTF-8")
+        .to_owned();
     let title = path
         .file_name()
         .filter(|_| path.is_dir())
@@ -203,7 +333,13 @@ pub(crate) fn import(path: &Path) -> Result<Document, String> {
             None,
         )
     };
-    let bundle = Arc::new(Bundle::new(main, files, outline)?);
+    let bundle = Arc::new(Bundle::new(
+        main,
+        files,
+        outline.map(Arc::new),
+        false,
+        BibliographyStyle::default(),
+    )?);
     let mut document = Document::new();
     document.title = title;
     document.packages.clear();
@@ -247,7 +383,7 @@ impl Snapshot {
         self.bytes += bytes.len();
         match self.files.entry(path) {
             Entry::Vacant(slot) => {
-                slot.insert(Contents(bytes));
+                slot.insert(Contents(bytes.into()));
             }
             Entry::Occupied(slot) => return Err(format!("Duplicate project path: {}", slot.key())),
         }
@@ -378,6 +514,12 @@ fn entry_point(files: &BTreeMap<String, Contents>) -> Result<String, String> {
         ));
     }
     Ok(main.clone())
+}
+
+fn is_bibtex_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("bib"))
 }
 
 fn is_tex_path(path: &str) -> bool {
@@ -574,6 +716,57 @@ Deep text.";
         assert!(edited.contains(r"\section[Short]{Renamed \& safe}"));
         assert!(edited.contains("Changed nested text."));
         assert!(edited.ends_with("\\printbibliography[]\n\\end{document}"));
+    }
+
+    #[test]
+    fn bibliography_style_is_optional_and_survives_edits_and_project_round_trip() {
+        let old_json =
+            r#"{"main":"main.tex","files":{"references.bib":""},"generated_entry":true}"#;
+        let original: Bundle = serde_json::from_str(old_json).unwrap();
+        assert_eq!(original.bibliography_style(), BibliographyStyle::Numeric);
+        assert_eq!(serde_json::to_string(&original).unwrap(), old_json);
+        let styled = original
+            .with_bibliography_style(BibliographyStyle::Alphabetic)
+            .unwrap();
+        let updated = Bundle::with_bibtex(
+            Some(&styled),
+            MANAGED_BIBTEX.into(),
+            "@book{fixture, title={Local Reference}}".into(),
+        )
+        .unwrap();
+        assert_eq!(updated.bibliography_style(), BibliographyStyle::Alphabetic);
+        assert_eq!(original.bibtex_file(MANAGED_BIBTEX), Some(&b""[..]));
+
+        let mut document = Document::new();
+        document.latex_project = Some(updated);
+        let dest = tempfile::tempdir().unwrap();
+        let path = dest.path().join("References.lus");
+        storage::save_project(&path, &document, false).unwrap();
+        assert_eq!(storage::load_project(&path).unwrap(), document);
+    }
+
+    #[test]
+    fn adding_managed_bibtex_to_an_import_does_not_change_its_source() {
+        let input = tempfile::tempdir().unwrap();
+        let source = "\\documentclass{article}\n\\begin{document}\n\\section{Start}\nUnchanged.\n\\end{document}\n";
+        fs::write(input.path().join("main.tex"), source).unwrap();
+        let mut document = import(input.path()).unwrap();
+        assert_eq!(document.generate().source, source);
+        let bundle = Bundle::with_bibtex(
+            document.imported_latex(),
+            MANAGED_BIBTEX.into(),
+            "@book{fixture, title={Local Reference}}".into(),
+        )
+        .unwrap();
+        assert!(
+            bundle
+                .with_bibliography_style(BibliographyStyle::AuthorYear)
+                .is_err()
+        );
+        document.latex_project = Some(bundle);
+        document.validate().unwrap();
+        assert!(document.imported_latex().is_some());
+        assert_eq!(document.generate().source, source);
     }
 
     #[test]

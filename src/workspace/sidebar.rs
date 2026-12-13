@@ -20,9 +20,10 @@ pub(super) enum SidebarPanel {
     Outline,
     Settings,
     PackageStore,
+    References,
 }
 
-const RAIL_BUTTONS: [(SidebarPanel, &str, &str, IconName); 3] = [
+const RAIL_BUTTONS: [(SidebarPanel, &str, &str, IconName); 4] = [
     (
         SidebarPanel::Outline,
         "outline-tab",
@@ -41,11 +42,17 @@ const RAIL_BUTTONS: [(SidebarPanel, &str, &str, IconName); 3] = [
         "Package Store",
         IconName::Inbox,
     ),
+    (
+        SidebarPanel::References,
+        "references-tab",
+        "Reference manager",
+        IconName::BookOpen,
+    ),
 ];
 
 impl Workspace {
     pub(super) fn sidebar_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let imported = self.history.document().latex_project.is_some();
+        let imported = self.history.document().imported_latex().is_some();
         div()
             .debug_selector(|| "sidebar-rail".into())
             .w(RAIL_WIDTH)
@@ -87,6 +94,9 @@ impl Workspace {
                                 {
                                     view.ensure_package_scan(cx);
                                 }
+                                if view.sidebar_open && panel == SidebarPanel::References {
+                                    view.sync_references();
+                                }
                                 cx.notify();
                             }))
                     }),
@@ -102,10 +112,10 @@ impl Workspace {
             .flex_col()
             .bg(cx.theme().sidebar);
         match self.sidebar_panel {
-            SidebarPanel::Outline if self.history.document().latex_project.as_ref().is_some_and(|bundle| bundle.footer().is_none()) => pane.child(
+            SidebarPanel::Outline if self.history.document().imported_latex().is_some_and(|bundle| bundle.footer().is_none()) => pane.child(
                 div().p_3().flex().flex_col().gap_2()
                     .child(Label::new("Imported LaTeX project"))
-                    .child(Label::new("Edit the entry file directly. Companion files are kept unchanged. Set layout and packages in the LaTeX source.")),
+                    .child(Label::new("Edit the entry file directly. Manage bundled BibTeX in References. Set layout and packages in the LaTeX source.")),
             ),
             SidebarPanel::Outline => pane.child(self.sections.render(
                 self.history.document(),
@@ -115,6 +125,7 @@ impl Workspace {
             )),
             SidebarPanel::Settings => pane.child(self.document_settings(cx)),
             SidebarPanel::PackageStore => pane.child(self.package_store(cx)),
+            SidebarPanel::References => pane.child(self.reference_manager(cx)),
         }
     }
 }

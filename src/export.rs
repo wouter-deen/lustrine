@@ -835,6 +835,43 @@ A citation \cite{fixture}.
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires TeX Live with compatible LuaLaTeX, biblatex, and Biber"]
+    fn real_biber_export_resolves_a_native_managed_bibliography() {
+        use crate::document::{BlockKind, Document};
+        use crate::latex_project::{BibliographyStyle, MANAGED_BIBTEX};
+
+        let mut document = Document::new();
+        document.latex_project = Some(
+            Bundle::with_bibtex(
+                None,
+                MANAGED_BIBTEX.into(),
+                "@book{fixture, author={Ada Author}, title={Local Reference}, year={2026}}".into(),
+            )
+            .unwrap()
+            .with_bibliography_style(BibliographyStyle::AuthorYear)
+            .unwrap(),
+        );
+        document.blocks[0].kind = BlockKind::RawLatex;
+        document.blocks[0].text = r"A citation \cite{fixture}.".into();
+        document.preamble =
+            r"\AtEveryBibitem{\typeout{Lustrine bibliography item: \thefield{entrykey}}}".into();
+
+        let dest = tempfile::tempdir().unwrap();
+        let path = dest.path().join("bibliography.pdf");
+        let log = pdf_with_log(
+            &document.generate().source,
+            document.latex_project.as_deref().unwrap(),
+            &path,
+        )
+        .unwrap();
+        assert!(log.contains("authoryear.bbx") && log.contains("authoryear.cbx"));
+        assert!(!log.contains("Citation 'fixture'"));
+        assert!(log.contains("Lustrine bibliography item: fixture"), "{log}");
+        assert!(fs::read(path).unwrap().starts_with(b"%PDF-"));
+    }
+
+    #[cfg(unix)]
+    #[test]
     #[ignore = "requires TeX Live with the new-project default packages, xcolor, and microtype"]
     fn real_lualatex_managed_packages() {
         use crate::document::{BlockKind, Document};

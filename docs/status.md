@@ -1,6 +1,14 @@
-# Status — v0.2.0 Writing Experience
+# Status
 
-**Phase 3 / v0.2.0 is ready for operator review.** This is a working-tree build based on `825a736`, not a new commit or tag. Launch with `cargo run --locked` and follow the [v0.2.0 review walkthrough](development.md#v020-review-walkthrough). The v0.3.0 gate remains closed.
+## References — operator review
+
+- The authorized References checklist is implemented on the writing baseline, without opening the mathematics/styling or Academic Alpha gates. The book icon opens the local Library and Document collections. The [References walkthrough](development.md#references-walkthrough) covers manual and DOI entry, BibTeX import/export, search and type filtering, duplicate detection, attaching library entries, and the searchable citation picker. Native documents generate a BibLaTeX bibliography; imported LaTeX retains its own bibliography configuration.
+- On Apple Silicon macOS 27.2.1 with rtex 0.0.9 and TeX Live 2022, formatting, strict Clippy, editor diagnostics, `git diff --check`, the locked build, **208 standard tests** and **25 opt-in TeX/preview/export tests** passed. The GPUI test imported a library, attached a document copy, searched and inserted a citation, and reopened a saved `.lus` without the source `.bib`. The live and PDF tests verified resolved native bibliography entries. The installed completion catalog and a live lookup of one public Crossref DOI also passed. An isolated launch observed SQLite and rtex.
+- Both timing benchmarks passed: 12.62–17.92 s to the first blank frame with `biblatex` (1.13–1.14 s without it), and 156/156 fast typing frames at 4.17 ms median pipeline latency. The private AMAS sample, network Package Store catalog, manual visual walkthrough, and other platforms were not checked in this pass. No release tag was created.
+
+## v0.2.0 Writing Experience baseline
+
+The Phase 3 writing baseline is described in the [v0.2.0 review walkthrough](development.md#v020-review-walkthrough). The v0.3.0 gate remains closed.
 
 ## A4 default for new projects
 
