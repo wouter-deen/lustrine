@@ -10,7 +10,7 @@ use gpui::{
     TestAppContext, VisualTestContext, WindowBounds, WindowOptions, point, px, size,
 };
 
-use super::{EditTarget, InstalledCatalog, Projects, Workspace};
+use super::{EditTarget, InstalledCatalog, Projects, Screen, Workspace};
 use crate::{
     document::{
         Block, BlockKind, Document, FontSize, Length, Mark, Orientation, PageMargins, PaperSize,
@@ -25,14 +25,14 @@ fn open_workspace(
     width: Pixels,
     root: &Path,
 ) -> (Entity<Workspace>, VisualTestContext) {
-    open_workspace_with_preview(cx, width, root, false)
+    open_workspace_at(cx, width, root, Screen::Editing)
 }
 
-fn open_workspace_with_preview(
+fn open_workspace_at(
     cx: &TestAppContext,
     width: Pixels,
     root: &Path,
-    start_preview: bool,
+    screen: Screen,
 ) -> (Entity<Workspace>, VisualTestContext) {
     cx.background_executor.allow_parking();
     let (window, workspace) = cx.update(|cx| {
@@ -50,17 +50,13 @@ fn open_workspace_with_preview(
             cx,
             |window, cx| {
                 cx.new(|cx| {
-                    let workspace = Workspace::with_projects(
+                    Workspace::build(
                         Projects::in_directory(root.to_path_buf()),
                         InstalledCatalog::default(),
+                        screen,
                         window,
                         cx,
-                    );
-                    if start_preview {
-                        workspace.with_startup_preview(window, cx)
-                    } else {
-                        workspace
-                    }
+                    )
                 })
             },
         )
@@ -72,10 +68,110 @@ fn open_workspace_with_preview(
 }
 
 #[gpui::test]
-#[ignore = "requires rtex 0.0.9 and provisioned TeX Live"]
-fn startup_preview_renders_two_pages_and_follows_edits(app: &mut TestAppContext) {
+fn launcher_opens_without_a_document_and_resumes_a_new_draft(app: &mut TestAppContext) {
     let data = tempfile::tempdir().unwrap();
-    let (workspace, mut cx) = open_workspace_with_preview(app, px(1200.), data.path(), true);
+    let (workspace, mut cx) = open_workspace_at(app, px(860.), data.path(), Screen::Launcher);
+    wait_for(&workspace, &mut cx, |view| view.projects.lists_loaded);
+    for id in [
+        "launcher-empty",
+        "launcher-new",
+        "launcher-open",
+        "launcher-import",
+    ] {
+        assert!(bounds(&mut cx, id).size.width > px(0.));
+    }
+    assert!(cx.debug_bounds("editor-pane").is_none());
+    assert!(!app.has_pending_prompt());
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            assert!(view.flight.borrow().is_none());
+            view.save_document(false, window, cx);
+            view.export_document(true, window, cx);
+        });
+    });
+    assert!(!app.did_prompt_for_new_path());
+    assert!(!app.has_pending_prompt());
+
+    for id in ["launcher-open", "launcher-import"] {
+        click(&mut cx, id);
+        assert!(app.did_prompt_for_paths());
+        app.simulate_path_prompt_response(|_| None);
+        wait_for_file_idle(&workspace, &mut cx);
+        assert!(cx.debug_bounds("editor-pane").is_none());
+    }
+
+    click(&mut cx, "launcher-new");
+    wait_for_file_idle(&workspace, &mut cx);
+    assert!(cx.debug_bounds("project-launcher").is_none());
+    assert!(!app.has_pending_prompt());
+    let original_editor = cx.update(|window, cx| {
+        let view = workspace.read(cx);
+        let editor = view.source_editor();
+        assert!(editor.read(cx).focus_handle(cx).is_focused(window));
+        editor.clone()
+    });
+    cx.simulate_input("Still writing");
+    click(&mut cx, "projects-home");
+    assert!(cx.debug_bounds("editor-pane").is_none());
+    click(&mut cx, "resume-project");
+    cx.simulate_input(" a draft");
+    cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        assert_eq!(view.source_editor(), &original_editor);
+        assert_eq!(
+            view.history.document().section_source(None).as_deref(),
+            Some("Still writing a draft")
+        );
+        assert!(view.projects.path.is_none());
+    });
+}
+
+#[gpui::test]
+fn launcher_opens_recent_and_recovered_projects_without_changing_original(
+    app: &mut TestAppContext,
+) {
+    let data = tempfile::tempdir().unwrap();
+    let path = data.path().join("Paper.lus");
+    let original = Document::new();
+    storage::save_project(&path, &original, false).unwrap();
+    storage::Store::open(data.path())
+        .unwrap()
+        .record_recent(&path, &original)
+        .unwrap();
+    let mut draft = original.clone();
+    draft.blocks[0].text = "Recovered notes".into();
+    let recovery = storage::RecoveryStore::open(data.path()).unwrap();
+    recovery.write_recovery(&draft, Some(&path), 1).unwrap();
+
+    let (workspace, mut cx) = open_workspace_at(app, px(860.), data.path(), Screen::Launcher);
+    wait_for(&workspace, &mut cx, |view| view.projects.lists_loaded);
+    click(&mut cx, "recent-0");
+    wait_for_file_idle(&workspace, &mut cx);
+    decline_preview(app, &workspace, &mut cx);
+    cx.update(|_, cx| assert_eq!(workspace.read(cx).history.document(), &original));
+    click(&mut cx, "projects-home");
+    click(&mut cx, "recover-0");
+    wait_for_file_idle(&workspace, &mut cx);
+    decline_preview(app, &workspace, &mut cx);
+    cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        assert!(view.projects.path.is_none());
+        assert_ne!(view.history.document().id, original.id);
+        assert_eq!(
+            view.history.document().section_source(None).as_deref(),
+            Some("Recovered notes")
+        );
+    });
+    assert_eq!(storage::load_project(&path).unwrap(), original);
+}
+
+#[gpui::test]
+#[ignore = "requires rtex 0.0.9 and provisioned TeX Live"]
+fn launcher_sample_renders_two_pages_and_follows_edits(app: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace_at(app, px(1200.), data.path(), Screen::Launcher);
+    click(&mut cx, "launcher-sample");
+    wait_for_file_idle(&workspace, &mut cx);
     assert!(!app.has_pending_prompt());
     wait_for_frame(&workspace, &mut cx, 0);
     cx.update(|_, cx| {
@@ -168,7 +264,9 @@ fn startup_preview_renders_two_pages_and_follows_edits(app: &mut TestAppContext)
 #[ignore = "requires rtex 0.0.9 and provisioned TeX Live"]
 fn live_preview_uses_custom_document_settings(app: &mut TestAppContext) {
     let data = tempfile::tempdir().unwrap();
-    let (workspace, mut cx) = open_workspace_with_preview(app, px(1200.), data.path(), true);
+    let (workspace, mut cx) = open_workspace_at(app, px(1200.), data.path(), Screen::Launcher);
+    click(&mut cx, "launcher-sample");
+    wait_for_file_idle(&workspace, &mut cx);
     wait_for_frame(&workspace, &mut cx, 0);
     let tab = bounds(&mut cx, "settings-tab");
     cx.simulate_click(tab.center(), Modifiers::default());
@@ -363,6 +461,11 @@ fn wait_for_preview_frame(
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+}
+
+fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    let target = bounds(cx, selector);
+    cx.simulate_click(target.center(), Modifiers::default());
 }
 
 fn bounds(cx: &mut VisualTestContext, selector: &'static str) -> Bounds<Pixels> {
@@ -717,8 +820,8 @@ fn latex_completion_does_not_rewrap_the_source(cx: &mut TestAppContext) {
     let data = tempfile::tempdir().unwrap();
     let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
     make_blank_project(&workspace, &mut cx);
-    // Put the final command just inside the editor's wrap boundary.
-    drag_divider(&mut cx, "preview-pane", 2., -2.);
+    // Give the fixture just enough width to fit before showing the menu.
+    drag_divider(&mut cx, "preview-pane", -2., 70.);
     focus_body(&mut cx);
     let source = cx.update(|_, cx| workspace.read(cx).source_editor().clone());
     let text = r"This sentence ends with the LaTeX command prefix \tex";
@@ -1702,6 +1805,7 @@ fn native_editor_handles_unicode_selection_and_clipboard_within_one_section(
 fn sidebar_omits_block_dropdown_recents_and_recovery_drafts(cx: &mut TestAppContext) {
     let data = tempfile::tempdir().unwrap();
     let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
+    wait_for(&workspace, &mut cx, |view| view.projects.lists_loaded);
     cx.update(|_, cx| {
         workspace.update(cx, |view, cx| {
             view.projects.recents = vec![storage::Recent {
@@ -1720,11 +1824,15 @@ fn sidebar_omits_block_dropdown_recents_and_recovery_drafts(cx: &mut TestAppCont
 
     assert!(bounds(&mut cx, "current-document").size.width > px(0.));
     assert!(bounds(&mut cx, "add-section-child").size.width > px(0.));
-    assert!(bounds(&mut cx, "project-history").size.width > px(0.));
+    assert!(bounds(&mut cx, "projects-home").size.width > px(0.));
     assert!(cx.debug_bounds("block-type").is_none());
     assert!(cx.debug_bounds("recent-0").is_none());
     assert!(cx.debug_bounds("recover-0").is_none());
     assert!(cx.debug_bounds("discard-0").is_none());
+    click(&mut cx, "projects-home");
+    for id in ["resume-project", "recent-0", "recover-0", "discard-0"] {
+        assert!(bounds(&mut cx, id).size.width > px(0.));
+    }
 }
 
 #[gpui::test]
@@ -1770,7 +1878,7 @@ fn sidebar_rail_and_tree_use_the_same_selected_color(app: &mut TestAppContext) {
         cx.update(|_, cx| {
             cx.set_reduce_motion(true);
             Theme::change(mode, None, cx);
-            crate::apply_selection_color(cx);
+            crate::apply_workspace_palette(cx);
         });
         let rail = bounds(&mut cx, "outline-tab");
         let root = bounds(&mut cx, "current-document");
@@ -1780,7 +1888,7 @@ fn sidebar_rail_and_tree_use_the_same_selected_color(app: &mut TestAppContext) {
             cx.update(|window, cx| {
                 let selected_color = cx.theme().list_active;
                 assert_eq!(selected_color.s, 0.);
-                assert!(selected_color.l > cx.theme().secondary_active.l);
+                assert_ne!(selected_color, cx.theme().sidebar);
                 let _ = window.draw(cx);
                 let scale = window.scale_factor();
                 let painted: Vec<_> = window
@@ -2057,16 +2165,18 @@ fn dragging_the_sidebar_divider_resizes_the_tree_and_keeps_its_width_when_toggle
     let (_, mut cx) = open_workspace(cx, px(1200.), data.path());
     let initial = bounds(&mut cx, "sidebar-pane");
     let row = bounds(&mut cx, "current-document");
-    assert_eq!(row.origin, initial.origin);
-    assert_eq!(row.size.width, initial.size.width);
+    let inset = row.left() - initial.left();
+    assert!(inset >= px(0.));
+    assert_eq!(initial.right() - row.right(), inset);
 
     drag_divider(&mut cx, "editor-pane", 2., 96.);
     let wider = bounds(&mut cx, "sidebar-pane");
     assert_eq!(wider.size.width, initial.size.width + px(96.));
     assert_eq!(bounds(&mut cx, "editor-pane").left(), wider.right());
-    let row = bounds(&mut cx, "current-document");
-    assert_eq!(row.origin, wider.origin);
-    assert_eq!(row.size.width, wider.size.width);
+    let wider_row = bounds(&mut cx, "current-document");
+    assert_eq!(wider_row.origin, row.origin);
+    assert_eq!(wider_row.size.width, row.size.width + px(96.));
+    assert_eq!(wider.right() - wider_row.right(), inset);
 
     for _ in 0..2 {
         let toggle = bounds(&mut cx, "sidebar-toggle");

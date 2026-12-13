@@ -2,7 +2,7 @@
 
 ## v0.2.0 — Writing Experience
 
-Lustrine is one Rust binary. [`src/main.rs`](../src/main.rs) bootstraps GPUI Kit with its default theme, configures the native window and routes project actions to the workspace. The app uses `gpui-kit` 0.11.0 with one compatible GPUI backend. Standard controls use Kit components, including the sidebar and its left-hand toggle, the split group, and one native Kit code editor with line numbers. Kit follows system appearance at launch and when it changes.
+Lustrine is one Rust binary. [`src/main.rs`](../src/main.rs) bootstraps GPUI Kit with a system-adaptive workspace palette, configures the native window and routes project actions to the workspace. The app uses `gpui-kit` 0.11.0 with one compatible GPUI backend. Standard controls use Kit components, including the sidebar and its left-hand toggle, the split group, and one native Kit code editor with line numbers. Kit follows system appearance at launch and when it changes.
 
 ### Document and editing
 
@@ -10,7 +10,7 @@ Lustrine is one Rust binary. [`src/main.rs`](../src/main.rs) bootstraps GPUI Kit
 
 The single code editor displays the immediate body of the selected section as LaTeX, with line numbers. It excludes that section's title, children, and siblings; the root view is content before the first section. Existing semantic content is projected to LaTeX for display, not eagerly rewritten in the project. An untouched project therefore retains its original semantic representation when saved. An edited section body is stored in the existing RawLatex blocks, while section titles remain escaped. There are no per-block editor cards, type dropdown, or slash-command surface.
 
-[`src/workspace/sections.rs`](../src/workspace/sections.rs) builds the nested section tree. The icon rail selects the outline or settings panel independently of the editor. In the outline, nested add-section, add-subsection, and add-subsubsection actions create a separate one-line section-name field. Enter moves focus to the new section's source. New/Open are File menu actions, and the title-bar **Project history** provides recents and recovery when entries exist. Editor and project state remain local to the workspace. The app uses Kit's default theme and responds to system appearance changes.
+[`src/workspace/sections.rs`](../src/workspace/sections.rs) builds the nested section tree. The icon rail selects the outline or settings panel independently of the editor. In the outline, nested add-section, add-subsection, and add-subsubsection actions create a separate one-line section-name field. Enter moves focus to the new section's source. [`src/workspace/launcher.rs`](../src/workspace/launcher.rs) is the launch screen and in-window project browser. It presents New/Open/Import, recents and recovery from the existing project state. Browsing from the editor leaves the current document mounted in workspace state for **Resume editing**; opening another project uses the existing recovery-preserving switch. Editor and project state remain local to the workspace.
 
 The generator emits deterministic whole-document LuaLaTeX independent of IDs, with the managed preamble and document content. Legacy semantic content is projected into LaTeX, escaping plain text and preserving trusted equation/raw-LaTeX content. Section titles remain escaped; source edits use existing RawLatex blocks. Preview and export operate on the whole document, not only the selected section. Model validation checks IDs, structure and size, not TeX syntax or safety.
 

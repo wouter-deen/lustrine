@@ -7,14 +7,15 @@ use std::{
 
 use gpui_kit::{
     App, AppContext as _, Bounds, Context, DragMoveEvent, Entity, EntityId,
-    EntityInputHandler as _, ExternalPaths, Focusable as _, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, Point, Styled as _, Subscription, Task, Window,
+    EntityInputHandler as _, ExternalPaths, Focusable as _, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, Point, Styled as _, Subscription, Task, Window,
+    assets::IconName,
     base::input::{
         Backspace, DisplayPoint, Enter, IndentInline, InputEditsEvent, Redo, RopeExt as _, Undo,
     },
     canvas,
     component::{
-        ActiveTheme as _, Disableable as _, Sizable as _,
+        ActiveTheme as _, Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Editor, EditorState, Input, InputEvent, InputState, Textarea},
         label::Label,
@@ -1173,15 +1174,131 @@ impl Workspace {
         }
     }
 
+    fn source_context(&self, readonly: bool, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let section = self.selected_section();
+        let imported = self.history.document().imported_latex();
+        let entry_file = imported.filter(|_| section.is_none());
+        let title = div().flex_1().min_w_0();
+        let title = if let Some(bundle) = entry_file {
+            title
+                .debug_selector(|| "section-location".into())
+                .h_6()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    Icon::new(IconName::FileText)
+                        .small()
+                        .flex_shrink_0()
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .child(
+                    Label::new(bundle.main().to_owned())
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM),
+                )
+        } else {
+            let (kind, ancestors) = section
+                .and_then(|id| self.sections.location(id))
+                .map_or((None, Vec::new()), |(kind, ancestors)| {
+                    (Some(kind), ancestors)
+                });
+            let label = match kind {
+                Some(BlockKind::Subheading) => "Subsection title",
+                Some(BlockKind::Subsubheading) => "Subsubsection title",
+                _ if section.is_some() => "Section title",
+                _ => "Document title",
+            };
+            title
+                .child(
+                    div()
+                        .debug_selector(|| "section-location".into())
+                        .h_5()
+                        .flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap_1()
+                        .when(!ancestors.is_empty(), |row| {
+                            row.child(
+                                Label::new(ancestors.join(" / ").replace(['\n', '\r', '\t'], " "))
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(
+                                Icon::new(IconName::ChevronRight)
+                                    .xsmall()
+                                    .flex_shrink_0()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                        })
+                        .child(
+                            Label::new(label)
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cx.theme().muted_foreground),
+                        ),
+                )
+                .child(
+                    div().debug_selector(|| "section-name".into()).child(
+                        Input::new(self.section_name_input())
+                            .font_weight(FontWeight::MEDIUM)
+                            .readonly(readonly)
+                            .aria_label(if section.is_some() {
+                                "Section name"
+                            } else {
+                                label
+                            }),
+                    ),
+                )
+        };
+        div()
+            .flex()
+            .flex_shrink_0()
+            .gap_2()
+            .items_end()
+            .child(title)
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .when(entry_file.is_none(), |actions| actions.h_8())
+                    .child(
+                        Button::new("section-cite")
+                            .debug_selector(|| "section-cite".into())
+                            .ghost()
+                            .small()
+                            .label("Cite…")
+                            .disabled(readonly)
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.open_citation_picker(window, cx);
+                            })),
+                    )
+                    .when(imported.is_none(), |actions| {
+                        actions.child(
+                            Button::new("section-details")
+                                .debug_selector(|| "section-details".into())
+                                .ghost()
+                                .small()
+                                .label("Details")
+                                .disabled(readonly)
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.set_target(EditTarget::Author, true, window, cx);
+                                })),
+                        )
+                    }),
+            )
+    }
+
     pub(super) fn writing_surface(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let readonly = self.projects.edits_blocked();
         let details = self.target != EditTarget::Body;
-        let imported = self.history.document().imported_latex();
-        let name = if self.selected_section().is_some() {
-            "Section name"
-        } else {
-            "Document title"
-        };
         let weak = cx.entity().downgrade();
         div()
             .id("section-writing")
@@ -1199,59 +1316,9 @@ impl Workspace {
                 view.history_step(true, window, cx);
                 cx.stop_propagation();
             }))
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .items_center()
-                    .child(div().flex_1().min_w_0().when(!details, |header| {
-                        if let Some(bundle) = imported.filter(|_| self.selected_section().is_none())
-                        {
-                            header.child(Label::new(bundle.main().to_owned()))
-                        } else {
-                            header.child(Label::new(name)).child(
-                                div().debug_selector(|| "section-name".into()).child(
-                                    Input::new(self.section_name_input())
-                                        .readonly(readonly)
-                                        .aria_label(name),
-                                ),
-                            )
-                        }
-                    }))
-                    .when(!details, |header| {
-                        header.child(
-                            Button::new("section-cite")
-                                .debug_selector(|| "section-cite".into())
-                                .ghost()
-                                .small()
-                                .label("Cite…")
-                                .disabled(readonly)
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.open_citation_picker(window, cx);
-                                })),
-                        )
-                    })
-                    .when(imported.is_none(), |header| {
-                        header.child(
-                            Button::new("section-details")
-                                .ghost()
-                                .small()
-                                .label(if details { "Back to source" } else { "Details" })
-                                .disabled(readonly)
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    let target = if view.target == EditTarget::Body {
-                                        EditTarget::Author
-                                    } else {
-                                        EditTarget::Body
-                                    };
-                                    view.set_target(target, true, window, cx);
-                                })),
-                        )
-                    }),
-            )
             .when(!details, |pane| {
                 let editor_id = self.source_editor().entity_id();
-                pane.child(
+                pane.child(self.source_context(readonly, cx)).child(
                     div()
                         .id("section-source")
                         .debug_selector(|| "section-source".into())
@@ -1336,6 +1403,7 @@ impl Workspace {
                             Editor::new(self.source_editor())
                                 .h(relative(1.))
                                 .w_full()
+                                .border_color(cx.theme().border)
                                 // Kit's deferred popup is a flex sibling; its gap steals text width.
                                 .gap_0()
                                 .readonly(readonly)
@@ -1386,17 +1454,40 @@ impl Workspace {
             })
             .when(details, |pane| {
                 let (input, _) = self.metadata.as_ref().expect("details field");
-                pane.child(self.metadata_controls(cx))
-                    .child(Label::new(self.target.label()))
-                    .child(
-                        div().flex_1().min_h_0().child(
-                            Textarea::new(input)
-                                .h(relative(1.))
-                                .w_full()
-                                .readonly(readonly)
-                                .aria_label(self.target.label()),
+                pane.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            Label::new("Document details")
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD),
+                        )
+                        .child(
+                            Button::new("section-details")
+                                .debug_selector(|| "section-details".into())
+                                .ghost()
+                                .small()
+                                .icon(IconName::ArrowLeft)
+                                .label("Back to source")
+                                .disabled(readonly)
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.set_target(EditTarget::Body, true, window, cx);
+                                })),
                         ),
-                    )
+                )
+                .child(self.metadata_controls(cx))
+                .child(
+                    div().flex_1().min_h_0().child(
+                        Textarea::new(input)
+                            .h(relative(1.))
+                            .w_full()
+                            .readonly(readonly)
+                            .aria_label(self.target.label()),
+                    ),
+                )
             })
     }
 }

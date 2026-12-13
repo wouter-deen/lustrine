@@ -1,9 +1,9 @@
 use std::{cell::Cell, collections::BTreeSet};
 
 use gpui_kit::{
-    App, AppContext as _, Context, Div, Entity, Focusable as _, InteractiveElement as _,
-    IntoElement, ParentElement as _, PromptLevel, Render, ScrollStrategy, Stateful, Styled as _,
-    Subscription, UniformListScrollHandle, WeakEntity, Window,
+    App, AppContext as _, Context, Div, Entity, Focusable as _, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, PromptLevel, Render, ScrollStrategy,
+    Stateful, Styled as _, Subscription, UniformListScrollHandle, WeakEntity, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
@@ -606,14 +606,17 @@ impl Workspace {
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .gap_2()
+            .gap_1()
+            .border_t_1()
+            .border_color(cx.theme().sidebar_border)
             .pt_2()
-            .child(Label::new("Enabled packages"))
+            .child(small_label("Enabled packages", cx))
             .child(
                 Button::new("manage-installed-packages")
                     .debug_selector(|| "manage-installed-packages".into())
                     .xsmall()
                     .outline()
+                    .self_start()
                     .label("Manage installed…")
                     .accessibility_label("Manage installed packages")
                     .on_click(
@@ -846,7 +849,11 @@ impl Workspace {
             .flex_col()
             .gap_2()
             .p_2()
-            .child(Label::new("Package Store"))
+            .child(
+                Label::new("Package Store")
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD),
+            )
             .child(
                 div()
                     .debug_selector(|| "repository-package-search".into())
@@ -884,7 +891,10 @@ impl Workspace {
                 .child(
                     Button::new("browse-ctan")
                         .small()
-                        .label("Browse CTAN in browser")
+                        .outline()
+                        .self_start()
+                        .label("Browse CTAN")
+                        .accessibility_label("Browse CTAN in browser")
                         .on_click(|_, _, cx| cx.open_url("https://ctan.org/pkg")),
                 ),
             Load::Ready(catalog) => {
@@ -939,7 +949,11 @@ impl Workspace {
         let name = entry.name.clone();
         package_card(format!("store-package-{name}"), cx)
             .debug_selector(|| format!("store-package-{name}"))
-            .child(Label::new(name.clone()).text_sm())
+            .child(
+                Label::new(name.clone())
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM),
+            )
             .when(!entry.description.is_empty(), |row| {
                 row.child(small_label(entry.description.clone(), cx))
             })
@@ -956,12 +970,12 @@ impl Workspace {
                     .flex()
                     .flex_wrap()
                     .gap_1()
-                    .children(ctan_button(&name, false))
                     .when(!entry.installed, |actions| {
                         actions.child(
                             Button::new("install-package")
                                 .debug_selector(|| format!("install-store-package-{}", entry.name))
                                 .xsmall()
+                                .outline()
                                 .label("Install…")
                                 .accessibility_label(format!("Install TeX Live package {name}"))
                                 .disabled(!self.packages.installer_ready())
@@ -969,7 +983,8 @@ impl Workspace {
                                     view.confirm_package_install(&name, window, cx)
                                 })),
                         )
-                    }),
+                    })
+                    .children(ctan_button(&entry.name, false)),
             )
     }
 }
@@ -988,7 +1003,8 @@ fn package_card(id: String, cx: &App) -> Stateful<Div> {
     package_row(id)
         .p_2()
         .rounded(cx.theme().radius)
-        .bg(cx.theme().secondary)
+        .border_1()
+        .border_color(cx.theme().sidebar_border)
 }
 
 #[track_caller]

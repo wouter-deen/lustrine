@@ -19,7 +19,7 @@ mod web_metadata;
 mod workspace;
 
 use gpui_kit::{
-    Action, AnyWindowHandle, App, AppContext as _, Bounds, Context, Global, KeyBinding, Menu,
+    Action, AnyWindowHandle, App, AppContext as _, Bounds, Context, Global, Hsla, KeyBinding, Menu,
     MenuItem, QuitMode, WeakEntity, Window, WindowBounds, WindowOptions, actions,
     assets::Assets,
     component::{Theme, TitleBar},
@@ -148,12 +148,65 @@ fn configure_menus(cx: &mut App) {
 
 fn sync_theme(window: &mut Window, cx: &mut App) {
     Theme::sync_system_appearance(Some(window), cx);
-    apply_selection_color(cx);
+    apply_workspace_palette(cx);
 }
 
-fn apply_selection_color(cx: &mut App) {
+fn apply_workspace_palette(cx: &mut App) {
     Theme::update(cx, |theme| {
-        theme.list_active = rgb(if theme.is_dark() { 0x383838 } else { 0xe5e5e5 }).into();
+        let dark = theme.is_dark();
+        let color = |light, night| -> Hsla { rgb(if dark { night } else { light }).into() };
+        let surface = color(0xffffff, 0x19191d);
+        let inset = color(0xf6f6f8, 0x141417);
+        let border = color(0xe4e4e9, 0x2d2d34);
+        let hover = color(0xf0f0f3, 0x25252b);
+        let selected = color(0xe9e9e9, 0x303030);
+        let text = color(0x1b1b20, 0xf0eff3);
+
+        theme.background = surface;
+        theme.foreground = text;
+        theme.popover = color(0xffffff, 0x1e1e23);
+        theme.popover_foreground = text;
+        theme.sidebar = inset;
+        theme.sidebar_border = border;
+        theme.sidebar_foreground = text;
+        theme.sidebar_accent = hover;
+        theme.sidebar_accent_foreground = text;
+        theme.title_bar = inset;
+        theme.title_bar_border = border;
+        theme.status_bar = inset;
+        theme.status_bar_border = border;
+        theme.border = border;
+        theme.input = color(0xdcdce2, 0x3e3e47);
+        theme.muted = hover;
+        theme.muted_foreground = color(0x62626e, 0xa2a2af);
+        theme.accent = hover;
+        theme.accent_foreground = text;
+        theme.colors.list = surface;
+        theme.list_hover = hover;
+        theme.list_active = selected;
+        theme.button = surface;
+        theme.button_foreground = text;
+        theme.button_hover = hover;
+        theme.button_active = selected;
+        theme.secondary = hover;
+        theme.secondary_foreground = text;
+        theme.secondary_hover = selected;
+        theme.secondary_active = color(0xe1e1e8, 0x3a3a44);
+        theme.button_secondary = theme.secondary;
+        theme.button_secondary_foreground = theme.secondary_foreground;
+        theme.button_secondary_hover = theme.secondary_hover;
+        theme.button_secondary_active = theme.secondary_active;
+        theme.primary = text;
+        theme.primary_foreground = surface;
+        theme.primary_hover = color(0x34343d, 0xdcdbe3);
+        theme.primary_active = color(0x41414c, 0xcac8d4);
+        theme.button_primary = theme.primary;
+        theme.button_primary_foreground = theme.primary_foreground;
+        theme.button_primary_hover = theme.primary_hover;
+        theme.button_primary_active = theme.primary_active;
+        theme.ring = color(0x6658bb, 0xa99aef);
+        theme.radius = px(6.);
+        theme.radius_lg = px(10.);
     });
 }
 
@@ -171,7 +224,7 @@ fn main() {
         let mut options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(px(1200.), px(760.)),
+                size(px(1280.), px(800.)),
                 cx,
             ))),
             window_min_size: Some(size(px(860.), px(540.))),

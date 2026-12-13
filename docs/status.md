@@ -1,5 +1,10 @@
 # Status
 
+## Projects home and workspace redesign
+
+- Startup opens **Projects** with New, Open, Import, recents and recovery. The editable sample is opt-in. The editor's Projects button lets you browse without closing the current document or losing unsaved edits. The native workspace has adaptive light and dark styling, clearer outline and source context, prominent Save and Export actions, and a distinct typeset preview surface. Storage formats, recovery behavior and trust prompts are unchanged; no later release gate was opened.
+- On Apple Silicon macOS 27.2.1, formatting, strict Clippy, editor diagnostics, `git diff --check`, the locked build, **239 standard tests**, **26 opt-in TeX/preview/export tests** (rtex 0.0.9 and TeX Live 2022), and the installed completion catalog passed. A six-second isolated `cargo run --locked` initialized project history and stayed open without spawning a typesetting process. Automated GPUI checks exercised launcher actions, recovery, draft resume, layout, and selection in both themes. Screen capture was not authorized; the manual visual walkthrough, other platforms, private AMAS sample, network checks, and timing benchmarks were not run.
+
 ## Assets and reference drag-and-drop
 
 - Finder file drops onto Assets bundle files without editing source. Finder file drops onto the editor bundle the files and insert LaTeX in one undo step; dragging an existing asset inserts its use without copying it. The editor displays a drop caret for incoming files, existing assets, and reference rows.

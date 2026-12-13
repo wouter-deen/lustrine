@@ -12,7 +12,7 @@ use gpui_kit::{Context, PathPromptOptions, PromptLevel, Task, Window};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use super::Workspace;
+use super::{Workspace, launcher::Screen};
 use crate::{
     document::Document,
     export, latex_project,
@@ -32,6 +32,7 @@ enum FileAction {
 pub(super) struct Projects {
     pub(super) recents: Vec<Recent>,
     pub(super) recoveries: Vec<Recovery>,
+    pub(super) lists_loaded: bool,
     pub(super) path: Option<PathBuf>,
     file_action: FileAction,
     pub(super) notice: Option<String>,
@@ -52,6 +53,7 @@ impl Projects {
         Self {
             recents: Vec::new(),
             recoveries: Vec::new(),
+            lists_loaded: false,
             path: None,
             file_action: FileAction::Idle,
             notice: None,
@@ -163,6 +165,7 @@ impl Projects {
                 if projects.refresh_request.get() != request {
                     return;
                 }
+                projects.lists_loaded = true;
                 match result {
                     Ok((recents, recoveries)) => {
                         match recents {
@@ -216,6 +219,10 @@ impl Workspace {
         self.switch_project(Switch::New, window, cx);
     }
 
+    pub(super) fn open_sample(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_project(Switch::Sample, window, cx);
+    }
+
     pub(crate) fn open_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.switch_project(Switch::Pick { import: false }, window, cx);
     }
@@ -230,7 +237,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.switch_project(Switch::Open(path), window, cx);
+        if self.screen == Screen::Browsing && self.projects.path.as_ref() == Some(&path) {
+            self.resume_project(window, cx);
+        } else {
+            self.switch_project(Switch::Open(path), window, cx);
+        }
     }
 
     pub(crate) fn recover_document(
@@ -317,7 +328,7 @@ impl Workspace {
                         notice,
                     })) => {
                         let document = *document;
-                        let blank = matches!(origin, Origin::New);
+                        let generated = matches!(origin, Origin::New | Origin::Sample);
                         let imported = matches!(origin, Origin::Import);
                         let needs_save = matches!(origin, Origin::Recovery | Origin::Import);
                         this.projects.path = if let Origin::Open(path) = origin {
@@ -330,14 +341,16 @@ impl Workspace {
                         this.projects.recovery_current = false;
                         this.projects.recovery_slot = RecoverySlot::default();
                         this.projects.notice = notice;
+                        this.screen = Screen::Editing;
                         this.replace_document(document, window, cx);
+                        this.focus_body(window, cx);
                         this.track_recovery_draft();
                         if imported {
                             this.schedule_autosave(cx);
                         }
                         this.projects.refresh_lists(cx);
-                        // Only the app-generated blank project is trusted on creation.
-                        this.trusted = blank;
+                        // Only app-generated documents are trusted on creation.
+                        this.trusted = generated;
                         this.request_live_preview(window, cx);
                     }
                     Ok(None) => (),
@@ -360,7 +373,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.projects.begin(FileAction::Save { revision: None }, cx) {
+        if self.screen != Screen::Editing
+            || !self.projects.begin(FileAction::Save { revision: None }, cx)
+        {
             return;
         }
         let worker = self.projects.worker.clone();
@@ -510,7 +525,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.projects.exporting || !self.projects.begin(FileAction::Blocking, cx) {
+        if self.screen != Screen::Editing
+            || self.projects.exporting
+            || !self.projects.begin(FileAction::Blocking, cx)
+        {
             return;
         }
         let document = self.history.document().clone();
@@ -827,6 +845,7 @@ impl Draft {
 
 enum Switch {
     New,
+    Sample,
     Pick { import: bool },
     Open(PathBuf),
     Import(PathBuf),
@@ -836,6 +855,7 @@ enum Switch {
 
 enum Origin {
     New,
+    Sample,
     Open(PathBuf),
     Import,
     Recovery,
@@ -854,6 +874,7 @@ impl Switch {
     fn apply(self, io: &mut ProjectIo<'_>, draft: &Draft) -> Result<Switched, String> {
         let (document, origin) = match self {
             Self::New => (Document::new(), Origin::New),
+            Self::Sample => (Document::example(), Origin::Sample),
             Self::Open(path) => {
                 let path = absolute_entry(path)?;
                 let metadata = fs::metadata(&path)
@@ -888,7 +909,7 @@ impl Switch {
             Origin::Import => {
                 Some("Imported an unsaved LaTeX project. Choose Save to create a .lus file.".into())
             }
-            Origin::New => None,
+            Origin::New | Origin::Sample => None,
         };
         Ok(Switched::Document {
             document: Box::new(document),

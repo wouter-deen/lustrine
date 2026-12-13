@@ -1,10 +1,10 @@
 use std::{collections::HashMap, mem, ops::Range};
 
 use gpui_kit::{
-    App, AppContext as _, Background, Context, Entity, EntityId, InteractiveElement as _,
-    IntoElement, KeyBinding, ParentElement as _, Pixels, Point, PromptLevel, Render,
-    ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    WeakEntity, Window,
+    App, AppContext as _, Background, Context, Entity, EntityId, FontWeight,
+    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Pixels, Point,
+    PromptLevel, Render, ScrollStrategy, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, WeakEntity, Window,
     assets::IconName,
     base::{
         actions::Confirm,
@@ -28,7 +28,7 @@ use crate::document::{BlockKind, Document};
 
 use super::{Workspace, document_title, short_label};
 
-const INDENT: f32 = 12.0;
+const INDENT: Pixels = px(14.);
 const DROP_EDGE_FRACTION: f32 = 0.25;
 const ADD_SECTION_LABEL: &str = "Add section";
 
@@ -128,7 +128,7 @@ impl SectionTree {
         let active_id =
             active_section.map_or_else(|| document_root_id(document.id), |id| id.to_string());
         let visible_active = gpui_kit::SharedString::from(active_id.clone());
-        let tree = Tree::new(&self.state, move |index, entry, _selected, _, _| {
+        let tree = Tree::new(&self.state, move |index, entry, selected, _, cx| {
             let item_id = entry.item().id.clone();
             let is_document = entry.is_root();
             let section_id = if is_document {
@@ -166,14 +166,23 @@ impl SectionTree {
                         jump_workspace.clone(),
                     )
                 })
-                .pl(px(INDENT * (depth as f32 + 1.0)))
+                .h_8()
+                .pl_2()
+                .rounded_md()
                 .child(
                     div()
                         .flex()
                         .min_w_0()
                         .items_center()
-                        .gap_1()
-                        .child(div().w_6().flex_shrink_0().when(entry.is_folder(), |slot| {
+                        .children((0..depth).map(|level| {
+                            div().w(INDENT).flex_shrink_0().when(level > 0, |guide| {
+                                guide
+                                    .flex()
+                                    .justify_center()
+                                    .child(div().w(px(1.)).h_4().bg(cx.theme().sidebar_border))
+                            })
+                        }))
+                        .child(div().w_5().flex_shrink_0().when(entry.is_folder(), |slot| {
                             let label = if entry.is_expanded() {
                                 "Collapse"
                             } else {
@@ -200,13 +209,26 @@ impl SectionTree {
                             )
                         }))
                         .when(is_document, |row| {
-                            row.child(Icon::new(IconName::FileText).small())
+                            row.child(
+                                div().flex_shrink_0().mr_1p5().child(
+                                    Icon::new(IconName::FileText)
+                                        .small()
+                                        .text_color(cx.theme().muted_foreground),
+                                ),
+                            )
                         })
                         .child(
                             div()
                                 .debug_selector(|| format!("section-label-{index}"))
                                 .min_w_0()
                                 .truncate()
+                                .text_sm()
+                                .when(is_document || selected, |label| {
+                                    label.font_weight(FontWeight::SEMIBOLD)
+                                })
+                                .when(!is_document && !selected && depth > 1, |label| {
+                                    label.text_color(cx.theme().muted_foreground)
+                                })
                                 .child(label),
                         ),
                 )
@@ -283,7 +305,10 @@ impl SectionTree {
             let action_workspace = workspace.clone();
             Button::new("add-section-child")
                 .debug_selector(|| "add-section-child".into())
+                .secondary()
+                .outline()
                 .small()
+                .h_7()
                 .w_full()
                 .icon(IconName::Plus)
                 .label(label)
@@ -303,6 +328,8 @@ impl SectionTree {
             .min_h_0()
             .flex()
             .flex_col()
+            .px_2()
+            .pt_2()
             .capture_action(cx.listener(move |this, _: &Confirm, window, cx| {
                 // Popup menus live inside the tree and also use Confirm.
                 if busy || !tree_has_focus(window) {
@@ -333,10 +360,18 @@ impl SectionTree {
             .flex()
             .flex_col()
             .w_full()
-            .gap_2()
             .child(tree)
             .when_some(action, |this, action| {
-                this.child(div().flex_shrink_0().px_3().pb_3().child(action))
+                this.child(
+                    div()
+                        .flex_shrink_0()
+                        .border_t_1()
+                        .border_color(cx.theme().sidebar_border)
+                        .px_3()
+                        .pt_2()
+                        .pb_3()
+                        .child(action),
+                )
             })
             .context_menu(move |menu, _, _| {
                 // The tree's row menus consume right-clicks before the panel sees them.
@@ -348,6 +383,24 @@ impl SectionTree {
                     busy,
                 ))
             })
+    }
+
+    pub(super) fn location(&self, section: Uuid) -> Option<(BlockKind, Vec<&str>)> {
+        let block_index = *self.heading_indices.get(&section)?;
+        let index = self
+            .cached_nodes
+            .binary_search_by_key(&block_index, |node| node.block_index)
+            .ok()?;
+        let node = &self.cached_nodes[index];
+        let mut ancestors = Vec::new();
+        let mut parent = node.parent;
+        while let Some(index) = parent {
+            let ancestor = &self.cached_nodes[index];
+            ancestors.push(ancestor.label.as_str());
+            parent = ancestor.parent;
+        }
+        ancestors.reverse();
+        Some((node.kind, ancestors))
     }
 
     pub(super) fn reveal_moved(&self, moved: Uuid, active: Option<Uuid>, cx: &mut App) {

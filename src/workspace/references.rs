@@ -11,7 +11,7 @@ use std::{
 };
 
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Div, Entity, EntityId, Focusable as _,
+    AppContext as _, ClipboardItem, Context, Div, Entity, EntityId, Focusable as _, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Pixels, Point,
     Render, ScrollStrategy, StatefulInteractiveElement as _, Styled as _, Subscription,
     UniformListScrollHandle, WeakEntity, Window,
@@ -20,6 +20,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         dialog::DialogEntrance,
         input::{Editor, EditorState, Input, InputEvent, InputState},
+        label::Label,
         menu::{DropdownMenu as _, PopupMenuItem},
         scroll::{ScrollableElement as _, ScrollbarAxis},
     },
@@ -790,32 +791,42 @@ impl Workspace {
             .gap_2()
             .p_2()
             .child(
-                div()
+                Label::new("References")
                     .text_sm()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child("References"),
+                    .font_weight(FontWeight::SEMIBOLD),
             )
             .child(self.link_action(cx))
             .child(
-                div().flex().gap_1().children(
-                    [
-                        (Scope::Document, "reference-document", "Document"),
-                        (Scope::Library, "reference-library", "Library"),
-                    ]
-                    .map(|(item, id, label)| {
-                        Button::new(id)
-                            .debug_selector(move || id.into())
-                            .xsmall()
-                            .flex_1()
-                            .outline()
-                            .selected(item == scope)
-                            .label(label)
-                            .disabled(state.busy)
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.select_reference_scope(item, window, cx)
-                            }))
-                    }),
-                ),
+                div()
+                    .flex()
+                    .gap_1()
+                    .rounded(cx.theme().radius)
+                    .bg(cx.theme().muted)
+                    .p(px(2.))
+                    .children(
+                        [
+                            (Scope::Document, "reference-document", "Document"),
+                            (Scope::Library, "reference-library", "Library"),
+                        ]
+                        .map(|(item, id, label)| {
+                            Button::new(id)
+                                .debug_selector(move || id.into())
+                                .xsmall()
+                                .flex_1()
+                                .min_w_0()
+                                .ghost()
+                                .selected(item == scope)
+                                .toggled(item == scope)
+                                .when(item == scope && !state.busy, |button| {
+                                    button.bg(cx.theme().list_active)
+                                })
+                                .label(label)
+                                .disabled(state.busy)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.select_reference_scope(item, window, cx)
+                                }))
+                        }),
+                    ),
             )
             .when(scope == Scope::Document && state.files.len() > 1, |panel| {
                 panel.child(self.reference_files(cx))
@@ -858,6 +869,7 @@ impl Workspace {
         let busy = self.references.busy || self.projects.edits_blocked();
         div()
             .flex()
+            .flex_wrap()
             .gap_1()
             .items_center()
             .child(
@@ -878,7 +890,7 @@ impl Workspace {
                 Button::new("import-bibtex")
                     .debug_selector(|| "import-bibtex".into())
                     .xsmall()
-                    .outline()
+                    .ghost()
                     .label("Import…")
                     .disabled(!editable)
                     .on_click(cx.listener(move |view, _, window, cx| {
@@ -1072,10 +1084,15 @@ impl Workspace {
                 .justify_between()
                 .items_center()
                 .gap_1()
-                .child(note(format!("{} of {}", matches.len(), entries.len()), cx))
+                .border_t_1()
+                .border_color(cx.theme().sidebar_border)
+                .pt_1()
+                .child(note(format!("{} of {}", matches.len(), entries.len()), cx).flex_shrink_0())
                 .child(
                     Button::new("reference-type-filter")
                         .xsmall()
+                        .flex_shrink(1.)
+                        .min_w_0()
                         .ghost()
                         .dropdown_caret(true)
                         .label(kind.as_deref().unwrap_or("All types").to_owned())

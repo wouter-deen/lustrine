@@ -1,8 +1,8 @@
 use gpui_kit::{
-    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Styled as _, Subscription, Window,
+    AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, Styled as _, Subscription, Window,
     component::{
-        ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
+        ActiveTheme as _, Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         input::{InputEvent, InputState, NumberInput},
@@ -289,16 +289,20 @@ impl Workspace {
             .overflow_y_scrollbar()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_2()
             .p_2()
-            .child(Label::new("Document settings"))
+            .child(
+                Label::new("Document settings")
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD),
+            )
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .flex_shrink_0()
                     .gap_1()
-                    .child(div().text_sm().font_bold().child("Page layout"))
+                    .child(Label::new("Page layout").text_xs().text_color(hint_color))
                     .child(self.settings_menu(
                         "page-preset",
                         "Preset",
@@ -316,6 +320,7 @@ impl Workspace {
                                 .debug_selector(|| "reset-page-preset".into())
                                 .ghost()
                                 .xsmall()
+                                .self_start()
                                 .label("Reset to preset")
                                 .disabled(busy)
                                 .on_click(cx.listener(|view, _, window, cx| {
@@ -349,7 +354,12 @@ impl Workspace {
                         },
                         cx,
                     ))
-                    .child(div().mt_1().text_sm().child("Margins"))
+                    .child(
+                        Label::new("Margins")
+                            .mt_1()
+                            .text_xs()
+                            .text_color(hint_color),
+                    )
                     .child(
                         Checkbox::new("link-margins")
                             .debug_selector(|| "link-margins".into())
@@ -368,6 +378,7 @@ impl Workspace {
                             .debug_selector(|| "advanced-layout".into())
                             .ghost()
                             .xsmall()
+                            .self_start()
                             .label(if self.settings_panel.advanced {
                                 "Hide advanced"
                             } else {
@@ -389,7 +400,10 @@ impl Workspace {
                     .flex_col()
                     .flex_shrink_0()
                     .gap_1()
-                    .child(div().text_sm().font_bold().child("Typography"))
+                    .border_t_1()
+                    .border_color(cx.theme().sidebar_border)
+                    .pt_2()
+                    .child(Label::new("Typography").text_xs().text_color(hint_color))
                     .child(self.number_row(NumberField::BodySize))
                     .children(self.settings_panel.error_label(true, cx)),
             )
@@ -421,7 +435,7 @@ impl Workspace {
             .justify_between()
             .gap_1()
             .text_sm()
-            .child(Label::new(field.label()))
+            .child(Label::new(field.label()).min_w_0())
             .child(
                 div()
                     .debug_selector(move || field.id().into())
@@ -454,6 +468,7 @@ impl Workspace {
         let weak = cx.entity().downgrade();
         div()
             .flex()
+            .flex_wrap()
             .flex_shrink_0()
             .items_center()
             .justify_between()
@@ -464,6 +479,7 @@ impl Workspace {
                 Button::new(id)
                     .debug_selector(move || id.into())
                     .xsmall()
+                    .outline()
                     .label(value)
                     .accessibility_label(format!("{label}: {value}"))
                     .dropdown_caret(true)

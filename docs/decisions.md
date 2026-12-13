@@ -2,7 +2,7 @@
 
 ## Keep one native desktop binary
 
-Use GPUI Kit's components for standard UI, including the sidebar, window chrome, split panels, the native code editor, and notices. Use a custom canvas for positioned preview painting, not for the writing editor. Follow system appearance at launch and when it changes, with Kit's default theme. Keep the document model independent of GPUI so generation, validation and editing can be tested without a window.
+Use GPUI Kit's components for standard UI, including the sidebar, window chrome, split panels, the native code editor, and notices. Use a custom canvas for positioned preview painting, not for the writing editor. Follow system appearance at launch and when it changes, with a neutral palette applied to Kit's theme. Keep the document model independent of GPUI so generation, validation and editing can be tested without a window.
 
 ## Keep the portable document separate from local state
 
@@ -12,11 +12,11 @@ Keep the single portable, versioned JSON `.lus` project format at schema v2; gen
 
 Use the pinned rtex 0.0.9 subprocess protocol rather than linking its unstable Rust API. The Phase 1 first-page snapshot established native glyph placement against a reference PDF; v0.0.3 added persistent live updates and a bounded PDF fallback for unsupported content. Exact outlines avoid reshaping already-positioned TeX glyphs. In Phase 2, generated source feeds that preview, while explicit PDF export invokes standalone LuaLaTeX rather than publishing a preview snapshot.
 
-Opening or recovering a project asks for in-memory confirmation immediately and runs its TeX only after confirmation. A new blank project asks for confirmation when preview is requested; PDF export asks independently every time. The built-in sample is trusted and starts live preview automatically at launch. Shell-escape restrictions and temporary directories do not constitute a sandbox.
+Opening, importing, or recovering a project asks for in-memory confirmation immediately and runs its TeX only after confirmation. PDF export asks independently every time. No typesetting starts on the launch screen. App-generated blank projects and the explicitly opened sample are trusted and start live preview when opened. Shell-escape restrictions and temporary directories do not constitute a sandbox.
 
 ## Edit the selected section as LaTeX
 
-Use one native GPUI Kit code editor with line numbers. Its source is precisely the immediate body of the selected section: not the section title, nested children, or siblings. The document root is the leading content before the first section. Type LaTeX directly; do not interpose block cards, a block-type dropdown, or slash commands. Keep the nested section tree and its add-section, add-subsection, and add-subsubsection actions in the sidebar. Creating a section focuses a separate one-line name field; Enter moves focus to the new source. Keep Details, and put project history (recents and recovery when available) in the title bar. Preview and export continue operating on the whole document, with their existing trust prompts.
+Use one native GPUI Kit code editor with line numbers. Its source is precisely the immediate body of the selected section: not the section title, nested children, or siblings. The document root is the leading content before the first section. Type LaTeX directly; do not interpose block cards, a block-type dropdown, or slash commands. Keep the nested section tree and its add-section, add-subsection, and add-subsubsection actions in the sidebar. Creating a section focuses a separate one-line name field; Enter moves focus to the new source. Keep Details. Present recents and recovery on the Projects screen, reachable from the editor title bar without closing the current document. Preview and export continue operating on the whole document, with their existing trust prompts.
 
 ## Pin GPUI Kit 0.11.0 for stable Rust
 
