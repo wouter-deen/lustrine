@@ -2,6 +2,7 @@
 
 ## 0.2.0 — Writing Experience
 
+- Imported sections now open at their first content line instead of leading blank lines: the editor drops empty or whitespace-only lines before the first content, while the stored source and generated LaTeX stay byte-exact until the section is edited.
 - Kept the native preview responsive on large imported documents: glyph outlines now paint through GPUI's cached SVG sprite atlas instead of being rebuilt and re-binned as vector paths on every frame, and the GPUI crates stay optimized in dev builds. Dense pages repaint in milliseconds, so importing a large project no longer slows the whole application while LuaLaTeX compiles, and scrolling and typing stay smooth.
 
 - Launch into **Projects** with New, Open, Import, recent projects, and recovery drafts. The built-in sample is opt-in. Browse from the editor and resume the current document without losing unsaved work.

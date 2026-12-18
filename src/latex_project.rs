@@ -768,6 +768,60 @@ Deep text.";
     }
 
     #[test]
+    fn imported_section_source_starts_at_the_first_content_line() {
+        let input = tempfile::tempdir().unwrap();
+        fs::create_dir(input.path().join("Sections")).unwrap();
+        fs::write(
+            input.path().join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\n\\input{Sections/first}\n\\end{document}\n",
+        )
+        .unwrap();
+        fs::write(
+            input.path().join("Sections/first.tex"),
+            "\\section{First}\n\n% note\n\nText.\n\n\\subsection{Nested}\n\nBody.\n",
+        )
+        .unwrap();
+        let mut document = import(input.path()).unwrap();
+        let headings: Vec<_> = document
+            .blocks
+            .iter()
+            .filter(|block| {
+                matches!(
+                    block.kind,
+                    BlockKind::Heading | BlockKind::Subheading | BlockKind::Subsubheading
+                )
+            })
+            .map(|block| block.id)
+            .collect();
+        assert_eq!(headings.len(), 2);
+        // The editor starts each section at its first content line, never a
+        // blank one, while comment lines and indentation are preserved.
+        assert_eq!(
+            document.section_source(Some(headings[0])).as_deref(),
+            Some("% note\n\nText.\n\n")
+        );
+        assert_eq!(
+            document.section_source(Some(headings[1])).as_deref(),
+            Some("Body.\n")
+        );
+        assert_eq!(
+            document.section_source(None).as_deref(),
+            Some("\\documentclass{article}\n\\begin{document}\n")
+        );
+        // Re-submitting the displayed source is a no-op...
+        let shown = document.section_source(Some(headings[0])).unwrap();
+        assert!(!document.replace_section_source(Some(headings[0]), shown));
+        // ...and the untouched import still generates its original source,
+        // leading blank lines after headings included.
+        assert!(
+            document
+                .generate()
+                .source
+                .contains("\\section{First}\n\n% note\n\nText.")
+        );
+    }
+
+    #[test]
     fn folder_and_wrapped_zip_round_trip_without_access_to_the_original() {
         let input = tempfile::tempdir().unwrap();
         fs::create_dir(input.path().join("parts")).unwrap();

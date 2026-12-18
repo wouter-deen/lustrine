@@ -437,6 +437,8 @@ impl Document {
     /// Returns the immediate body of a heading, or the front matter before the
     /// first heading when `section` is `None`. Returns `None` for a non-heading
     /// or missing ID, and an empty string for a section without body source.
+    /// Leading blank lines are dropped so the source starts at its first
+    /// content line; the stored blocks and generated source are unchanged.
     pub(crate) fn section_source(&self, section: Option<Uuid>) -> Option<String> {
         let range = self.section_body_range(section)?;
         Some(project_section_body(&self.blocks[range]).into_owned())
@@ -932,7 +934,9 @@ fn heading_command(kind: BlockKind) -> Option<&'static str> {
 fn project_section_body(blocks: &[Block]) -> Cow<'_, str> {
     match blocks {
         [] => return Cow::Borrowed(""),
-        [block] if block.kind == BlockKind::RawLatex => return Cow::Borrowed(&block.text),
+        [block] if block.kind == BlockKind::RawLatex => {
+            return Cow::Borrowed(trim_leading_blank_lines(&block.text));
+        }
         _ => {}
     }
     let mut source = String::new();
@@ -944,7 +948,40 @@ fn project_section_body(blocks: &[Block]) -> Cow<'_, str> {
         // Drop only the emitter's final separator, not any user-authored whitespace.
         source.truncate(source.len() - BLOCK_SEPARATOR.len());
     }
-    Cow::Owned(source)
+    let trimmed = trim_leading_blank_lines(&source);
+    if trimmed.len() == source.len() {
+        Cow::Owned(source)
+    } else {
+        Cow::Owned(trimmed.to_owned())
+    }
+}
+
+/// Drops leading lines that are empty or whitespace-only, so a section's
+/// source starts at its first content line. The first content line is kept
+/// verbatim, including its indentation; a wholly blank body trims to empty.
+fn trim_leading_blank_lines(text: &str) -> &str {
+    let mut rest = text;
+    loop {
+        match rest.find('\n') {
+            Some(newline) => {
+                let line = rest[..newline]
+                    .strip_suffix('\r')
+                    .unwrap_or(&rest[..newline]);
+                if line.chars().all(char::is_whitespace) {
+                    rest = &rest[newline + 1..];
+                } else {
+                    return rest;
+                }
+            }
+            None => {
+                return if rest.chars().all(char::is_whitespace) {
+                    ""
+                } else {
+                    rest
+                };
+            }
+        }
+    }
 }
 
 const BLOCK_SEPARATOR: &str = "\n\n";
@@ -1968,6 +2005,69 @@ mod tests {
         assert!(!document.replace_section_source(None, source));
         assert_eq!(document, before);
         assert_eq!(document.generate(), generated);
+    }
+
+    #[test]
+    fn leading_blank_lines_trim_to_the_first_content_line() {
+        assert_eq!(trim_leading_blank_lines(""), "");
+        assert_eq!(trim_leading_blank_lines("Text."), "Text.");
+        assert_eq!(trim_leading_blank_lines("\nText."), "Text.");
+        assert_eq!(trim_leading_blank_lines("\n\n\nText."), "Text.");
+        assert_eq!(trim_leading_blank_lines("\r\n\r\nText."), "Text.");
+        assert_eq!(trim_leading_blank_lines("\n  \t\nText."), "Text.");
+        // The first content line keeps its indentation and comment lines count
+        // as content.
+        assert_eq!(trim_leading_blank_lines("\n  indented\n"), "  indented\n");
+        assert_eq!(
+            trim_leading_blank_lines("\n\n% note\n\nText."),
+            "% note\n\nText."
+        );
+        assert_eq!(
+            trim_leading_blank_lines("\n\\label{x}\nText."),
+            "\\label{x}\nText."
+        );
+        // Trailing blank lines are untouched, and a wholly blank body is empty.
+        assert_eq!(trim_leading_blank_lines("Text.\n\n"), "Text.\n\n");
+        assert_eq!(trim_leading_blank_lines("\n\n"), "");
+        assert_eq!(trim_leading_blank_lines("  "), "");
+    }
+
+    #[test]
+    fn section_source_starts_at_the_first_content_line() {
+        use BlockKind::*;
+
+        let mut document = Document::new();
+        let heading = Block {
+            text: "Named".into(),
+            ..Block::new(Heading)
+        };
+        let section = heading.id;
+        document.blocks = vec![
+            Block {
+                text: "\n\n% note\n\nText.\n\n".into(),
+                ..Block::new(RawLatex)
+            },
+            heading,
+            Block {
+                text: "\n\nBody.\n".into(),
+                ..Block::new(RawLatex)
+            },
+        ];
+        assert_eq!(
+            document.section_source(None).as_deref(),
+            Some("% note\n\nText.\n\n")
+        );
+        assert_eq!(
+            document.section_source(Some(section)).as_deref(),
+            Some("Body.\n")
+        );
+        // Re-submitting the displayed source changes nothing, and generation
+        // still writes the stored blocks verbatim, leading blank lines included.
+        let shown = document.section_source(Some(section)).unwrap();
+        assert!(!document.replace_section_source(Some(section), shown));
+        let generated = document.generate().source;
+        assert!(generated.contains("\n\n% note\n\nText.\n\n"));
+        assert!(generated.contains("\n\nBody.\n"));
     }
 
     #[test]
