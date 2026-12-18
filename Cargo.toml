@@ -15,6 +15,7 @@ html5ever = "=0.27.0"
 gpui-kit = { version = "=0.11.0", default-features = false, features = [
     "component",
     "assets",
+    "syntect",
 ] }
 
 image = { version = "0.25", default-features = false, features = [

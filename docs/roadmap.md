@@ -14,6 +14,8 @@ The operator approved **fine-grained page layout and numeric body size** as anot
 
 **LaTeX project import** is another scoped v0.2.0 follow-up. Import a folder or ZIP as an unsaved project with a native outline for recognized LaTeX section headings and bundled companion files. Save prompts for a `.lus` destination, and preview and PDF export retain trust prompts. See the [import walkthrough](development.md#importing-a-latex-project).
 
+**Editor syntax highlighting** is another scoped follow-up at this boundary. The source editor highlights LaTeX commands, brace groups, comments, math delimiters, and section titles with the Kit theme's syntax colors in both appearances, through gpui-kit's `syntect` backend; the section-name field, document details, and other inputs stay plain. This does not open the rest of the v0.3.0 gate.
+
 ### v0.2.0 exit criteria
 
 - One native GPUI Kit code editor with line numbers shows only the selected section's immediate body as LaTeX; root selection shows leading content before the first section.

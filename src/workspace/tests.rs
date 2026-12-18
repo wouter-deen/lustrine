@@ -2208,6 +2208,77 @@ fn sidebar_rail_and_tree_use_the_same_selected_color(app: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn source_editor_highlights_latex_with_the_active_theme(app: &mut TestAppContext) {
+    use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
+
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(app, px(1200.), data.path());
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            let mut document = Document::new();
+            document.blocks = vec![Block {
+                text: "\\frac{\n1\n}{2}\n".into(),
+                ..Block::new(BlockKind::RawLatex)
+            }];
+            view.replace_document(document, window, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let view = workspace.read(cx);
+        let editor = view.source_editor().read(cx);
+        assert_eq!(editor.language_name().as_ref(), "latex");
+        // The syntect backend parses the buffer on first render and reports
+        // brace folds; no highlighter means no fold candidates.
+        assert!(editor.display_map().is_fold_candidate(0));
+    });
+
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        cx.update(|_, cx| {
+            Theme::change(mode, None, cx);
+            crate::apply_workspace_palette(cx);
+            let theme = cx.theme();
+            // Highlight names the LaTeX syntax produces for commands, groups,
+            // comments, math and section titles.
+            for name in [
+                "comment",
+                "constant",
+                "emphasis",
+                "emphasis.strong",
+                "function",
+                "keyword",
+                "number",
+                "string",
+                "title",
+                "type",
+            ] {
+                let style = theme
+                    .highlight_theme
+                    .style(name)
+                    .unwrap_or_else(|| panic!("{mode:?} has no {name} style"));
+                let visible = style.color.is_some_and(|color| color.a > 0.)
+                    || style.font_weight.is_some()
+                    || style.font_style.is_some();
+                assert!(visible, "{mode:?} {name} style is invisible");
+            }
+            for name in ["keyword", "comment", "string"] {
+                let color = theme
+                    .highlight_theme
+                    .style(name)
+                    .and_then(|style| style.color);
+                assert_ne!(
+                    color,
+                    Some(theme.foreground),
+                    "{mode:?} {name} matches plain text"
+                );
+            }
+        });
+    }
+}
+
+#[gpui::test]
 fn sidebar_pages_keep_the_outline_and_restore_the_editor_split(app: &mut TestAppContext) {
     let data = tempfile::tempdir().unwrap();
     let (workspace, mut cx) = open_workspace(app, px(1200.), data.path());
