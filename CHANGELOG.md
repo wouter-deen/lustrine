@@ -2,6 +2,8 @@
 
 ## 0.2.0 — Writing Experience
 
+- Kept the native preview responsive on large imported documents: glyph outlines now paint through GPUI's cached SVG sprite atlas instead of being rebuilt and re-binned as vector paths on every frame, and the GPUI crates stay optimized in dev builds. Dense pages repaint in milliseconds, so importing a large project no longer slows the whole application while LuaLaTeX compiles, and scrolling and typing stay smooth.
+
 - Launch into **Projects** with New, Open, Import, recent projects, and recovery drafts. The built-in sample is opt-in. Browse from the editor and resume the current document without losing unsaved work.
 - Refreshed the native light and dark workspace with clearer navigation, visible Save and Export controls, section context, and an improved preview surface.
 - Added a native macOS frosted sidebar and context menus for project rows, sections, source, preview, references, and assets. Titles enter edit mode only when naming or renaming; citation insertion belongs to Source, and document details are in project actions and Document settings.

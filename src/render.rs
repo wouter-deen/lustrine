@@ -2,11 +2,15 @@
 mod assets;
 mod graphics;
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    hash::{Hash as _, Hasher as _},
+    sync::{Arc, Mutex},
+};
 
 use gpui_kit::{
-    Bounds, ContentMask, Corners, IntoElement, Pixels, RenderImage, Rgba, Styled as _, Window,
-    canvas, fill, point, px, rgb, size,
+    App, Bounds, ContentMask, Corners, Hsla, IntoElement, Pixels, RenderImage, Rgba, SharedString,
+    Styled as _, TransformationMatrix, Window, canvas, fill, point, px, rgb, size,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -89,6 +93,7 @@ pub(crate) struct Page {
     rows: Vec<PageRow>,
     images: Arc<[Arc<RenderImage>]>,
     provisional: Vec<Arc<Provisional>>,
+    glyph_svgs: Mutex<GlyphSvgCache>,
 }
 
 struct Provisional {
@@ -178,6 +183,236 @@ enum Mark {
     },
 }
 
+/// Glyph outlines painted through GPUI's SVG sprite atlas. GPUI rasterizes each
+/// distinct SVG once (resvg, at twice the device resolution) and reuses the
+/// tile on every later frame, so repainting a page costs an atlas lookup per
+/// glyph instead of rebuilding and re-binning thousands of vector paths.
+/// Anything the SVG route cannot express falls back to the exact vector path.
+#[derive(Default)]
+struct GlyphSvgCache {
+    shapes: HashMap<GlyphShape, Arc<GlyphShapeInfo>>,
+    variants: HashMap<(GlyphShape, u32, u32), Arc<GlyphSvgVariant>>,
+    /// Marks that could not take the SVG route and fell back to vector paths.
+    #[cfg(test)]
+    fallbacks: usize,
+}
+
+/// One outline at one glyph space. The outline address is stable for the
+/// page's lifetime because the page's marks keep the `Arc` alive, and each
+/// page owns a fresh cache, so a recycled address cannot hit a stale entry.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct GlyphShape {
+    outline: usize,
+    em_x: u32,
+    em_y: u32,
+    stretch: u32,
+    slant: u32,
+}
+
+struct GlyphShapeInfo {
+    /// Ink bounds in glyph-local logical pixels at zoom 1, y down, relative to
+    /// the glyph origin. Control points are included, so the curves stay inside.
+    bbox: (f32, f32, f32, f32),
+    /// Content hash of the outline and glyph space, used in the atlas key so
+    /// identical glyphs share one rasterized tile across pages and documents.
+    hash: u64,
+}
+
+struct GlyphSvgVariant {
+    key: SharedString,
+    svg: String,
+}
+
+impl GlyphShape {
+    fn of(space: &GlyphSpace, outline: &[Segment]) -> Self {
+        Self {
+            outline: outline.as_ptr() as usize,
+            em_x: space.em_x.to_bits(),
+            em_y: space.em_y.to_bits(),
+            stretch: space.stretch.to_bits(),
+            slant: space.slant.to_bits(),
+        }
+    }
+}
+
+fn glyph_shape_info(space: &GlyphSpace, outline: &[Segment]) -> GlyphShapeInfo {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    space.em_x.to_bits().hash(&mut hasher);
+    space.em_y.to_bits().hash(&mut hasher);
+    space.stretch.to_bits().hash(&mut hasher);
+    space.slant.to_bits().hash(&mut hasher);
+    let mut bounds = (
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    );
+    for &segment in outline {
+        std::mem::discriminant(&segment).hash(&mut hasher);
+        let mut point = |x: f32, y: f32, hasher: &mut std::collections::hash_map::DefaultHasher| {
+            x.to_bits().hash(hasher);
+            y.to_bits().hash(hasher);
+            let qx = (x * space.stretch + y * space.slant) * space.em_x;
+            let qy = -y * space.em_y;
+            bounds.0 = bounds.0.min(qx);
+            bounds.1 = bounds.1.min(qy);
+            bounds.2 = bounds.2.max(qx);
+            bounds.3 = bounds.3.max(qy);
+        };
+        match segment {
+            Segment::Move(x, y) | Segment::Line(x, y) => point(x, y, &mut hasher),
+            Segment::Quad(cx, cy, x, y) => {
+                point(cx, cy, &mut hasher);
+                point(x, y, &mut hasher);
+            }
+            Segment::Cubic(ax, ay, bx, by, x, y) => {
+                point(ax, ay, &mut hasher);
+                point(bx, by, &mut hasher);
+                point(x, y, &mut hasher);
+            }
+            Segment::Close => {}
+        }
+    }
+    GlyphShapeInfo {
+        bbox: (bounds.0, bounds.1, bounds.2 - bounds.0, bounds.3 - bounds.1),
+        hash: hasher.finish(),
+    }
+}
+
+/// The SVG for one outline at one raster size. The viewBox is exactly the
+/// device-pixel size GPUI will request, so the rasterized tile fits the painted
+/// bounds without rescaling; the outline is mapped onto that box.
+fn build_glyph_svg(
+    space: &GlyphSpace,
+    outline: &[Segment],
+    bbox: (f32, f32, f32, f32),
+    w_dev: u32,
+    h_dev: u32,
+) -> String {
+    let (bx, by, bw, bh) = bbox;
+    let sx = w_dev as f32 / bw;
+    let sy = h_dev as f32 / bh;
+    let at = |x: f32, y: f32| {
+        (
+            ((x * space.stretch + y * space.slant) * space.em_x - bx) * sx,
+            (-y * space.em_y - by) * sy,
+        )
+    };
+    let mut d = String::new();
+    for &segment in outline {
+        match segment {
+            Segment::Move(x, y) => {
+                let (x, y) = at(x, y);
+                d.push_str(&format!("M {x:.2} {y:.2} "));
+            }
+            Segment::Line(x, y) => {
+                let (x, y) = at(x, y);
+                d.push_str(&format!("L {x:.2} {y:.2} "));
+            }
+            Segment::Quad(cx, cy, x, y) => {
+                let (cx, cy) = at(cx, cy);
+                let (x, y) = at(x, y);
+                d.push_str(&format!("Q {cx:.2} {cy:.2} {x:.2} {y:.2} "));
+            }
+            Segment::Cubic(ax, ay, bx, by, x, y) => {
+                let (ax, ay) = at(ax, ay);
+                let (bx, by) = at(bx, by);
+                let (x, y) = at(x, y);
+                d.push_str(&format!("C {ax:.2} {ay:.2} {bx:.2} {by:.2} {x:.2} {y:.2} "));
+            }
+            Segment::Close => d.push_str("Z "),
+        }
+    }
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w_dev}\" height=\"{h_dev}\" viewBox=\"0 0 {w_dev} {h_dev}\"><path fill=\"#000\" fill-rule=\"nonzero\" d=\"{d}\"/></svg>"
+    )
+}
+
+/// Paint-time inputs for the SVG glyph route, bundled to keep the helper's
+/// signature readable.
+struct GlyphPaint<'a> {
+    paper: Bounds<Pixels>,
+    zoom: f32,
+    cache: &'a mut GlyphSvgCache,
+}
+
+/// Paint one glyph through the SVG sprite atlas. Returns false when the SVG
+/// route cannot express this mark, so the caller falls back to the vector path.
+fn paint_glyph_svg(
+    window: &mut Window,
+    cx: &App,
+    paint: &mut GlyphPaint,
+    space: &GlyphSpace,
+    outline: &[Segment],
+    ink: Ink,
+) -> bool {
+    // Larger marks fall back to vector paths, which handle them fine. The cap
+    // bounds one atlas tile at 2048x2048 bytes (GPUI rasterizes at twice the
+    // requested size); max zoom 2.0 on a 2x display puts ordinary glyphs far
+    // below it.
+    const MAX_RASTER_SIDE: f32 = 1024.;
+    if outline.is_empty() {
+        return false;
+    }
+    let scale_factor = window.scale_factor();
+    let shape = GlyphShape::of(space, outline);
+    let info = paint
+        .cache
+        .shapes
+        .entry(shape)
+        .or_insert_with(|| Arc::new(glyph_shape_info(space, outline)));
+    let (bx, by, bw, bh) = info.bbox;
+    let w_dev = (bw * paint.zoom * scale_factor).round();
+    let h_dev = (bh * paint.zoom * scale_factor).round();
+    if !(bw > 0.
+        && bh > 0.
+        && (1. ..=MAX_RASTER_SIDE).contains(&w_dev)
+        && (1. ..=MAX_RASTER_SIDE).contains(&h_dev))
+    {
+        return false;
+    }
+    let (w_dev, h_dev) = (w_dev as u32, h_dev as u32);
+    let variant = paint
+        .cache
+        .variants
+        .entry((shape, w_dev, h_dev))
+        .or_insert_with(|| {
+            Arc::new(GlyphSvgVariant {
+                key: format!("lustrine-glyph-{:016x}-{w_dev}x{h_dev}", info.hash).into(),
+                svg: build_glyph_svg(space, outline, info.bbox, w_dev, h_dev),
+            })
+        });
+    // Snap the origin to the device pixel grid, as GPUI does for all sprites.
+    let origin_x = (f32::from(paint.paper.origin.x) + (space.x + bx) * paint.zoom) * scale_factor;
+    let origin_y =
+        (f32::from(paint.paper.origin.y) + (space.baseline + by) * paint.zoom) * scale_factor;
+    let bounds = Bounds::new(
+        point(
+            px(origin_x.round() / scale_factor),
+            px(origin_y.round() / scale_factor),
+        ),
+        size(
+            px(w_dev as f32 / scale_factor),
+            px(h_dev as f32 / scale_factor),
+        ),
+    );
+    window
+        .paint_svg(
+            bounds,
+            variant.key.clone(),
+            Some(variant.svg.as_bytes()),
+            TransformationMatrix::unit(),
+            Hsla::from(Rgba {
+                r: ink.0,
+                g: ink.1,
+                b: ink.2,
+                a: 1.,
+            }),
+            cx,
+        )
+        .is_ok()
+}
+
 impl DisplayList {
     fn parse<'de>(
         value: impl serde::Deserializer<'de, Error = serde_json::Error>,
@@ -263,6 +498,7 @@ impl Page {
             rows,
             images,
             provisional: Vec::new(),
+            glyph_svgs: Mutex::new(GlyphSvgCache::default()),
         })
     }
 
@@ -547,6 +783,7 @@ impl Page {
             rows,
             images: self.images.clone(),
             provisional,
+            glyph_svgs: Mutex::new(GlyphSvgCache::default()),
         })
     }
 
@@ -561,12 +798,13 @@ impl Page {
         };
         canvas(
             |_, _, _| (),
-            move |bounds, (), window, _| {
+            move |bounds, (), window, cx| {
                 if w > 0. && h > 0. {
                     page.paint(
                         Bounds::new(bounds.origin, size(px(w), px(h))),
                         scale,
                         window,
+                        cx,
                     );
                 }
             },
@@ -576,14 +814,20 @@ impl Page {
         .flex_shrink_0()
     }
 
-    fn paint(&self, paper: Bounds<Pixels>, scale: f32, window: &mut Window) {
+    fn paint(&self, paper: Bounds<Pixels>, scale: f32, window: &mut Window, cx: &App) {
         window.with_content_mask(Some(ContentMask { bounds: paper }), |window| {
             window.paint_quad(fill(paper, rgb(0xffffff)));
             let at = |x: f32, y: f32| paper.origin + point(px(x * scale), px(y * scale));
             let rectangle =
                 |r: &Rect| Bounds::new(at(r.x, r.y), size(px(r.w * scale), px(r.h * scale)));
             let color = |Ink(r, g, b)| Rgba { r, g, b, a: 1. };
-            let paint_marks = |marks: &Marks, window: &mut Window| {
+            let mut cache = self.glyph_svgs.lock().expect("glyph SVG cache poisoned");
+            let mut glyph_paint = GlyphPaint {
+                paper,
+                zoom: scale,
+                cache: &mut cache,
+            };
+            let paint_marks = |marks: &Marks, paint: &mut GlyphPaint, window: &mut Window| {
                 for mark in marks.list.iter() {
                     match mark {
                         Mark::Rule { rect, ink } => {
@@ -594,10 +838,17 @@ impl Page {
                             outline,
                             ink,
                         } => {
-                            if let Some(path) = glyph_path(outline, |x, y| {
-                                let (x, y) = space.at(x, y);
-                                at(x, y)
-                            }) {
+                            let painted = paint_glyph_svg(window, cx, paint, space, outline, *ink);
+                            #[cfg(test)]
+                            if !painted {
+                                paint.cache.fallbacks += 1;
+                            }
+                            if !painted
+                                && let Some(path) = glyph_path(outline, |x, y| {
+                                    let (x, y) = space.at(x, y);
+                                    at(x, y)
+                                })
+                            {
                                 window.paint_path(path, color(*ink));
                             }
                         }
@@ -617,17 +868,17 @@ impl Page {
                     }
                 }
             };
-            paint_marks(&self.other, window);
+            paint_marks(&self.other, &mut glyph_paint, window);
             for row in &self.rows {
                 if !self.provisional.iter().any(|p| p.unit == row.unit) {
-                    paint_marks(&row.marks, window);
+                    paint_marks(&row.marks, &mut glyph_paint, window);
                 }
             }
             for paragraph in &self.provisional {
                 // Until pagination catches up, obscure stale ink where new rows would overlap it.
                 window.paint_quad(fill(rectangle(&paragraph.area), rgb(0xffffff)));
                 for row in &paragraph.rows {
-                    paint_marks(row, window);
+                    paint_marks(row, &mut glyph_paint, window);
                 }
             }
         });

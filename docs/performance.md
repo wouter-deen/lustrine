@@ -1,5 +1,25 @@
 # Performance
 
+## Native preview repaint cost
+
+Reproduce the headless repaint measurement (no TeX tools needed):
+
+```sh
+cargo test --locked --bin Lustrine dense_page_repaints -- --nocapture
+```
+
+Importing a large project starts LuaLaTeX/Biber passes that take tens of seconds, and while the footer compile spinner animates GPUI redraws the whole window every frame. Previously each repaint rebuilt every visible glyph as a vector path and re-binned it into tiles, which saturated the UI thread on dense pages. Glyph marks now paint through `Window::paint_svg`: each distinct outline is rasterized once by resvg at twice the device resolution into GPUI's sprite atlas (keyed by content hash plus device size), and repaints cost an atlas lookup per glyph. Marks the SVG route cannot express fall back to the exact vector path. The dev profile also compiles `gpui-pre` and `gpui-pre-platform` at opt-level 2; both were unoptimized under `cargo run`.
+
+Measured on Apple Silicon macOS in the dev profile with the harness above (3,000 glyphs, 50 distinct outlines, one page per frame):
+
+| Configuration                                    | Steady-state frame |
+| ------------------------------------------------ | -----------------: |
+| Vector paths, GPUI crates unoptimized (before)   |            74 ms   |
+| Vector paths, GPUI at opt-level 2                |           8.7 ms   |
+| SVG sprite atlas, GPUI at opt-level 2 (current)  |           2.5 ms   |
+
+The first paint of a page additionally rasterizes its distinct glyphs once (resvg, on the UI thread). Glyph origins snap to the device pixel grid (at most half a device pixel), the same quantization GPUI applies to all sprites. These are CPU-side draw measurements in the headless harness, not real-GPU frame rates; see [Status](status.md#native-preview-repaint-cost-on-large-imports) for limits.
+
 ## Blank-project startup
 
 Run this separately from other tests with the default project packages and Biber installed:

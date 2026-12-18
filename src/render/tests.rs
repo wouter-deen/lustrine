@@ -607,3 +607,199 @@ Hello world. Here is a paragraph to edit and a second line which goes on for a v
     .await
     .expect("timed out waiting for real rtex capture");
 }
+
+fn flower_outline(segments: usize, phase: f32) -> Arc<[Segment]> {
+    let mut outline = Vec::with_capacity(segments + 2);
+    outline.push(Segment::Move(0.5, 0.0));
+    for i in 1..segments {
+        let angle = i as f32 / segments as f32 * std::f32::consts::TAU + phase;
+        let radius = if i % 2 == 0 { 0.5 } else { 0.25 };
+        outline.push(Segment::Line(radius * angle.cos(), radius * angle.sin()));
+    }
+    outline.push(Segment::Close);
+    outline.into()
+}
+
+fn glyph_space() -> GlyphSpace {
+    GlyphSpace {
+        x: 0.,
+        baseline: 0.,
+        em_x: 10.,
+        em_y: 10.,
+        stretch: 1.,
+        slant: 0.,
+    }
+}
+
+#[test]
+fn glyph_svg_maps_outline_onto_device_box() {
+    // A unit square in font units at em size 10 logical px.
+    let outline: Arc<[Segment]> = vec![
+        Segment::Move(0., 0.),
+        Segment::Line(1., 0.),
+        Segment::Line(1., 1.),
+        Segment::Line(0., 1.),
+        Segment::Close,
+    ]
+    .into();
+    let space = glyph_space();
+    let info = glyph_shape_info(&space, &outline);
+    // Font y up becomes local y down: font y=1 maps to local y=-10.
+    assert_eq!(info.bbox, (0., -10., 10., 10.));
+    let svg = build_glyph_svg(&space, &outline, info.bbox, 20, 20);
+    assert!(svg.contains("viewBox=\"0 0 20 20\""), "{svg}");
+    // Font (0,0) -> local (0,0) -> bbox-relative (0,10) -> device (0,20).
+    assert!(svg.contains("M 0.00 20.00"), "{svg}");
+    // Font (1,1) -> local (10,-10) -> bbox-relative (10,0) -> device (20,0).
+    assert!(svg.contains("L 20.00 0.00"), "{svg}");
+}
+
+#[test]
+fn glyph_svg_applies_stretch_slant_and_curves() {
+    let outline: Arc<[Segment]> = vec![
+        Segment::Move(0., 0.),
+        Segment::Quad(0.5, 1., 1., 0.),
+        Segment::Close,
+    ]
+    .into();
+    let space = GlyphSpace {
+        stretch: 2.,
+        slant: 0.5,
+        ..glyph_space()
+    };
+    let info = glyph_shape_info(&space, &outline);
+    // qx = (2x + 0.5y) * 10, qy = -10y: points (0,0), (15,-10), (20,0).
+    assert_eq!(info.bbox, (0., -10., 20., 10.));
+    let svg = build_glyph_svg(&space, &outline, info.bbox, 40, 20);
+    assert!(svg.contains("M 0.00 20.00"), "{svg}");
+    assert!(svg.contains("Q 30.00 0.00 40.00 20.00"), "{svg}");
+}
+
+#[gpui::test]
+fn glyph_svg_parses_with_resvg(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        let renderer = cx.svg_renderer();
+        for segments in [3usize, 40, 100] {
+            let outline = flower_outline(segments, 0.3);
+            let space = GlyphSpace {
+                slant: 0.2,
+                ..glyph_space()
+            };
+            let info = glyph_shape_info(&space, &outline);
+            let svg = build_glyph_svg(&space, &outline, info.bbox, 64, 48);
+            renderer
+                .parse_svg(svg.as_bytes())
+                .unwrap_or_else(|error| panic!("segments={segments}: {error}\n{svg}"));
+        }
+    });
+}
+
+#[gpui::test]
+fn dense_page_repaints_through_the_svg_atlas(cx: &mut gpui::TestAppContext) {
+    use gpui::{AppContext as _, Context, Render, VisualTestContext, Window};
+    use std::time::Instant;
+
+    struct PageHost(Arc<Page>);
+    impl Render for PageHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.0.at_scale(1.5)
+        }
+    }
+
+    // A dense text page: 3000 glyphs over 50 distinct outlines.
+    let outlines: Vec<_> = (0..50)
+        .map(|i| flower_outline(40, i as f32 * 0.1))
+        .collect();
+    let mut marks = Vec::with_capacity(3000);
+    for i in 0..3000 {
+        marks.push(Mark::Glyph {
+            space: GlyphSpace {
+                x: 50.0 + (i % 80) as f32 * 5.0,
+                baseline: 60.0 + (i / 80) as f32 * 12.0,
+                ..glyph_space()
+            },
+            outline: outlines[i % 50].clone(),
+            ink: Ink(0., 0., 0.),
+        });
+    }
+    let page = Arc::new(Page {
+        width: 432.0,
+        height: 480.0,
+        other: Marks {
+            list: Vec::new().into(),
+            records: 0,
+            segments: 0,
+        },
+        rows: vec![PageRow {
+            unit: 1,
+            row: 1,
+            geometry: RowGeometry {
+                x: 0,
+                y: 0,
+                w: 1000,
+                h: 600,
+                d: 100,
+            },
+            ink: Ink(0., 0., 0.),
+            patchable: true,
+            marks: Marks {
+                list: marks.into(),
+                records: 3000,
+                segments: 120_000,
+            },
+        }],
+        images: Vec::new().into(),
+        provisional: Vec::new(),
+        glyph_svgs: Mutex::new(GlyphSvgCache::default()),
+    });
+
+    let (handle, _) = cx.update(|cx| {
+        gpui_kit::open_window(
+            gpui::WindowOptions {
+                window_bounds: Some(gpui::WindowBounds::Windowed(Bounds::new(
+                    point(px(0.), px(0.)),
+                    size(px(800.), px(900.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| cx.new(|_| PageHost(page.clone())),
+        )
+        .expect("open page host window")
+    });
+    let mut window = VisualTestContext::from_window(handle, cx);
+    window.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let start = Instant::now();
+    for _ in 0..10 {
+        window.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+    let frame = start.elapsed() / 10;
+    eprintln!("dense page (3000 glyphs) steady-state repaint: {frame:?}");
+
+    // Every glyph must have taken the SVG atlas route; any fallback means the
+    // per-frame vector rebuild is still happening for some marks.
+    let cache = page.glyph_svgs.lock().unwrap();
+    assert_eq!(cache.fallbacks, 0, "glyphs fell back to vector paths");
+    assert_eq!(
+        cache.variants.len(),
+        50,
+        "expected one tile per unique glyph"
+    );
+    drop(cache);
+
+    window.update(|window, cx| {
+        let _ = window.draw(cx);
+        let scale = window.scale_factor();
+        assert!(
+            window
+                .painted_quads()
+                .iter()
+                .any(|quad| quad.bounds.size.width > px(600.).scale(scale)),
+            "page background was not painted"
+        );
+    });
+}
