@@ -56,6 +56,39 @@ const RESOLVE_IMAGE: &str = r#"  local path = kpse.find_file(file, "tex")
   end
 "#;
 
+// rtex 0.0.9 silences hyperref's link whatsits (pdf_start_link, pdf_end_link,
+// pdf_dest) because they carry no ink. Lustrine captures them as display-list
+// items so preview links can be followed to their actual typeset targets
+// instead of inferring targets from glyph colors.
+const LINK_VARS_OLD: &str =
+    r#"local ws_open, ws_write, ws_close, ws_savepos = W.open, W.write, W.close, W.save_pos"#;
+const LINK_VARS_NEW: &str = r#"local ws_open, ws_write, ws_close, ws_savepos = W.open, W.write, W.close, W.save_pos
+local ws_start_link, ws_end_link, ws_dest = W.pdf_start_link, W.pdf_end_link, W.pdf_dest"#;
+
+// Horizontal-list traversal: cur_h/base_v are the current pen position in sp.
+const LINK_HLIST_OLD: &str = r#"        elseif silent_whatsit(sub) then
+          -- bookkeeping whatsits (\write, luaotfload, hyperref) produce no output"#;
+const LINK_HLIST_NEW: &str = r#"        elseif sub == ws_start_link then
+          st:emit({ "L", "start", cur_h, base_v, getfield(n, "attr") or "" })
+        elseif sub == ws_end_link then
+          st:emit({ "L", "end", cur_h, base_v, "" })
+        elseif sub == ws_dest then
+          st:emit({ "D", cur_h, base_v, getfield(n, "attr") or "" })
+        elseif silent_whatsit(sub) then
+          -- bookkeeping whatsits (\write, luaotfload, hyperref) produce no output"#;
+
+// Vertical-list traversal: left/cur_v are the current pen position in sp.
+const LINK_VLIST_OLD: &str = r#"      elseif silent_whatsit(sub) then
+      elseif sub == ws_save then"#;
+const LINK_VLIST_NEW: &str = r#"      elseif sub == ws_start_link then
+        st:emit({ "L", "start", left, cur_v, getfield(n, "attr") or "" })
+      elseif sub == ws_end_link then
+        st:emit({ "L", "end", left, cur_v, "" })
+      elseif sub == ws_dest then
+        st:emit({ "D", left, cur_v, getfield(n, "attr") or "" })
+      elseif silent_whatsit(sub) then
+      elseif sub == ws_save then"#;
+
 pub(super) async fn support_dir(project: &TempProject) -> Result<PathBuf, String> {
     let mut command = project.config.command(&project.root, &project.project);
     let mut child = command
@@ -126,7 +159,21 @@ fn link(original: &Path, path: &Path) -> io::Result<()> {
 
 fn adapt(name: &str, code: &str) -> String {
     match name {
-        "rtex-dl-walk.lua" => code.replace(COLORS, CAPTURE_COLOR),
+        "rtex-dl-walk.lua" => {
+            let patched = code
+                .replace(COLORS, CAPTURE_COLOR)
+                .replace(LINK_VARS_OLD, LINK_VARS_NEW)
+                .replace(LINK_HLIST_OLD, LINK_HLIST_NEW)
+                .replace(LINK_VLIST_OLD, LINK_VLIST_NEW);
+            // Refuse to ship a partially patched walker: every anchor must match.
+            if patched.contains(LINK_HLIST_OLD)
+                || patched.contains(LINK_VLIST_OLD)
+                || !patched.contains("ws_start_link")
+            {
+                eprintln!("rtex-dl-walk.lua link-capture patch did not fully apply");
+            }
+            patched
+        }
         "rtex-dl-fonts.lua" if code.contains(FONT_DESCRIPTOR) => format!(
             "{TYPE1_MAP}{}",
             code.replace(FONT_DESCRIPTOR, &format!("{RESOLVE_FONT}{FONT_DESCRIPTOR}"))

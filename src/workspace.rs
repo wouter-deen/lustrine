@@ -145,11 +145,22 @@ struct Compilation {
     bundle: Option<Arc<Bundle>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocatePurpose {
+    /// Double-click: jump to the source word in the editor.
+    ReverseSearch,
+    /// Single click on a colored glyph: follow the link (citation or URL).
+    FollowLink,
+    /// Forward query after a `\ref` click: scroll the preview to the label's page.
+    FollowRef,
+}
+
 struct PendingLocate {
     id: u64,
     revision: u64,
     word: Option<String>,
     progress: f32,
+    purpose: LocatePurpose,
 }
 
 /// A double-clicked preview row, with the word under the cursor and its page.
@@ -551,14 +562,156 @@ impl Workspace {
             return;
         }
         let pending = self.pending_locate.take().expect("checked above");
-        let Located::Source(range) = result else {
+        match (pending.purpose, result) {
+            (LocatePurpose::ReverseSearch, Located::Source(range)) => {
+                self.jump_to_located(range, pending.word.as_deref(), pending.progress, window, cx);
+            }
+            (LocatePurpose::FollowLink, Located::Source(range)) => {
+                self.follow_link_target(range, pending.progress, window, cx);
+            }
+            (LocatePurpose::FollowRef, Located::Unit(unit)) => {
+                self.scroll_to_unit(unit, cx);
+            }
+            (LocatePurpose::FollowRef, Located::Unmapped) => {
+                self.message = Some("The referenced label is not in the current preview.".into());
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    /// Scrolls the preview to the page containing `unit`.
+    fn scroll_to_unit(&mut self, unit: i64, cx: &mut Context<Self>) {
+        let Some(frame) = &self.frame else {
             return;
         };
-        self.jump_to_located(range, pending.word.as_deref(), pending.progress, window, cx);
+        for (index, page) in frame.pages.iter().enumerate() {
+            if let Drawing::Native(native) = &page.drawing
+                && native.contains_unit(unit)
+            {
+                self.scroll.scroll_to_item(index, ScrollStrategy::Center);
+                cx.notify();
+                return;
+            }
+        }
+        self.message = Some("The referenced label's page is not in the current preview.".into());
+        cx.notify();
+    }
+
+    /// Follows a captured link annotation's target directly: URIs open in the
+    /// system browser, named destinations scroll the preview to the page
+    /// containing the matching `pdf_dest`.
+    fn follow_link_annotation(
+        &mut self,
+        target: crate::render::LinkTarget,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            crate::render::LinkTarget::Uri(url) => {
+                cx.open_url(&url);
+            }
+            crate::render::LinkTarget::Dest(name) => {
+                self.scroll_to_destination(&name, cx);
+            }
+        }
+    }
+
+    /// Scrolls the preview to the page containing the named destination.
+    /// Destinations are collected from every native page in the current frame.
+    fn scroll_to_destination(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(frame) = &self.frame else {
+            return;
+        };
+        for (index, page) in frame.pages.iter().enumerate() {
+            if let Drawing::Native(native) = &page.drawing
+                && native.destinations().iter().any(|dest| dest.name == name)
+            {
+                self.scroll.scroll_to_item(index, ScrollStrategy::Center);
+                cx.notify();
+                return;
+            }
+        }
+        self.message = Some(format!("Destination {name} is not in the current preview."));
+        cx.notify();
+    }
+
+    /// Fallback link handling when no captured link annotation was hit: parses
+    /// the located source span for a link command. URLs open in the system
+    /// browser and cross-references scroll the preview to the label. Citations
+    /// without captured annotations cannot be scrolled to their bibliography
+    /// entry (biblatex generates those without source spans), so they show a
+    /// notice instead of opening the References panel.
+    fn follow_link_target(
+        &mut self,
+        range: std::ops::Range<usize>,
+        progress: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let document = self.history.document();
+        let generated = document.generate();
+        let Some(target) = crate::preview_link::parse_link_at(&generated.source, range, progress)
+        else {
+            return;
+        };
+        match target {
+            crate::preview_link::LinkTarget::Citation(key) => {
+                self.message = Some(format!(
+                    "Citation {key} has no captured link target in this preview."
+                ));
+                cx.notify();
+            }
+            crate::preview_link::LinkTarget::Url(url) => {
+                cx.open_url(&url);
+            }
+            crate::preview_link::LinkTarget::Ref(label) => {
+                self.follow_ref_link(&generated.source, &label);
+            }
+        }
+        let _ = window;
+    }
+
+    /// Sends a forward locate query for a `\ref` target: find the `\label` in
+    /// the generated source, then ask the engine which capture unit contains
+    /// it so the preview can scroll to that unit's page.
+    fn follow_ref_link(&mut self, source: &str, label: &str) {
+        if self.projects.edits_blocked() {
+            return;
+        }
+        let Some(offset) = crate::preview_link::find_label(source, label) else {
+            self.message = Some(format!("No \\label{{{label}}} found in the document."));
+            return;
+        };
+        self.locate_request += 1;
+        let id = self.locate_request;
+        let sent = self.flight.borrow().as_ref().is_some_and(|flight| {
+            flight
+                .locate
+                .try_send(LocateQuery::Forward { id, offset })
+                .is_ok()
+        });
+        if sent {
+            self.pending_locate = Some(PendingLocate {
+                id,
+                revision: self.source_revision,
+                word: None,
+                progress: 0.,
+                purpose: LocatePurpose::FollowRef,
+            });
+        }
     }
 
     /// Queries the engine for the source of a double-clicked preview row.
     fn locate_preview_unit(&mut self, hit: PreviewHit) {
+        self.query_preview_unit(hit, LocatePurpose::ReverseSearch);
+    }
+
+    /// Queries the engine for the source of a single-clicked preview link.
+    fn follow_preview_link(&mut self, hit: PreviewHit) {
+        self.query_preview_unit(hit, LocatePurpose::FollowLink);
+    }
+
+    fn query_preview_unit(&mut self, hit: PreviewHit, purpose: LocatePurpose) {
         if self.projects.edits_blocked() {
             return;
         }
@@ -568,7 +721,7 @@ impl Workspace {
         let sent = self.flight.borrow().as_ref().is_some_and(|flight| {
             flight
                 .locate
-                .try_send(LocateQuery { id, unit: hit.unit })
+                .try_send(LocateQuery::Reverse { id, unit: hit.unit })
                 .is_ok()
         });
         if sent {
@@ -577,6 +730,7 @@ impl Workspace {
                 revision: self.source_revision,
                 word: hit.word,
                 progress,
+                purpose,
             });
         }
     }
@@ -1428,17 +1582,43 @@ fn preview_page(
     let content = match &page.drawing {
         Drawing::Native(page) => {
             let workspace = workspace.clone();
-            page.at_scale_locatable(scale, move |hit, point, _, cx| {
-                let _ = workspace.update(cx, |view, _| {
-                    view.locate_preview_unit(PreviewHit {
-                        page: index,
-                        unit: hit.unit,
-                        row: hit.row,
-                        word: hit.word,
-                        x: f32::from(point.x),
+            let link_workspace = workspace.clone();
+            let link_page = page.clone();
+            page.at_scale_locatable(
+                scale,
+                move |hit, point, _, cx| {
+                    let _ = workspace.update(cx, |view, _| {
+                        view.locate_preview_unit(PreviewHit {
+                            page: index,
+                            unit: hit.unit,
+                            row: hit.row,
+                            word: hit.word,
+                            x: f32::from(point.x),
+                        });
                     });
-                });
-            })
+                },
+                move |hit, point, _window, cx| {
+                    // Captured link annotations carry the actual target; use
+                    // them directly without a locate round-trip.
+                    if let Some(annotation) = link_page.link_annot_at(point) {
+                        let target = annotation.target.clone();
+                        let _ = link_workspace.update(cx, |view, cx| {
+                            view.follow_link_annotation(target, cx);
+                        });
+                        return;
+                    }
+                    // Fall back to color-heuristic detection + source parsing.
+                    let _ = link_workspace.update(cx, |view, _| {
+                        view.follow_preview_link(PreviewHit {
+                            page: index,
+                            unit: hit.unit,
+                            row: hit.row,
+                            word: hit.word,
+                            x: f32::from(point.x),
+                        });
+                    });
+                },
+            )
             .into_any_element()
         }
         Drawing::Pdf { image, revision } => div()

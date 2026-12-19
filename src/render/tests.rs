@@ -874,6 +874,8 @@ fn dense_page_repaints_through_the_svg_atlas(cx: &mut gpui::TestAppContext) {
         images: Vec::new().into(),
         provisional: Vec::new(),
         glyph_svgs: Mutex::new(GlyphSvgCache::default()),
+        links: Vec::new(),
+        destinations: Vec::new(),
     });
 
     let (handle, _) = cx.update(|cx| {
@@ -925,4 +927,60 @@ fn dense_page_repaints_through_the_svg_atlas(cx: &mut gpui::TestAppContext) {
             "page background was not painted"
         );
     });
+}
+
+#[cfg(test)]
+mod link_attr_tests {
+    use super::super::{LinkTarget, parse_link_attr};
+
+    #[test]
+    fn parses_uri_action() {
+        let attr = "/Subtype/Link/A<</S/URI/URI(https://example.org/page)>>/Border[0 0 0]";
+        assert_eq!(
+            parse_link_attr(attr),
+            Some(LinkTarget::Uri("https://example.org/page".into()))
+        );
+    }
+
+    #[test]
+    fn parses_uri_with_escaped_parens() {
+        let attr = "/A<</S/URI/URI(https://example.org/a\\(b\\))>>";
+        assert_eq!(
+            parse_link_attr(attr),
+            Some(LinkTarget::Uri("https://example.org/a(b)".into()))
+        );
+    }
+
+    #[test]
+    fn parses_goto_action() {
+        let attr = "/Subtype/Link/A<</S/GoTo/D(cite.smith2024)>>/Border[0 0 0]";
+        assert_eq!(
+            parse_link_attr(attr),
+            Some(LinkTarget::Dest("cite.smith2024".into()))
+        );
+    }
+
+    #[test]
+    fn parses_direct_dest() {
+        let attr = "/Subtype/Link/Dest(section.1)/Border[0 0 0]";
+        assert_eq!(
+            parse_link_attr(attr),
+            Some(LinkTarget::Dest("section.1".into()))
+        );
+    }
+
+    #[test]
+    fn parses_dest_as_pdf_name() {
+        let attr = "/Subtype/Link/A<</S/GoTo/D/chart.2>>";
+        assert_eq!(
+            parse_link_attr(attr),
+            Some(LinkTarget::Dest("chart.2".into()))
+        );
+    }
+
+    #[test]
+    fn returns_none_for_unrecognized_attr() {
+        assert_eq!(parse_link_attr("/Subtype/Link/Border[0 0 0]"), None);
+        assert_eq!(parse_link_attr(""), None);
+    }
 }

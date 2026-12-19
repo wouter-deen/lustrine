@@ -21,18 +21,31 @@ pub(crate) struct Source {
     pub(crate) text: String,
 }
 
-/// A host request to map a preview row's capture unit back to its source.
+/// A host request to map between preview capture units and source offsets.
 #[derive(Debug)]
-pub(crate) struct LocateQuery {
-    pub(crate) id: u64,
-    pub(crate) unit: i64,
+pub(crate) enum LocateQuery {
+    /// Map a preview row's capture unit back to its source span.
+    Reverse { id: u64, unit: i64 },
+    /// Map a source byte offset forward to the capture unit containing it.
+    Forward { id: u64, offset: usize },
 }
 
-/// The source range a capture unit maps to, in the host's unguarded entry text.
+impl LocateQuery {
+    pub(crate) fn id(&self) -> u64 {
+        match self {
+            Self::Reverse { id, .. } | Self::Forward { id, .. } => *id,
+        }
+    }
+}
+
+/// The result of a locate query, in the host's unguarded entry text.
 #[derive(Debug)]
 pub(crate) enum Located {
+    /// Reverse query: the source range a capture unit maps to.
     Source(Range<usize>),
-    /// No installed unit, unambiguous span, or entry-file mapping for the unit.
+    /// Forward query: the capture unit containing the queried source offset.
+    Unit(i64),
+    /// No installed unit, unambiguous span, or entry-file mapping for the query.
     Unmapped,
 }
 
@@ -305,12 +318,13 @@ impl<'a> Dialogue<'a> {
                     let Some(query) = query else { return Ok(()); };
                     // A failed lookup must not stop the session over a double-click;
                     // a broken wire surfaces on the next frame read or exchange.
+                    let id = query.id();
                     let (result, deferred) = self
                         .locate(wire, &query)
                         .await
                         .unwrap_or((Located::Unmapped, Vec::new()));
                     self.replay(deferred).await?;
-                    emit(self.events, LiveEvent::Located { id: query.id, result }).await?;
+                    emit(self.events, LiveEvent::Located { id, result }).await?;
                 }
                 frame = wire.frame() => {
                     let (input, _) = frame?;
@@ -323,7 +337,7 @@ impl<'a> Dialogue<'a> {
         }
     }
 
-    /// Maps a preview row's capture unit to its source span in the entry file.
+    /// Maps between preview capture units and source spans in the entry file.
     /// The unit binding comes from the installed layout; the span range from the
     /// current segmentation, whose IDs stay stable across edits that leave the
     /// span's content unchanged. Ranges are translated out of the guard prefix.
@@ -337,12 +351,25 @@ impl<'a> Dialogue<'a> {
             // line up with the editor.
             return Ok((Located::Unmapped, Vec::new()));
         }
+        match query {
+            LocateQuery::Reverse { unit: uid, .. } => self.locate_reverse(wire, *uid).await,
+            LocateQuery::Forward { offset, .. } => self.locate_forward(wire, *offset).await,
+        }
+    }
+
+    /// Reverse lookup: capture unit → source span. Sends `spans` only when the
+    /// unit is installed, unambiguous, and begins in the entry file.
+    async fn locate_reverse(
+        &self,
+        wire: &mut Wire<'_, impl AsyncBufRead + Unpin, impl AsyncWrite + Unpin>,
+        uid: i64,
+    ) -> Result<(Located, Vec<WireEvent>), String> {
         let (reply, mut deferred) =
             send_command(wire, serde_json::json!({"cmd": "units"}), "units").await?;
         let Reply::Units { units } = reply else {
             unreachable!("checked by exchange")
         };
-        let Some(unit) = units.iter().find(|unit| unit.uid == query.unit) else {
+        let Some(unit) = units.iter().find(|unit| unit.uid == uid) else {
             return Ok((Located::Unmapped, deferred));
         };
         let Some(span_id) = unit.span else {
@@ -376,6 +403,51 @@ impl<'a> Dialogue<'a> {
                 Located::Source(start..end)
             });
         Ok((located, deferred))
+    }
+
+    /// Forward lookup: source offset → capture unit. Both `units` and `spans`
+    /// are needed to find the span containing the offset and a unit bound to it.
+    async fn locate_forward(
+        &self,
+        wire: &mut Wire<'_, impl AsyncBufRead + Unpin, impl AsyncWrite + Unpin>,
+        offset: usize,
+    ) -> Result<(Located, Vec<WireEvent>), String> {
+        let (reply, mut deferred) =
+            send_command(wire, serde_json::json!({"cmd": "units"}), "units").await?;
+        let Reply::Units { units } = reply else {
+            unreachable!("checked by exchange")
+        };
+        let (reply, more) = send_command(
+            wire,
+            serde_json::json!({"cmd": "spans", "path": self.main}),
+            "spans",
+        )
+        .await?;
+        deferred.extend(more);
+        let Reply::Spans { spans } = reply else {
+            unreachable!("checked by exchange")
+        };
+        // Translate the host's unguarded offset into the guarded source the
+        // engine holds, then find the span containing it.
+        let Some(guarded) = offset.checked_add(self.sent_prefix) else {
+            return Ok((Located::Unmapped, deferred));
+        };
+        let Some(span) = spans
+            .iter()
+            .find(|span| span.range.start <= guarded && guarded < span.range.end)
+        else {
+            return Ok((Located::Unmapped, deferred));
+        };
+        // Find a unit in the entry file bound to this span.
+        let unit = units.iter().find(|unit| {
+            unit.span == Some(span.id)
+                && normalize_path(unit.file.as_deref().unwrap_or("./main.tex"))
+                    == normalize_path(self.main)
+        });
+        Ok((
+            unit.map_or(Located::Unmapped, |unit| Located::Unit(unit.uid)),
+            deferred,
+        ))
     }
 
     async fn replay(&mut self, deferred: Vec<WireEvent>) -> Result<(), String> {

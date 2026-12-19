@@ -16,7 +16,7 @@ use crate::{
         Block, BlockKind, Document, FontSize, Length, Mark, Orientation, PageMargins, PaperSize,
         Template, TextStyle,
     },
-    engine::Located,
+    engine::{LocateQuery, Located},
     preview::{Frame, Timing, Update},
     storage,
 };
@@ -1887,6 +1887,7 @@ fn locate_answers_open_the_section_and_place_the_cursor(cx: &mut TestAppContext)
                 revision,
                 word: None,
                 progress: 0.,
+                purpose: super::LocatePurpose::ReverseSearch,
             });
             view.receive_located(7, Located::Source(deep..deep + 4), window, cx);
             assert_eq!(view.selected_section(), Some(results));
@@ -1898,6 +1899,7 @@ fn locate_answers_open_the_section_and_place_the_cursor(cx: &mut TestAppContext)
                 revision: revision + 1,
                 word: None,
                 progress: 0.,
+                purpose: super::LocatePurpose::ReverseSearch,
             });
             view.receive_located(8, Located::Source(deep..deep + 4), window, cx);
             assert_eq!(view.selected_section(), None);
@@ -1906,6 +1908,7 @@ fn locate_answers_open_the_section_and_place_the_cursor(cx: &mut TestAppContext)
                 revision,
                 word: None,
                 progress: 0.,
+                purpose: super::LocatePurpose::ReverseSearch,
             });
             view.receive_located(10, Located::Source(deep..deep + 4), window, cx);
             assert_eq!(view.selected_section(), None);
@@ -1984,7 +1987,10 @@ fn double_clicking_a_preview_row_sends_a_locate_query(cx: &mut TestAppContext) {
     let query = locate_rx
         .try_recv()
         .expect("double-click sent a locate query");
-    assert_eq!(query.unit, 7);
+    let LocateQuery::Reverse { unit, .. } = query else {
+        panic!("expected a reverse locate query");
+    };
+    assert_eq!(unit, 7);
     cx.update(|_, cx| {
         assert!(workspace.read(cx).pending_locate.is_some());
     });

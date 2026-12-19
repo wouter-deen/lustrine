@@ -911,7 +911,7 @@ fn locate_queries_map_capture_units_to_deguarded_source_ranges() {
             let prefix = PAGE_ORIGIN_GUARD.len();
 
             locate_tx
-                .send(LocateQuery { id: 1, unit: 7 })
+                .send(LocateQuery::Reverse { id: 1, unit: 7 })
                 .await
                 .unwrap();
             assert_eq!(command(&mut commands).await, json!({"cmd": "units"}));
@@ -934,7 +934,10 @@ fn locate_queries_map_capture_units_to_deguarded_source_ranges() {
 
             // Unknown units and units without an unambiguous span do not map.
             for (id, unit) in [(2_u64, 99), (3, 9)] {
-                locate_tx.send(LocateQuery { id, unit }).await.unwrap();
+                locate_tx
+                    .send(LocateQuery::Reverse { id, unit })
+                    .await
+                    .unwrap();
                 assert_eq!(command(&mut commands).await, json!({"cmd": "units"}));
                 send_line(&mut child_out, units.clone()).await;
                 assert!(matches!(
@@ -948,7 +951,7 @@ fn locate_queries_map_capture_units_to_deguarded_source_ranges() {
 
             // Units from \input-ed files never reach the spans query.
             locate_tx
-                .send(LocateQuery { id: 4, unit: 8 })
+                .send(LocateQuery::Reverse { id: 4, unit: 8 })
                 .await
                 .unwrap();
             assert_eq!(command(&mut commands).await, json!({"cmd": "units"}));
@@ -1010,7 +1013,7 @@ fn real_rtex_locate_queries_map_preview_rows_to_source() {
             for (index, unit) in units.iter().enumerate() {
                 let id = index as u64 + 1;
                 locate_tx
-                    .send(LocateQuery { id, unit: *unit })
+                    .send(LocateQuery::Reverse { id, unit: *unit })
                     .await
                     .unwrap();
                 loop {
@@ -1085,7 +1088,7 @@ fn real_rtex_double_click_words_map_to_their_source_end() {
 
         // The located span plus the word place the caret after "quiet".
         locate_tx
-            .send(LocateQuery {
+            .send(LocateQuery::Reverse {
                 id: 1,
                 unit: hit.unit,
             })

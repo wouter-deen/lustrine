@@ -4,10 +4,15 @@ const MAX_STACK_DEPTH: usize = 64;
 const MAX_OPERATOR_BYTES: usize = 1024;
 
 #[derive(Clone, Copy, PartialEq)]
-pub(super) struct Ink(pub(super) f32, pub(super) f32, pub(super) f32);
+pub(crate) struct Ink(pub(crate) f32, pub(crate) f32, pub(crate) f32);
 
 impl Ink {
-    const BLACK: Self = Self(0., 0., 0.);
+    pub(crate) const BLACK: Self = Self(0., 0., 0.);
+
+    /// Whether this ink is plain black (body text, not a colored link).
+    pub(crate) fn is_black(self) -> bool {
+        self == Self::BLACK
+    }
 }
 
 // PDF numbers do not have exponents, NaNs, or infinities. Accept only the plain

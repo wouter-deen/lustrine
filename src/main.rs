@@ -10,6 +10,7 @@ mod latex_project;
 mod package_options;
 mod pdf;
 mod preview;
+mod preview_link;
 mod reference_library;
 mod reference_link;
 mod render;

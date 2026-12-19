@@ -19,7 +19,8 @@ use serde_json::Value;
 
 pub(crate) use assets::FontCache;
 use assets::{Assets, Font, ImageInfo, MAX_FONTS, MAX_IMAGES, Segment, glyph_path};
-use graphics::{Graphics, Ink};
+use graphics::Graphics;
+pub(crate) use graphics::Ink;
 
 // 65,536 sp per TeX pt, 72.27 TeX pt per inch, 96 logical pixels per inch.
 const PX_PER_SP: f64 = 96.0 / (72.27 * 65_536.0);
@@ -96,6 +97,8 @@ pub(crate) struct Page {
     images: Arc<[Arc<RenderImage>]>,
     provisional: Vec<Arc<Provisional>>,
     glyph_svgs: Mutex<GlyphSvgCache>,
+    links: Vec<LinkAnnotation>,
+    destinations: Vec<Destination>,
 }
 
 struct Provisional {
@@ -122,11 +125,11 @@ struct Marks {
 }
 
 #[derive(Clone, Copy)]
-struct Rect {
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
+pub(crate) struct Rect {
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) w: f32,
+    pub(crate) h: f32,
 }
 
 impl Rect {
@@ -191,6 +194,174 @@ enum Mark {
         rect: Rect,
         image: Arc<RenderImage>,
     },
+}
+
+/// A parsed link target from a PDF annotation attribute string.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LinkTarget {
+    /// External URI to open in the system browser.
+    Uri(String),
+    /// Named destination to scroll to within the document.
+    Dest(String),
+}
+
+/// A clickable link annotation on a page: one or more rectangles (one per
+/// line segment for multi-line links) and the parsed target.
+#[derive(Clone)]
+pub(crate) struct LinkAnnotation {
+    pub(crate) rects: Vec<Rect>,
+    pub(crate) target: LinkTarget,
+}
+
+/// A named destination position on a page, from a `pdf_dest` whatsit.
+#[derive(Clone)]
+pub(crate) struct Destination {
+    pub(crate) name: String,
+    /// Page-pixel position; kept for future within-page precision scrolling.
+    #[allow(dead_code)]
+    pub(crate) x: f32,
+    #[allow(dead_code)]
+    pub(crate) y: f32,
+}
+
+/// Parses a PDF annotation attribute string from a `pdf_start_link` whatsit
+/// into a link target. Hyperref writes either `/A<</S/URI/URI(...)>>` for
+/// external links or `/Dest(...)` / `/A<</S/GoTo/D(...)>>` for internal ones.
+/// Keys are matched with their value delimiter to avoid confusing action type
+/// names (`/S/URI`) with value keys (`/URI(...)`).
+fn parse_link_attr(attr: &str) -> Option<LinkTarget> {
+    // URI value: /URI( - the open paren distinguishes it from the /S/URI name.
+    // `pos` points at `/`; skip the key but keep the `(` for the parser.
+    if let Some(pos) = attr.find("/URI(") {
+        return extract_pdf_paren_string(&attr[pos + 4..]).map(LinkTarget::Uri);
+    }
+    // Direct destination: /Dest( or /Dest/name
+    if let Some(pos) = attr.find("/Dest(") {
+        return extract_pdf_paren_string(&attr[pos + 5..]).map(LinkTarget::Dest);
+    }
+    if let Some(pos) = attr.find("/Dest/") {
+        return extract_pdf_name(&attr[pos + 6..]).map(LinkTarget::Dest);
+    }
+    // GoTo action: /D( or /D/name inside /A<<...>>
+    if let Some(pos) = attr.find("/D(") {
+        return extract_pdf_paren_string(&attr[pos + 2..]).map(LinkTarget::Dest);
+    }
+    if let Some(pos) = attr.find("/D/") {
+        return extract_pdf_name(&attr[pos + 3..]).map(LinkTarget::Dest);
+    }
+    None
+}
+
+/// Extracts a PDF literal string from the start of `input`, which must begin
+/// with `(`. Handles balanced parens and backslash escapes.
+fn extract_pdf_paren_string(input: &str) -> Option<String> {
+    let body = input.strip_prefix('(')?;
+    let mut depth = 1usize;
+    let mut end = None;
+    let mut escaped = false;
+    for (i, c) in body.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' => escaped = true,
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let raw = &body[..end?];
+    // Unescape PDF string escapes.
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(other) => out.push(other),
+                None => break,
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
+/// Extracts a PDF name from the start of `input` (no leading slash). The name
+/// ends at the next delimiter.
+fn extract_pdf_name(input: &str) -> Option<String> {
+    let end = input
+        .find(|c: char| c.is_whitespace() || matches!(c, '/' | '[' | ']' | '<' | '>' | '(' | ')'))
+        .unwrap_or(input.len());
+    (end > 0).then(|| input[..end].to_string())
+}
+
+/// Assembles raw link boundary events into clickable link annotations.
+/// Starts and ends are matched stack-style (hyperref links do not nest).
+/// Same-line links produce one rectangle using the row's vertical extent.
+/// Multi-line links produce a single bounding rectangle spanning both
+/// endpoints. Events that cannot be matched or whose attr holds no
+/// recognised target are dropped.
+fn compute_link_annotations(events: &[LinkEvent], rows: &[PageRow]) -> Vec<LinkAnnotation> {
+    // Vertical extent for a baseline y: the row's bounds when found, else a
+    // fixed padding around the baseline.
+    let vertical_extent = |y: f32| -> (f32, f32) {
+        rows.iter()
+            .find(|row| {
+                let bounds = row.geometry.bounds_at(row.geometry.x, row.geometry.y);
+                y >= bounds.y && y < bounds.y + bounds.h
+            })
+            .map_or((y - 10., y + 3.), |row| {
+                let bounds = row.geometry.bounds_at(row.geometry.x, row.geometry.y);
+                (bounds.y, bounds.y + bounds.h)
+            })
+    };
+
+    let mut links = Vec::new();
+    let mut open: Vec<(f32, f32, String)> = Vec::new();
+    for event in events {
+        match event {
+            LinkEvent::Start(x, y, attr) => open.push((*x, *y, attr.clone())),
+            LinkEvent::End(x, y) => {
+                let Some((start_x, start_y, attr)) = open.pop() else {
+                    continue;
+                };
+                let Some(target) = parse_link_attr(&attr) else {
+                    continue;
+                };
+                let (top, bottom) = if (start_y - y).abs() < 2.0 {
+                    vertical_extent(*y)
+                } else {
+                    // Multi-line link: bounding box across both endpoints.
+                    let (start_top, _) = vertical_extent(start_y);
+                    let (_, end_bottom) = vertical_extent(*y);
+                    (start_top, end_bottom)
+                };
+                let left = start_x.min(*x);
+                let right = start_x.max(*x);
+                links.push(LinkAnnotation {
+                    rects: vec![Rect {
+                        x: left,
+                        y: top,
+                        w: (right - left).max(1.),
+                        h: (bottom - top).max(1.),
+                    }],
+                    target,
+                });
+            }
+        }
+    }
+    links
 }
 
 /// Glyph outlines painted through GPUI's SVG sprite atlas. GPUI rasterizes each
@@ -577,6 +748,44 @@ fn marks_contain_y(marks: &Marks, y: f32) -> bool {
     })
 }
 
+/// The ink of the glyph nearest to (`x`, `y`) among a marks list's glyphs,
+/// considering only glyphs whose vertical extent contains `y`. Horizontal
+/// distance is measured to the glyph's advance box. `None` when no glyph
+/// shares the row's vertical band.
+fn ink_at_marks(marks: &Marks, x: f32, y: f32) -> Option<Ink> {
+    let mut best: Option<(f32, Ink)> = None;
+    for mark in marks.list.iter() {
+        let Mark::Glyph {
+            space,
+            outline,
+            ink,
+            advance,
+            ..
+        } = mark
+        else {
+            continue;
+        };
+        let bbox = glyph_shape_info(space, outline).bbox;
+        let top = space.baseline + bbox.1;
+        if y < top || y >= top + bbox.3 {
+            continue;
+        }
+        let left = space.x;
+        let right = space.x + advance.max(bbox.2);
+        let distance = if x < left {
+            left - x
+        } else if x > right {
+            x - right
+        } else {
+            0.
+        };
+        if best.is_none_or(|(best_distance, _)| distance < best_distance) {
+            best = Some((distance, *ink));
+        }
+    }
+    best.map(|(_, ink)| ink)
+}
+
 impl Page {
     #[cfg(test)]
     pub(crate) fn decode(value: Value) -> Result<Self, String> {
@@ -621,6 +830,16 @@ impl Page {
                 _ => None,
             })
             .collect();
+        let links = compute_link_annotations(&decoder.link_events, &rows);
+        let destinations = decoder
+            .destinations
+            .iter()
+            .map(|(x, y, name)| Destination {
+                name: name.clone(),
+                x: *x,
+                y: *y,
+            })
+            .collect();
         Ok(Self {
             width: sp(w),
             height: sp(h),
@@ -629,6 +848,8 @@ impl Page {
             images,
             provisional: Vec::new(),
             glyph_svgs: Mutex::new(GlyphSvgCache::default()),
+            links,
+            destinations,
         })
     }
 
@@ -696,10 +917,67 @@ impl Page {
         })
     }
 
+    /// Hit-test for a clickable link at a page-local point. Returns the row
+    /// hit only when the glyph under the point carries a non-black ink color,
+    /// which is how hyperref's `colorlinks` paints link text in the display
+    /// list. Black body text and non-glyph marks return `None`.
+    pub(crate) fn link_at(&self, point: Point<Pixels>) -> Option<RowHit> {
+        let (x, y) = (f32::from(point.x), f32::from(point.y));
+        for paragraph in self.provisional.iter().rev() {
+            if paragraph.area.contains(x, y) {
+                let marks = paragraph
+                    .rows
+                    .iter()
+                    .find(|marks| marks_contain_y(marks, y))?;
+                let ink = ink_at_marks(marks, x, y)?;
+                if ink.is_black() {
+                    return None;
+                }
+                return Some(RowHit {
+                    unit: paragraph.unit,
+                    row: 0,
+                    word: word_at_marks(marks, x),
+                });
+            }
+        }
+        let row = self.rows.iter().rev().find(|row| {
+            row.unit > 0
+                && !self.provisional.iter().any(|p| p.unit == row.unit)
+                && row
+                    .geometry
+                    .bounds_at(row.geometry.x, row.geometry.y)
+                    .contains(x, y)
+        })?;
+        let ink = ink_at_marks(&row.marks, x, y)?;
+        if ink.is_black() {
+            return None;
+        }
+        Some(RowHit {
+            unit: row.unit,
+            row: row.row,
+            word: word_at_marks(&row.marks, x),
+        })
+    }
+
     /// The capture unit painted at a page-local point.
     #[cfg(test)]
     pub(crate) fn unit_at(&self, point: Point<Pixels>) -> Option<i64> {
         self.hit(point).map(|hit| hit.unit)
+    }
+
+    /// Hit-test for a captured link annotation at a page-local point. Returns
+    /// the link whose rectangle contains the point, when the compat-patched
+    /// capture supplied `pdf_start_link`/`pdf_end_link` data.
+    pub(crate) fn link_annot_at(&self, point: Point<Pixels>) -> Option<&LinkAnnotation> {
+        let (x, y) = (f32::from(point.x), f32::from(point.y));
+        self.links
+            .iter()
+            .find(|link| link.rects.iter().any(|rect| rect.contains(x, y)))
+    }
+
+    /// The named destinations captured on this page.
+    pub(crate) fn destinations(&self) -> &[Destination] {
+        &self.destinations
     }
 
     /// Every glyph's (character code, origin x, baseline) in page pixels.
@@ -981,28 +1259,33 @@ impl Page {
             images: self.images.clone(),
             provisional,
             glyph_svgs: Mutex::new(GlyphSvgCache::default()),
+            links: self.links.clone(),
+            destinations: self.destinations.clone(),
         })
     }
 
     #[cfg_attr(not(test), allow(dead_code))] // Kept for render benchmarks.
     pub(crate) fn at_scale(self: &Arc<Self>, scale: f32) -> impl IntoElement {
-        self.scaled(scale, None)
+        self.scaled(scale, None, None)
     }
 
     /// Like `at_scale`, but a left-button double-click on a painted row reports
-    /// the hit row and the click point in unscaled page coordinates.
+    /// the hit row and the click point in unscaled page coordinates, and a
+    /// single click on a non-black (hyperref-colored) glyph reports a link hit.
     pub(crate) fn at_scale_locatable(
         self: &Arc<Self>,
         scale: f32,
         on_locate: impl Fn(RowHit, Point<Pixels>, &mut Window, &mut App) + 'static,
+        on_link: impl Fn(RowHit, Point<Pixels>, &mut Window, &mut App) + 'static,
     ) -> impl IntoElement {
-        self.scaled(scale, Some(Rc::new(on_locate)))
+        self.scaled(scale, Some(Rc::new(on_locate)), Some(Rc::new(on_link)))
     }
 
     fn scaled(
         self: &Arc<Self>,
         scale: f32,
         on_locate: Option<Rc<LocateCallback>>,
+        on_link: Option<Rc<LocateCallback>>,
     ) -> impl IntoElement {
         let page = self.clone();
         let (w, h) = self.logical_size();
@@ -1013,10 +1296,11 @@ impl Page {
             (0., 0.)
         };
         let prepaint_locate = on_locate.clone();
+        let prepaint_link = on_link.clone();
         canvas(
             move |bounds, window, _| {
-                let hitbox =
-                    prepaint_locate.map(|_| window.insert_hitbox(bounds, HitboxBehavior::Normal));
+                let hitbox = (prepaint_locate.is_some() || prepaint_link.is_some())
+                    .then(|| window.insert_hitbox(bounds, HitboxBehavior::Normal));
                 (bounds, hitbox)
             },
             move |_, (bounds, hitbox): (Bounds<Pixels>, Option<Hitbox>), window, cx| {
@@ -1028,11 +1312,13 @@ impl Page {
                         cx,
                     );
                 }
-                if let (Some(hitbox), Some(on_locate)) = (hitbox, on_locate) {
+                if let Some(hitbox) = hitbox {
+                    let on_locate = on_locate.clone();
+                    let on_link = on_link.clone();
+                    let page = page.clone();
                     window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                         if phase == DispatchPhase::Bubble
                             && event.button == MouseButton::Left
-                            && event.click_count >= 2
                             && scale > 0.
                             && hitbox.id.is_hovered(window)
                         {
@@ -1043,8 +1329,30 @@ impl Page {
                                 - f32::from(hitbox.bounds.origin.y))
                                 / scale;
                             let point = point(px(x), px(y));
-                            if let Some(hit) = page.hit(point) {
-                                on_locate(hit, point, window, cx);
+                            if event.click_count >= 2 {
+                                if let (Some(on_locate), Some(hit)) = (&on_locate, page.hit(point))
+                                {
+                                    on_locate(hit, point, window, cx);
+                                }
+                            } else if event.click_count == 1
+                                && let Some(on_link) = &on_link
+                            {
+                                // Fire on captured link annotations (actual link
+                                // data) or on non-black glyphs (color heuristic
+                                // fallback). The host re-hit-tests for annotations.
+                                let color_hit = page.link_at(point);
+                                if page.link_annot_at(point).is_some() || color_hit.is_some() {
+                                    on_link(
+                                        color_hit.unwrap_or(RowHit {
+                                            unit: 0,
+                                            row: 0,
+                                            word: None,
+                                        }),
+                                        point,
+                                        window,
+                                        cx,
+                                    );
+                                }
                             }
                         }
                     });
@@ -1128,11 +1436,23 @@ impl Page {
     }
 }
 
+/// A raw link boundary event from the compat-patched capture, in page pixels.
+enum LinkEvent {
+    /// `pdf_start_link`: (x, y, attr) where the link's clickable area begins.
+    Start(f32, f32, String),
+    /// `pdf_end_link`: (x, y) where it ends.
+    End(f32, f32),
+}
+
 struct Decoder<'list, 'cache> {
     dl: &'list DisplayList,
     assets: Assets<'list, 'cache>,
     graphics: Graphics,
     segments: usize,
+    /// Raw link boundary events in encounter order, for rectangle assembly.
+    link_events: Vec<LinkEvent>,
+    /// Raw `pdf_dest` events: (x, y, name) in page pixels.
+    destinations: Vec<(f32, f32, String)>,
 }
 
 impl<'list, 'cache> Decoder<'list, 'cache> {
@@ -1142,6 +1462,8 @@ impl<'list, 'cache> Decoder<'list, 'cache> {
             assets: Assets::new(fonts),
             graphics: Graphics::default(),
             segments: 0,
+            link_events: Vec::new(),
+            destinations: Vec::new(),
         }
     }
 
@@ -1252,6 +1574,27 @@ impl<'list, 'cache> Decoder<'list, 'cache> {
                     self.graphics.matrix(op, x, y, data)?;
                 }
                 Some("m") => {} // Math boundaries are metadata, not visible marks.
+                Some("L") => {
+                    // Link boundary from the compat-patched capture: ["L", kind, x, y, attr].
+                    let (_, kind, x, y, attr) = LinkRecord::deserialize(item).map_err(invalid)?;
+                    let (px, py) = at(x, y);
+                    match kind {
+                        "start" => {
+                            self.link_events
+                                .push(LinkEvent::Start(px, py, attr.to_string()))
+                        }
+                        "end" => self.link_events.push(LinkEvent::End(px, py)),
+                        _ => {
+                            return Err(format!("Invalid rtex link kind {kind:?}."));
+                        }
+                    }
+                }
+                Some("D") => {
+                    // Named destination from the compat-patched capture: ["D", x, y, name].
+                    let (_, x, y, name) = DestRecord::deserialize(item).map_err(invalid)?;
+                    let (px, py) = at(x, y);
+                    self.destinations.push((px, py, name.to_string()));
+                }
                 _ => {
                     return Err(format!(
                         "Unsupported rtex operation ({tag:?}); the page needs PDF rendering."
@@ -1272,6 +1615,8 @@ type RuleRecord<'a> = (&'a str, i32, i32, i32, i32);
 type ImageRecord<'a> = (&'a str, i32, i32, i32, i32, i32);
 type ColorRecord<'a> = (&'a str, u16, Option<u8>, &'a str);
 type MatrixRecord<'a> = (&'a str, &'a str, i32, i32, &'a str);
+type LinkRecord<'a> = (&'a str, &'a str, i32, i32, &'a str);
+type DestRecord<'a> = (&'a str, i32, i32, &'a str);
 
 #[cfg(test)]
 mod tests;
