@@ -145,10 +145,20 @@ struct Compilation {
     bundle: Option<Arc<Bundle>>,
 }
 
-#[derive(Clone, Copy)]
 struct PendingLocate {
     id: u64,
     revision: u64,
+    word: Option<String>,
+    progress: f32,
+}
+
+/// A double-clicked preview row, with the word under the cursor and its page.
+struct PreviewHit {
+    page: usize,
+    unit: i64,
+    row: i32,
+    word: Option<String>,
+    x: f32,
 }
 
 impl Workspace {
@@ -533,36 +543,74 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(pending) = self.pending_locate else {
-            return;
-        };
-        if pending.id != id || pending.revision != self.source_revision {
+        let matches = self
+            .pending_locate
+            .as_ref()
+            .is_some_and(|pending| pending.id == id && pending.revision == self.source_revision);
+        if !matches {
             return;
         }
-        self.pending_locate = None;
+        let pending = self.pending_locate.take().expect("checked above");
         let Located::Source(range) = result else {
             return;
         };
-        self.jump_to_source_range(range.start, window, cx);
+        self.jump_to_located(range, pending.word.as_deref(), pending.progress, window, cx);
     }
 
     /// Queries the engine for the source of a double-clicked preview row.
-    fn locate_preview_unit(&mut self, unit: i64) {
+    fn locate_preview_unit(&mut self, hit: PreviewHit) {
         if self.projects.edits_blocked() {
             return;
         }
+        let progress = self.locate_progress(&hit);
         self.locate_request += 1;
         let id = self.locate_request;
-        let sent = self
-            .flight
-            .borrow()
-            .as_ref()
-            .is_some_and(|flight| flight.locate.try_send(LocateQuery { id, unit }).is_ok());
+        let sent = self.flight.borrow().as_ref().is_some_and(|flight| {
+            flight
+                .locate
+                .try_send(LocateQuery { id, unit: hit.unit })
+                .is_ok()
+        });
         if sent {
             self.pending_locate = Some(PendingLocate {
                 id,
                 revision: self.source_revision,
+                word: hit.word,
+                progress,
             });
+        }
+    }
+
+    /// The click's progress through the unit's typeset rows, for choosing among
+    /// repeated words in the source span.
+    fn locate_progress(&self, hit: &PreviewHit) -> f32 {
+        let Some(frame) = &self.frame else {
+            return 0.;
+        };
+        let mut before = 0f32;
+        let mut total = 0f32;
+        let mut found = false;
+        for (index, page) in frame.pages.iter().enumerate() {
+            let Drawing::Native(page) = &page.drawing else {
+                continue;
+            };
+            for (row, x, w) in page.unit_row_geometries(hit.unit) {
+                total += w;
+                if found {
+                    continue;
+                }
+                if index == hit.page && row == hit.row {
+                    before += (hit.x - x).clamp(0., w);
+                    found = true;
+                } else {
+                    before += w;
+                }
+            }
+        }
+        if found && total > 0. {
+            (before / total).clamp(0., 1.)
+        } else {
+            0.
         }
     }
 
@@ -1380,8 +1428,16 @@ fn preview_page(
     let content = match &page.drawing {
         Drawing::Native(page) => {
             let workspace = workspace.clone();
-            page.at_scale_locatable(scale, move |unit, _, _, cx| {
-                let _ = workspace.update(cx, |view, _| view.locate_preview_unit(unit));
+            page.at_scale_locatable(scale, move |hit, point, _, cx| {
+                let _ = workspace.update(cx, |view, _| {
+                    view.locate_preview_unit(PreviewHit {
+                        page: index,
+                        unit: hit.unit,
+                        row: hit.row,
+                        word: hit.word,
+                        x: f32::from(point.x),
+                    });
+                });
             })
             .into_any_element()
         }

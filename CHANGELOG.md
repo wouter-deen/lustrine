@@ -2,7 +2,7 @@
 
 ## 0.2.0 — Writing Experience
 
-- Double-click a word in the native preview to open the owning section in the source editor with the cursor at that paragraph's source, via rtex's `units` and `spans` queries and the generated-source block mapping. PDF-fallback pages, `\input`-ed files, and generated content outside the editable blocks do not jump.
+- Double-click a word in the native preview to open the owning section in the source editor with the cursor at the end of that word, via rtex's `units` and `spans` queries, the glyph character codes in the display list, and the generated-source block mapping. PDF-fallback pages, `\input`-ed files, and generated content outside the editable blocks do not jump.
 - The source editor highlights LaTeX syntax — commands, brace groups, `%` comments, math delimiters, and section titles — with the adaptive theme's syntax colors in both appearances, using GPUI Kit's syntect backend. The section-name field, document details, and other inputs stay plain.
 - Imported sections now open at their first content line instead of leading blank lines: the editor drops empty or whitespace-only lines before the first content, while the stored source and generated LaTeX stay byte-exact until the section is edited.
 - Kept the native preview responsive on large imported documents: glyph outlines now paint through GPUI's cached SVG sprite atlas instead of being rebuilt and re-binned as vector paths on every frame, and the GPUI crates stay optimized in dev builds. Dense pages repaint in milliseconds, so importing a large project no longer slows the whole application while LuaLaTeX compiles, and scrolling and typing stay smooth.

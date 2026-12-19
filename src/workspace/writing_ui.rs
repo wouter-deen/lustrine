@@ -27,7 +27,7 @@ use gpui_kit::{
 };
 use uuid::Uuid;
 
-use crate::document::{Block, BlockKind, Document, MAX_SOURCE_BYTES};
+use crate::document::{Block, BlockKind, Document, MAX_SOURCE_BYTES, find_word_caret};
 
 use super::{
     EditTarget, InsertCitation, Workspace, WorkspacePage,
@@ -996,11 +996,14 @@ impl Workspace {
         }
     }
 
-    /// Opens the section that owns a generated-source offset and places the
-    /// cursor at the matching position in its editor text.
-    pub(super) fn jump_to_source_range(
+    /// Opens the section that owns a located source range and places the cursor
+    /// at the end of the double-clicked word when one was hit, else at the
+    /// range's start.
+    pub(super) fn jump_to_located(
         &mut self,
-        offset: usize,
+        range: Range<usize>,
+        word: Option<&str>,
+        progress: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1009,7 +1012,11 @@ impl Workspace {
         }
         let document = self.history.document();
         let generated = document.generate();
-        let Some((section, cursor)) = document.locate_generated_offset(&generated, offset) else {
+        let expected = range.start + ((range.end - range.start) as f32 * progress) as usize;
+        let caret = word.map_or(range.start, |word| {
+            find_word_caret(&generated.source, range.clone(), word, expected)
+        });
+        let Some((section, cursor)) = document.locate_generated_offset(&generated, caret) else {
             return;
         };
         self.jump_to_section(section, window, cx);

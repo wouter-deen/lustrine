@@ -178,6 +178,10 @@ enum Mark {
         space: GlyphSpace,
         outline: Arc<[Segment]>,
         ink: Ink,
+        /// The character code rtex recorded for the glyph, for reverse search.
+        code: u32,
+        /// Advance width in page pixels, for word-gap detection.
+        advance: f32,
     },
     Rule {
         rect: Rect,
@@ -453,9 +457,125 @@ fn check_complexity(records: usize, segments: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// A double-click report: the painted row's capture unit and the click point
-/// in unscaled page coordinates.
-type LocateCallback = dyn Fn(i64, Point<Pixels>, &mut Window, &mut App);
+/// A preview hit-test result: the painted row's capture unit and row index,
+/// and the word under the point when its glyphs carry character codes.
+pub(crate) struct RowHit {
+    pub(crate) unit: i64,
+    pub(crate) row: i32,
+    pub(crate) word: Option<String>,
+}
+
+/// A double-click report: the hit row and the click point in unscaled page
+/// coordinates.
+type LocateCallback = dyn Fn(RowHit, Point<Pixels>, &mut Window, &mut App);
+
+/// The source text a typeset character code stands for. Ligatures, dashes, and
+/// quotes typeset from their LaTeX source forms; other codes are the character
+/// itself. `None` when the code is not a printable character.
+fn source_form(code: u32) -> Option<String> {
+    let text = match code {
+        0xFB00 => "ff",
+        0xFB01 => "fi",
+        0xFB02 => "fl",
+        0xFB03 => "ffi",
+        0xFB04 => "ffl",
+        0xFB05 | 0xFB06 => "st",
+        0x2010 | 0x2011 => "-",
+        0x2013 => "--",
+        0x2014 => "---",
+        0x2018 => "`",
+        0x2019 => "'",
+        0x201C => "``",
+        0x201D => "''",
+        _ => {
+            return char::from_u32(code)
+                .filter(|c| !c.is_control())
+                .map(|c| c.to_string());
+        }
+    };
+    Some(text.into())
+}
+
+/// The word under `x` among a row's glyphs as (origin x, advance, character
+/// code, em size) in page pixels. A gap beyond a fraction of the em size
+/// starts a new word; the run containing `x`, else the nearest, supplies the
+/// word's source text. `None` when no run exists or a glyph in it has no
+/// printable code.
+fn word_at(glyphs: &[(f32, f32, u32, f32)], x: f32) -> Option<String> {
+    const GAP: f32 = 0.15;
+    if glyphs.is_empty() {
+        return None;
+    }
+    let mut runs: Vec<(f32, f32, usize, usize)> = Vec::new();
+    let mut first = 0;
+    for i in 1..glyphs.len() {
+        let (prev_x, prev_advance, _, prev_em) = glyphs[i - 1];
+        let (x, _, _, em) = glyphs[i];
+        if x - (prev_x + prev_advance) > GAP * prev_em.max(em) {
+            runs.push((glyphs[first].0, glyphs[i - 1].0 + glyphs[i - 1].1, first, i));
+            first = i;
+        }
+    }
+    let last = glyphs.len();
+    runs.push((
+        glyphs[first].0,
+        glyphs[last - 1].0 + glyphs[last - 1].1,
+        first,
+        last,
+    ));
+    let distance = |run: &(f32, f32, usize, usize), x: f32| {
+        if x < run.0 {
+            run.0 - x
+        } else if x > run.1 {
+            x - run.1
+        } else {
+            0.
+        }
+    };
+    let &(.., first, last) = runs
+        .iter()
+        .find(|run| x >= run.0 && x <= run.1)
+        .or_else(|| {
+            runs.iter()
+                .min_by(|a, b| distance(a, x).total_cmp(&distance(b, x)))
+        })?;
+    let mut word = String::new();
+    for (_, _, code, _) in &glyphs[first..last] {
+        word.push_str(&source_form(*code)?);
+    }
+    (!word.is_empty()).then_some(word)
+}
+
+/// The word under `x` among a marks list's glyphs.
+fn word_at_marks(marks: &Marks, x: f32) -> Option<String> {
+    let mut glyphs: Vec<(f32, f32, u32, f32)> = marks
+        .list
+        .iter()
+        .filter_map(|mark| match mark {
+            Mark::Glyph {
+                space,
+                code,
+                advance,
+                ..
+            } => Some((space.x, *advance, *code, space.em_x)),
+            _ => None,
+        })
+        .collect();
+    glyphs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    word_at(&glyphs, x)
+}
+
+/// Whether any glyph's ink contains `y` (page pixels, y down).
+fn marks_contain_y(marks: &Marks, y: f32) -> bool {
+    marks.list.iter().any(|mark| match mark {
+        Mark::Glyph { space, outline, .. } => {
+            let bbox = glyph_shape_info(space, outline).bbox;
+            let top = space.baseline + bbox.1;
+            y >= top && y < top + bbox.3
+        }
+        _ => false,
+    })
+}
 
 impl Page {
     #[cfg(test)]
@@ -541,27 +661,71 @@ impl Page {
         unit > 0 && self.rows.iter().any(|row| row.unit == unit)
     }
 
-    /// The capture unit painted at a page-local logical point (unscaled pixels,
-    /// y down from the page's top left), topmost first, mirroring `paint`.
-    pub(crate) fn unit_at(&self, point: Point<Pixels>) -> Option<i64> {
+    /// Hit-test a page-local point (unscaled pixels, y down from the page's top
+    /// left), topmost first, mirroring `paint`: the painted row's capture unit
+    /// and row index, plus the word under the point when its glyphs carry
+    /// character codes. Provisional rows report row index 0.
+    pub(crate) fn hit(&self, point: Point<Pixels>) -> Option<RowHit> {
         let (x, y) = (f32::from(point.x), f32::from(point.y));
         for paragraph in self.provisional.iter().rev() {
             if paragraph.area.contains(x, y) {
-                return Some(paragraph.unit);
+                let word = paragraph
+                    .rows
+                    .iter()
+                    .find(|marks| marks_contain_y(marks, y))
+                    .and_then(|marks| word_at_marks(marks, x));
+                return Some(RowHit {
+                    unit: paragraph.unit,
+                    row: 0,
+                    word,
+                });
             }
         }
+        let row = self.rows.iter().rev().find(|row| {
+            row.unit > 0
+                && !self.provisional.iter().any(|p| p.unit == row.unit)
+                && row
+                    .geometry
+                    .bounds_at(row.geometry.x, row.geometry.y)
+                    .contains(x, y)
+        })?;
+        Some(RowHit {
+            unit: row.unit,
+            row: row.row,
+            word: word_at_marks(&row.marks, x),
+        })
+    }
+
+    /// The capture unit painted at a page-local point.
+    #[cfg(test)]
+    pub(crate) fn unit_at(&self, point: Point<Pixels>) -> Option<i64> {
+        self.hit(point).map(|hit| hit.unit)
+    }
+
+    /// Every glyph's (character code, origin x, baseline) in page pixels.
+    #[cfg(test)]
+    pub(crate) fn debug_glyphs(&self) -> Vec<(u32, f32, f32)> {
         self.rows
             .iter()
-            .rev()
-            .find(|row| {
-                row.unit > 0
-                    && !self.provisional.iter().any(|p| p.unit == row.unit)
-                    && row
-                        .geometry
-                        .bounds_at(row.geometry.x, row.geometry.y)
-                        .contains(x, y)
+            .flat_map(|row| row.marks.list.iter())
+            .filter_map(|mark| match mark {
+                Mark::Glyph { space, code, .. } => Some((*code, space.x, space.baseline)),
+                _ => None,
             })
-            .map(|row| row.unit)
+            .collect()
+    }
+
+    /// The base rows of a capture unit as (row index, x, width) in page pixels,
+    /// in reading order, for estimating click progress through the unit.
+    pub(crate) fn unit_row_geometries(&self, unit: i64) -> Vec<(i32, f32, f32)> {
+        let mut rows: Vec<_> = self
+            .rows
+            .iter()
+            .filter(|row| row.unit == unit)
+            .map(|row| (row.row, sp(row.geometry.x), sp(row.geometry.w)))
+            .collect();
+        rows.sort_by_key(|(row, _, _)| *row);
+        rows
     }
 
     pub(crate) fn anchored_unit(&self, placements: &[RowPlacement]) -> Option<i64> {
@@ -826,11 +990,11 @@ impl Page {
     }
 
     /// Like `at_scale`, but a left-button double-click on a painted row reports
-    /// the row's capture unit and the click point in unscaled page coordinates.
+    /// the hit row and the click point in unscaled page coordinates.
     pub(crate) fn at_scale_locatable(
         self: &Arc<Self>,
         scale: f32,
-        on_locate: impl Fn(i64, Point<Pixels>, &mut Window, &mut App) + 'static,
+        on_locate: impl Fn(RowHit, Point<Pixels>, &mut Window, &mut App) + 'static,
     ) -> impl IntoElement {
         self.scaled(scale, Some(Rc::new(on_locate)))
     }
@@ -879,8 +1043,8 @@ impl Page {
                                 - f32::from(hitbox.bounds.origin.y))
                                 / scale;
                             let point = point(px(x), px(y));
-                            if let Some(unit) = page.unit_at(point) {
-                                on_locate(unit, point, window, cx);
+                            if let Some(hit) = page.hit(point) {
+                                on_locate(hit, point, window, cx);
                             }
                         }
                     });
@@ -915,6 +1079,7 @@ impl Page {
                             space,
                             outline,
                             ink,
+                            ..
                         } => {
                             let painted = paint_glyph_svg(window, cx, paint, space, outline, *ink);
                             #[cfg(test)]
@@ -1021,7 +1186,7 @@ impl<'list, 'cache> Decoder<'list, 'cache> {
             let ink = self.graphics.ink;
             match tag {
                 Some("g") => {
-                    let (_, font, slot, index, x, y, _, expansion) =
+                    let (_, font, slot, index, x, y, advance, expansion) =
                         GlyphRecord::deserialize(item).map_err(invalid)?;
                     let font = self
                         .dl
@@ -1046,6 +1211,8 @@ impl<'list, 'cache> Decoder<'list, 'cache> {
                             },
                             outline,
                             ink,
+                            code: slot,
+                            advance: sp(f64::from(advance) * transform.sx),
                         });
                     }
                 }

@@ -463,7 +463,8 @@ impl Document {
     /// whose editor shows it and the cursor offset in that section's text.
     /// Heading units open their own section at offset 0; offsets outside every
     /// block (the preamble, generated furniture, separators) have no editor
-    /// location and return `None`.
+    /// location and return `None`. An offset exactly at a block's end maps to
+    /// that block's end, so a caret after its last word still resolves.
     pub(crate) fn locate_generated_offset(
         &self,
         generated: &Generated,
@@ -472,7 +473,13 @@ impl Document {
         let mapping = generated
             .blocks
             .iter()
-            .find(|mapping| mapping.range.contains(&offset))?;
+            .find(|mapping| mapping.range.contains(&offset))
+            .or_else(|| {
+                generated
+                    .blocks
+                    .iter()
+                    .find(|mapping| !mapping.range.is_empty() && mapping.range.end == offset)
+            })?;
         let index = self
             .blocks
             .iter()
@@ -735,6 +742,40 @@ impl Document {
 
 fn is_built_in_package(name: &str, amsmath: bool) -> bool {
     matches!(name, "geometry" | "fontspec" | "unicode-math") || (amsmath && name == "amsmath")
+}
+
+/// The caret at the end of `word` within `range` of `source`: the
+/// word-boundary occurrence nearest `expected`, or `range.start` when the word
+/// does not occur as a standalone word. Matches inside longer words or command
+/// names (a preceding `\`) are skipped.
+pub(crate) fn find_word_caret(
+    source: &str,
+    range: Range<usize>,
+    word: &str,
+    expected: usize,
+) -> usize {
+    if word.is_empty() || range.start > range.end || range.end > source.len() {
+        return range.start;
+    }
+    let text = &source[range.clone()];
+    let relative = expected.saturating_sub(range.start);
+    let word_char = |c: char| c.is_alphanumeric() || matches!(c, '\'' | '\u{2019}' | '-' | '_');
+    let mut best: Option<(usize, usize)> = None;
+    for (at, _) in text.match_indices(word) {
+        let before = text[..at].chars().next_back();
+        let after = text[at + word.len()..].chars().next();
+        if before.is_some_and(|c| word_char(c) || c == '\\') {
+            continue;
+        }
+        if after.is_some_and(word_char) {
+            continue;
+        }
+        let distance = at.abs_diff(relative);
+        if best.is_none_or(|(best_distance, _)| distance < best_distance) {
+            best = Some((distance, at + word.len()));
+        }
+    }
+    best.map_or(range.start, |(_, end)| range.start + end)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -2431,6 +2472,34 @@ mod tests {
     }
 
     #[test]
+    fn word_caret_chooses_the_boundary_occurrence_nearest_the_hint() {
+        let source = "alpha body beta body word";
+        let range = 0..source.len();
+        // The second "body" ends at 20, the first at 10.
+        assert_eq!(find_word_caret(source, range.clone(), "body", 17), 20);
+        assert_eq!(find_word_caret(source, range.clone(), "body", 0), 10);
+        // Matches inside longer words are skipped; the caret lands at the end.
+        let source = "bodywork body";
+        assert_eq!(
+            find_word_caret(source, 0..source.len(), "body", 0),
+            "bodywork body".len()
+        );
+        // Matches inside command names are skipped; braced arguments are not.
+        let source = "\\emph{body}";
+        assert_eq!(find_word_caret(source, 0..source.len(), "emph", 0), 0);
+        assert_eq!(
+            find_word_caret(source, 0..source.len(), "body", 0),
+            "\\emph{".len() + "body".len()
+        );
+        // Missing and empty words fall back to the range start.
+        assert_eq!(find_word_caret(source, 0..source.len(), "missing", 3), 0);
+        assert_eq!(find_word_caret(source, 0..source.len(), "", 3), 0);
+        // Searches only within the range.
+        let source = "xx body yy";
+        assert_eq!(find_word_caret(source, 3..8, "body", 3), 3 + 4);
+    }
+
+    #[test]
     fn generated_offsets_locate_the_owning_section_and_cursor() {
         let mut document = Document::new();
         document.blocks = [
@@ -2481,6 +2550,15 @@ mod tests {
         // Generated furniture outside every block has no editor location.
         assert_eq!(located(&document, r"\documentclass"), None);
         assert_eq!(located(&document, r"\end{document}"), None);
+
+        // An offset exactly at a block's end maps to that block's end, so a
+        // caret after its last word still resolves.
+        let generated = document.generate();
+        let end = generated.blocks[0].range.end;
+        assert_eq!(
+            document.locate_generated_offset(&generated, end),
+            Some((None, "front matter word".len()))
+        );
     }
 
     #[test]

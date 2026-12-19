@@ -79,6 +79,91 @@ const SECOND: RowPlacement = RowPlacement {
     baseline: 4200,
 };
 
+fn glyph(x: f32, advance: f32, code: u32) -> Mark {
+    Mark::Glyph {
+        space: GlyphSpace { x, ..glyph_space() },
+        outline: Arc::from(Vec::new()),
+        ink: Ink(0., 0., 0.),
+        code,
+        advance,
+    }
+}
+
+fn glyph_marks(glyphs: Vec<Mark>) -> Marks {
+    Marks {
+        list: Arc::from(glyphs),
+        records: 0,
+        segments: 0,
+    }
+}
+
+#[test]
+fn word_at_marks_finds_the_clicked_word() {
+    // em is 10, so gaps beyond 1.5 pixels start a new word.
+    let marks = glyph_marks(vec![
+        glyph(10., 7., 'h' as u32),
+        glyph(17., 5., 'i' as u32),
+        glyph(26.4, 7., 0xFB01), // the fi ligature
+    ]);
+    assert_eq!(word_at_marks(&marks, 12.), Some("hi".into()));
+    assert_eq!(word_at_marks(&marks, 30.), Some("fi".into()));
+    // A click in the gap chooses the nearer run.
+    assert_eq!(word_at_marks(&marks, 23.), Some("hi".into()));
+    assert_eq!(word_at_marks(&marks, 25.), Some("fi".into()));
+
+    // Quotes and dashes map back to their LaTeX source forms.
+    let marks = glyph_marks(vec![
+        glyph(10., 3., 'd' as u32),
+        glyph(13., 7., 'o' as u32),
+        glyph(20., 6., 'n' as u32),
+        glyph(26., 3., 0x2019),
+        glyph(29., 5., 't' as u32),
+        glyph(38.4, 6., 0x2013),
+    ]);
+    assert_eq!(word_at_marks(&marks, 15.), Some("don't".into()));
+    assert_eq!(word_at_marks(&marks, 40.), Some("--".into()));
+
+    // A glyph without a printable code invalidates its word.
+    let marks = glyph_marks(vec![glyph(10., 7., 'h' as u32), glyph(17., 5., 0)]);
+    assert_eq!(word_at_marks(&marks, 12.), None);
+    let marks = glyph_marks(vec![glyph(10., 7., 7)]);
+    assert_eq!(word_at_marks(&marks, 12.), None);
+    assert_eq!(word_at_marks(&glyph_marks(vec![]), 12.), None);
+}
+
+#[test]
+fn hit_reports_the_row_and_its_word() {
+    let page = old_page();
+    let hit = page.hit(point(px(sp(600)), px(sp(2500)))).unwrap();
+    assert_eq!((hit.unit, hit.row), (17, 1));
+    assert_eq!(hit.word, None); // rule-only rows carry no glyphs
+    let hit = page.hit(point(px(sp(600)), px(sp(5500)))).unwrap();
+    assert_eq!((hit.unit, hit.row), (20, 1));
+    assert!(page.hit(point(px(sp(600)), px(sp(100)))).is_none());
+
+    let provisional = page
+        .replace_provisional_unit(
+            17,
+            &edited_paragraph(),
+            &[FIRST, SECOND],
+            &mut FontCache::default(),
+        )
+        .unwrap();
+    let hit = provisional.hit(point(px(sp(600)), px(sp(2500)))).unwrap();
+    assert_eq!((hit.unit, hit.row), (17, 0));
+}
+
+#[test]
+fn unit_row_geometries_lists_a_units_rows_in_order() {
+    let page = old_page();
+    assert_eq!(
+        page.unit_row_geometries(17),
+        vec![(1, sp(500), sp(2000)), (2, sp(510), sp(2000))]
+    );
+    assert_eq!(page.unit_row_geometries(20), vec![(1, sp(500), sp(2000))]);
+    assert!(page.unit_row_geometries(99).is_empty());
+}
+
 #[test]
 fn unit_at_hit_tests_rows_topmost_first() {
     let old = old_page();
@@ -756,6 +841,8 @@ fn dense_page_repaints_through_the_svg_atlas(cx: &mut gpui::TestAppContext) {
             },
             outline: outlines[i % 50].clone(),
             ink: Ink(0., 0., 0.),
+            code: 'a' as u32,
+            advance: 5.0,
         });
     }
     let page = Arc::new(Page {

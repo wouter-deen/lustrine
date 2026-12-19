@@ -1842,7 +1842,9 @@ fn locate_answers_open_the_section_and_place_the_cursor(cx: &mut TestAppContext)
         })
     });
     cx.update(|window, cx| {
-        workspace.update(cx, |view, cx| view.jump_to_source_range(offset, window, cx));
+        workspace.update(cx, |view, cx| {
+            view.jump_to_located(offset..offset, None, 0., window, cx)
+        });
     });
     cx.run_until_parked();
     cx.update(|window, cx| {
@@ -1854,13 +1856,38 @@ fn locate_answers_open_the_section_and_place_the_cursor(cx: &mut TestAppContext)
         assert!(editor.focus_handle(cx).is_focused(window));
     });
 
+    // A hit word places the cursor at its end, choosing among repeated words by
+    // the click's progress through the paragraph.
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            let generated = view.history.document().generate();
+            let start = generated.source.find("alpha body").unwrap();
+            let end = generated.source.find("word").unwrap() + "word".len();
+            view.jump_to_located(start..end, Some("body"), 0.64, window, cx);
+            assert_eq!(view.selected_section(), Some(methods));
+            // The second "body" (in "beta body word") ends at editor offset 20.
+            assert_eq!(view.source_editor().read(cx).selected_range(), 20..20);
+            view.jump_to_located(start..end, Some("body"), 0.1, window, cx);
+            // Early progress chooses the first "body", ending at offset 10.
+            assert_eq!(view.source_editor().read(cx).selected_range(), 10..10);
+            // A word that does not occur falls back to the range start.
+            view.jump_to_located(start..end, Some("missing"), 0.5, window, cx);
+            assert_eq!(view.source_editor().read(cx).selected_range(), 0..0);
+        });
+    });
+
     // A matching pending answer jumps; a stale revision or unknown id does not.
     cx.update(|window, cx| {
         workspace.update(cx, |view, cx| {
             let generated = view.history.document().generate();
             let deep = generated.source.find("deep word").unwrap();
             let revision = view.source_revision;
-            view.pending_locate = Some(super::PendingLocate { id: 7, revision });
+            view.pending_locate = Some(super::PendingLocate {
+                id: 7,
+                revision,
+                word: None,
+                progress: 0.,
+            });
             view.receive_located(7, Located::Source(deep..deep + 4), window, cx);
             assert_eq!(view.selected_section(), Some(results));
             assert_eq!(view.source_editor().read(cx).selected_range(), 0..0);
@@ -1869,10 +1896,17 @@ fn locate_answers_open_the_section_and_place_the_cursor(cx: &mut TestAppContext)
             view.pending_locate = Some(super::PendingLocate {
                 id: 8,
                 revision: revision + 1,
+                word: None,
+                progress: 0.,
             });
             view.receive_located(8, Located::Source(deep..deep + 4), window, cx);
             assert_eq!(view.selected_section(), None);
-            view.pending_locate = Some(super::PendingLocate { id: 9, revision });
+            view.pending_locate = Some(super::PendingLocate {
+                id: 9,
+                revision,
+                word: None,
+                progress: 0.,
+            });
             view.receive_located(10, Located::Source(deep..deep + 4), window, cx);
             assert_eq!(view.selected_section(), None);
             view.receive_located(9, Located::Unmapped, window, cx);

@@ -1055,3 +1055,68 @@ fn real_rtex_locate_queries_map_preview_rows_to_source() {
         );
     });
 }
+
+#[test]
+#[ignore = "requires rtex 0.0.9 and provisioned TeX Live"]
+fn real_rtex_double_click_words_map_to_their_source_end() {
+    run(async {
+        const TEXT: &str = "\\documentclass{article}\n\\pagestyle{empty}\n\\begin{document}\nA short paragraph with a quiet ending. Another quiet word here.\n\\end{document}";
+        let (updates, incoming) = watch::channel(Source {
+            revision: 10,
+            text: TEXT.into(),
+        });
+        let (events, mut outgoing) = mpsc::channel(16);
+        let (locate_tx, locate_rx) = mpsc::channel(4);
+        let session = tokio::spawn(run_live(incoming, events, Some(locate_rx), None));
+        let mut pages = BTreeMap::new();
+        settle(&mut outgoing, &mut pages, 10, false).await;
+        let page = crate::render::Page::decode(pages[&1].dl.clone()).unwrap();
+
+        // Hit the first "quiet" (the second occurs later in the same paragraph).
+        let (_, x, baseline) = page
+            .debug_glyphs()
+            .into_iter()
+            .find(|(code, ..)| *code == 'q' as u32)
+            .expect("a q glyph");
+        let hit = page
+            .hit(gpui::point(gpui::px(x + 1.), gpui::px(baseline - 2.)))
+            .expect("the row hit");
+        assert_eq!(hit.word.as_deref(), Some("quiet"));
+
+        // The located span plus the word place the caret after "quiet".
+        locate_tx
+            .send(LocateQuery {
+                id: 1,
+                unit: hit.unit,
+            })
+            .await
+            .unwrap();
+        let range = loop {
+            match outgoing.recv().await.unwrap() {
+                LiveEvent::Located {
+                    id: 1,
+                    result: Located::Source(range),
+                } => break range,
+                LiveEvent::Located { id: 1, .. } => panic!("the row did not map"),
+                _ => {}
+            }
+        };
+        let caret = crate::document::find_word_caret(TEXT, range.clone(), "quiet", range.start);
+        assert!(
+            TEXT[..caret].ends_with("quiet"),
+            "caret {caret} in {:?} did not follow a quiet",
+            &TEXT[range]
+        );
+        // The repeated word resolves to the first occurrence at low progress.
+        assert_eq!(&TEXT[caret - "quiet".len()..caret], "quiet");
+        drop(locate_tx);
+        drop(updates);
+        assert_eq!(
+            timeout(Duration::from_secs(4), session)
+                .await
+                .unwrap()
+                .unwrap(),
+            Ok(())
+        );
+    });
+}
