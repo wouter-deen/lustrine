@@ -80,6 +80,42 @@ const SECOND: RowPlacement = RowPlacement {
 };
 
 #[test]
+fn unit_at_hit_tests_rows_topmost_first() {
+    let old = old_page();
+    let at = |x: i32, y: i32| old.unit_at(point(px(sp(x)), px(sp(y))));
+
+    // Row bounds run from baseline - h to baseline + d.
+    assert_eq!(at(600, 2500), Some(17));
+    assert_eq!(at(600, 3700), Some(17));
+    assert_eq!(at(600, 5500), Some(20));
+    // Page furniture (`other`), unit-less rows, and gaps between rows own no unit.
+    assert_eq!(at(60, 60), None);
+    assert_eq!(at(600, 5000), None);
+    assert_eq!(at(600, 100), None);
+
+    let furniture = Page::decode(page(
+        json!([row(0, 0, 500, 3000, json!([["r", 505, 2990, 100, 8]]))]),
+        json!([]),
+    ))
+    .unwrap();
+    assert_eq!(furniture.unit_at(point(px(sp(600)), px(sp(2500)))), None);
+
+    // A provisional overlay paints over its unit's rows and locates as them.
+    let provisional = old
+        .replace_provisional_unit(
+            17,
+            &edited_paragraph(),
+            &[FIRST, SECOND],
+            &mut FontCache::default(),
+        )
+        .unwrap();
+    let at = |x: i32, y: i32| provisional.unit_at(point(px(sp(x)), px(sp(y))));
+    assert_eq!(at(600, 2500), Some(17));
+    assert_eq!(at(600, 3700), Some(17));
+    assert_eq!(at(600, 5500), Some(20));
+}
+
+#[test]
 fn replacement_translates_rows_and_shares_unaffected_marks() {
     let old = old_page();
     assert!(old.contains_unit(17));

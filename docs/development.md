@@ -163,6 +163,10 @@ From a management page, click the search icon next to the project name. Search f
 
 In a project with several sections and nested headings, drag a section row to the top or bottom edge of another row to place it before or after that entire branch. Drop on the center of a row to make it the last child, or on the document root to make it the last top-level section. Check that edge drops show an insertion line and nesting highlights the whole row. Confirm that a collapsed destination opens and the source and all descendants move together. The open editor should stay on the same section. Try dropping onto the dragged row or one of its descendants, or nesting a branch beyond the three heading levels; none should change the document. Use Undo and Redo with the tree focused, then save and reopen the project to check the resulting order.
 
+### Preview reverse search
+
+With live preview running on a trusted project, double-click a word in a typeset paragraph. The editor switches to the section that owns the paragraph and places the cursor at the start of its source; the outline selection follows. Double-click a section title to open that section, and a word in the root front matter to open the root. While the preview compiles a newer revision than the document, or after pausing, answers that no longer match the document are discarded. PDF-fallback pages, pages marked unavailable, words typeset from `\input`-ed files of an imported project, and generated content outside the editable blocks (the title page, an automatic bibliography) do not jump. The cursor lands at the start of the clicked paragraph's source span, not at the exact word.
+
 ## Phase 2 review walkthrough
 
 Historical v0.1.0 / Phase 2 review instructions retained for context; use the v0.2.0 walkthrough above for the current release. Use disposable files and a separate `LUSTRINE_DATA_DIR` if you want to test without affecting existing local state. Use only trusted source for preview or PDF export: LuaLaTeX is not sandboxed.

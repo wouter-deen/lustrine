@@ -56,7 +56,7 @@ use gpui_kit::{
 
 use crate::{
     document::{Document, History},
-    engine::Source,
+    engine::{LocateQuery, Located, Source},
     latex_project::Bundle,
     preview::{self, Drawing, Frame, PreparedPage, Timing, Update},
 };
@@ -97,6 +97,8 @@ pub(crate) struct Workspace {
     session: u64,
     zoom: usize,
     scroll: VirtualListScrollHandle,
+    locate_request: u64,
+    pending_locate: Option<PendingLocate>,
     flight: Rc<RefCell<Option<Compilation>>>,
     stopping: Rc<RefCell<Vec<oneshot::Receiver<()>>>>,
 }
@@ -138,8 +140,15 @@ impl EditTarget {
 struct Compilation {
     awaiting_frame: bool,
     source: watch::Sender<Source>,
+    locate: mpsc::Sender<LocateQuery>,
     done: oneshot::Receiver<()>,
     bundle: Option<Arc<Bundle>>,
+}
+
+#[derive(Clone, Copy)]
+struct PendingLocate {
+    id: u64,
+    revision: u64,
 }
 
 impl Workspace {
@@ -228,6 +237,8 @@ impl Workspace {
             session: 0,
             zoom: DEFAULT_ZOOM,
             scroll: VirtualListScrollHandle::new(),
+            locate_request: 0,
+            pending_locate: None,
             flight,
             stopping,
         }
@@ -443,6 +454,7 @@ impl Workspace {
         self.message = None;
         let session = self.session;
         let (source, input) = watch::channel(self.source());
+        let (locate, locate_rx) = mpsc::channel(4);
         let bundle = self.history.document().latex_project.clone();
         let staged = bundle.clone();
         let (complete, done) = oneshot::channel();
@@ -458,6 +470,7 @@ impl Workspace {
                         runtime.block_on(preview::run_project(
                             input,
                             output.clone(),
+                            Some(locate_rx),
                             staged.as_deref(),
                         ))
                     });
@@ -469,6 +482,7 @@ impl Workspace {
                 self.flight.replace(Some(Compilation {
                     awaiting_frame: true,
                     source,
+                    locate,
                     done,
                     bundle,
                 }));
@@ -503,9 +517,53 @@ impl Workspace {
         if self.session != session {
             return false;
         }
-        self.receive(update, window);
+        match update {
+            Update::Located { id, result } => self.receive_located(id, result, window, cx),
+            update => self.receive(update, window),
+        }
         cx.notify();
         true
+    }
+
+    /// Applies a locate answer while the document is unchanged since the query.
+    fn receive_located(
+        &mut self,
+        id: u64,
+        result: Located,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.pending_locate else {
+            return;
+        };
+        if pending.id != id || pending.revision != self.source_revision {
+            return;
+        }
+        self.pending_locate = None;
+        let Located::Source(range) = result else {
+            return;
+        };
+        self.jump_to_source_range(range.start, window, cx);
+    }
+
+    /// Queries the engine for the source of a double-clicked preview row.
+    fn locate_preview_unit(&mut self, unit: i64) {
+        if self.projects.edits_blocked() {
+            return;
+        }
+        self.locate_request += 1;
+        let id = self.locate_request;
+        let sent = self
+            .flight
+            .borrow()
+            .as_ref()
+            .is_some_and(|flight| flight.locate.try_send(LocateQuery { id, unit }).is_ok());
+        if sent {
+            self.pending_locate = Some(PendingLocate {
+                id,
+                revision: self.source_revision,
+            });
+        }
     }
 
     fn receive(&mut self, update: Update, window: &mut Window) {
@@ -845,6 +903,7 @@ impl Workspace {
         let pages = frame.pages.clone();
         let revision = self.source_revision;
         let scale = ZOOM[self.zoom];
+        let workspace = cx.weak_entity();
         let row_width = pages
             .iter()
             .fold(self.scroll.bounds().size.width, |width, page| {
@@ -866,7 +925,14 @@ impl Workspace {
                     move |_, range, _, _| {
                         range
                             .map(|index| {
-                                preview_page(index, &pages[index], row_width, scale, revision)
+                                preview_page(
+                                    index,
+                                    &pages[index],
+                                    row_width,
+                                    scale,
+                                    revision,
+                                    workspace.clone(),
+                                )
                             })
                             .collect()
                     },
@@ -1308,10 +1374,17 @@ fn preview_page(
     row_width: Pixels,
     scale: f32,
     source_revision: u64,
+    workspace: WeakEntity<Workspace>,
 ) -> gpui_kit::Div {
     let (width, height) = (px(page.size.0 * scale), px(page.size.1 * scale));
     let content = match &page.drawing {
-        Drawing::Native(page) => page.at_scale(scale).into_any_element(),
+        Drawing::Native(page) => {
+            let workspace = workspace.clone();
+            page.at_scale_locatable(scale, move |unit, _, _, cx| {
+                let _ = workspace.update(cx, |view, _| view.locate_preview_unit(unit));
+            })
+            .into_any_element()
+        }
         Drawing::Pdf { image, revision } => div()
             .size_full()
             .bg(rgb(0xffffff))
@@ -1351,6 +1424,7 @@ fn preview_page(
                 .w(width)
                 .h(height)
                 .shadow_sm()
+                .debug_selector(move || format!("preview-page-{index}"))
                 .child(content),
         )
 }

@@ -102,6 +102,7 @@ async fn real_rtex_typing_pipeline() {
                     }
                 },
                 Update::Status { message, .. } => eprintln!("benchmark status: {message}"),
+                Update::Located { .. } => {}
                 Update::Stopped(result) => panic!("preview stopped: {result:?}"),
             },
         }

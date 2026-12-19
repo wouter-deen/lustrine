@@ -5,12 +5,14 @@ mod graphics;
 use std::{
     collections::HashMap,
     hash::{Hash as _, Hasher as _},
+    rc::Rc,
     sync::{Arc, Mutex},
 };
 
 use gpui_kit::{
-    App, Bounds, ContentMask, Corners, Hsla, IntoElement, Pixels, RenderImage, Rgba, SharedString,
-    Styled as _, TransformationMatrix, Window, canvas, fill, point, px, rgb, size,
+    App, Bounds, ContentMask, Corners, DispatchPhase, Hitbox, HitboxBehavior, Hsla, IntoElement,
+    MouseButton, MouseDownEvent, Pixels, Point, RenderImage, Rgba, SharedString, Styled as _,
+    TransformationMatrix, Window, canvas, fill, point, px, rgb, size,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -144,6 +146,10 @@ impl Rect {
             && other.x < self.x + self.w
             && self.y < other.y + other.h
             && other.y < self.y + self.h
+    }
+
+    fn contains(self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
     }
 }
 
@@ -447,6 +453,10 @@ fn check_complexity(records: usize, segments: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// A double-click report: the painted row's capture unit and the click point
+/// in unscaled page coordinates.
+type LocateCallback = dyn Fn(i64, Point<Pixels>, &mut Window, &mut App);
+
 impl Page {
     #[cfg(test)]
     pub(crate) fn decode(value: Value) -> Result<Self, String> {
@@ -529,6 +539,29 @@ impl Page {
     /// `unit` is the capture ID on the page lines, not the session's source `par_id`.
     pub(crate) fn contains_unit(&self, unit: i64) -> bool {
         unit > 0 && self.rows.iter().any(|row| row.unit == unit)
+    }
+
+    /// The capture unit painted at a page-local logical point (unscaled pixels,
+    /// y down from the page's top left), topmost first, mirroring `paint`.
+    pub(crate) fn unit_at(&self, point: Point<Pixels>) -> Option<i64> {
+        let (x, y) = (f32::from(point.x), f32::from(point.y));
+        for paragraph in self.provisional.iter().rev() {
+            if paragraph.area.contains(x, y) {
+                return Some(paragraph.unit);
+            }
+        }
+        self.rows
+            .iter()
+            .rev()
+            .find(|row| {
+                row.unit > 0
+                    && !self.provisional.iter().any(|p| p.unit == row.unit)
+                    && row
+                        .geometry
+                        .bounds_at(row.geometry.x, row.geometry.y)
+                        .contains(x, y)
+            })
+            .map(|row| row.unit)
     }
 
     pub(crate) fn anchored_unit(&self, placements: &[RowPlacement]) -> Option<i64> {
@@ -787,7 +820,26 @@ impl Page {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // Kept for render benchmarks.
     pub(crate) fn at_scale(self: &Arc<Self>, scale: f32) -> impl IntoElement {
+        self.scaled(scale, None)
+    }
+
+    /// Like `at_scale`, but a left-button double-click on a painted row reports
+    /// the row's capture unit and the click point in unscaled page coordinates.
+    pub(crate) fn at_scale_locatable(
+        self: &Arc<Self>,
+        scale: f32,
+        on_locate: impl Fn(i64, Point<Pixels>, &mut Window, &mut App) + 'static,
+    ) -> impl IntoElement {
+        self.scaled(scale, Some(Rc::new(on_locate)))
+    }
+
+    fn scaled(
+        self: &Arc<Self>,
+        scale: f32,
+        on_locate: Option<Rc<LocateCallback>>,
+    ) -> impl IntoElement {
         let page = self.clone();
         let (w, h) = self.logical_size();
         let (w, h) = (w * scale, h * scale);
@@ -796,9 +848,14 @@ impl Page {
         } else {
             (0., 0.)
         };
+        let prepaint_locate = on_locate.clone();
         canvas(
-            |_, _, _| (),
-            move |bounds, (), window, cx| {
+            move |bounds, window, _| {
+                let hitbox =
+                    prepaint_locate.map(|_| window.insert_hitbox(bounds, HitboxBehavior::Normal));
+                (bounds, hitbox)
+            },
+            move |_, (bounds, hitbox): (Bounds<Pixels>, Option<Hitbox>), window, cx| {
                 if w > 0. && h > 0. {
                     page.paint(
                         Bounds::new(bounds.origin, size(px(w), px(h))),
@@ -806,6 +863,27 @@ impl Page {
                         window,
                         cx,
                     );
+                }
+                if let (Some(hitbox), Some(on_locate)) = (hitbox, on_locate) {
+                    window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Bubble
+                            && event.button == MouseButton::Left
+                            && event.click_count >= 2
+                            && scale > 0.
+                            && hitbox.id.is_hovered(window)
+                        {
+                            let x = (f32::from(event.position.x)
+                                - f32::from(hitbox.bounds.origin.x))
+                                / scale;
+                            let y = (f32::from(event.position.y)
+                                - f32::from(hitbox.bounds.origin.y))
+                                / scale;
+                            let point = point(px(x), px(y));
+                            if let Some(unit) = page.unit_at(point) {
+                                on_locate(unit, point, window, cx);
+                            }
+                        }
+                    });
                 }
             },
         )

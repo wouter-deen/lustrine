@@ -1,5 +1,5 @@
 use super::*;
-use std::{future::pending, io::Read, sync::Arc};
+use std::{future::pending, io::Read, ops::Range, sync::Arc};
 use tokio::{
     io::AsyncWrite,
     sync::{mpsc, watch},
@@ -19,6 +19,21 @@ const REQUEST_LAYOUT: &[u8] = b"{\"cmd\":\"request_layout\"}\n";
 pub(crate) struct Source {
     pub(crate) revision: u64,
     pub(crate) text: String,
+}
+
+/// A host request to map a preview row's capture unit back to its source.
+#[derive(Debug)]
+pub(crate) struct LocateQuery {
+    pub(crate) id: u64,
+    pub(crate) unit: i64,
+}
+
+/// The source range a capture unit maps to, in the host's unguarded entry text.
+#[derive(Debug)]
+pub(crate) enum Located {
+    Source(Range<usize>),
+    /// No installed unit, unambiguous span, or entry-file mapping for the unit.
+    Unmapped,
 }
 
 #[derive(Debug)]
@@ -53,6 +68,11 @@ pub(crate) enum LiveEvent {
         revision: u64,
         message: String,
     },
+    /// Answer to a `LocateQuery`, out of band from frames.
+    Located {
+        id: u64,
+        result: Located,
+    },
 }
 
 #[derive(Debug)]
@@ -72,18 +92,21 @@ pub(crate) struct LiveFragment {
 
 /// Must be polled on a Tokio runtime with I/O and time enabled, off the UI thread.
 /// Source must be trusted, as with `typeset`. Dropping the watch sender stops the session.
+/// `locate` is optional: without it, capture units cannot be mapped back to source.
 pub(crate) async fn run_live(
     mut updates: watch::Receiver<Source>,
     events: mpsc::Sender<LiveEvent>,
+    mut locate: Option<mpsc::Receiver<LocateQuery>>,
     bundle: Option<&Bundle>,
 ) -> Result<(), String> {
     let mut stop_updates = updates.clone();
     let graphics_preamble = bundle.map_or("", Bundle::graphics_preamble);
-    let (initial_revision, initial_text) = {
+    let (initial_revision, initial_text, initial_len) = {
         let source = updates.borrow_and_update();
         (
             source.revision,
             guarded_source(&source.text, graphics_preamble),
+            source.text.len(),
         )
     };
     let mut failure_revision = initial_revision;
@@ -96,7 +119,9 @@ pub(crate) async fn run_live(
         () = events.closed() => Ok(()),
         result = async {
             emit(&events, status(initial_revision, "Starting rtex…".into())).await?;
-            let project = project.insert(TempProject::prepare_guarded(initial_text?, bundle)?);
+            let initial_text = initial_text?;
+            let sent_prefix = initial_text.len() - initial_len;
+            let project = project.insert(TempProject::prepare_guarded(initial_text, bundle)?);
             let support = if let Some(bundle) = bundle {
                 bundle.prepare_preview_graphics(&project.project).await?;
                 Some(compat::support_dir(project).await?)
@@ -115,7 +140,10 @@ pub(crate) async fn run_live(
             let mut dialogue = Dialogue::new(initial_revision, &events);
             dialogue.main = &project.main;
             dialogue.graphics_preamble = graphics_preamble;
-            let result = dialogue.run(&mut wire, &mut updates, &mut failure_revision).await;
+            dialogue.sent_prefix = sent_prefix;
+            let result = dialogue
+                .run(&mut wire, &mut updates, &mut locate, &mut failure_revision)
+                .await;
             child.stdin = Some(wire.writer);
             result
         } => result,
@@ -158,6 +186,9 @@ struct Dialogue<'a> {
     events: &'a mpsc::Sender<LiveEvent>,
     main: &'a str,
     graphics_preamble: &'a str,
+    /// Bytes the guard prefix adds to the entry text rtex last received, so span
+    /// ranges can be translated back to the host's unguarded source.
+    sent_prefix: usize,
     revisions: BTreeMap<u64, u64>,
     server_revision: u64,
     last_client_update: u64,
@@ -176,6 +207,7 @@ impl<'a> Dialogue<'a> {
             events,
             main: "main.tex",
             graphics_preamble: "",
+            sent_prefix: 0,
             revisions: BTreeMap::from([(1, revision)]),
             server_revision: 1,
             last_client_update: revision,
@@ -193,6 +225,7 @@ impl<'a> Dialogue<'a> {
         &mut self,
         wire: &mut Wire<'_, impl AsyncBufRead + Unpin, impl AsyncWrite + Unpin>,
         updates: &mut watch::Receiver<Source>,
+        locate: &mut Option<mpsc::Receiver<LocateQuery>>,
         failure_revision: &mut u64,
     ) -> Result<(), String> {
         let mut request_layout_at = None;
@@ -204,9 +237,13 @@ impl<'a> Dialogue<'a> {
                 }
                 changed = updates.changed(), if !self.waiting_for_context => {
                     if changed.is_err() { return Ok(()); }
-                    let (revision, text) = {
+                    let (revision, text, unguarded_len) = {
                         let source = updates.borrow_and_update();
-                        (source.revision, guarded_source(&source.text, self.graphics_preamble))
+                        (
+                            source.revision,
+                            guarded_source(&source.text, self.graphics_preamble),
+                            source.text.len(),
+                        )
                     };
                     if revision <= self.last_client_update { continue; }
                     self.last_client_update = revision;
@@ -217,6 +254,7 @@ impl<'a> Dialogue<'a> {
                             continue;
                         }
                     };
+                    self.sent_prefix = text.len() - unguarded_len;
                     *failure_revision = revision;
                     self.submitted_edit = true;
                     let command = serde_json::json!({"cmd": "set_document", "path": self.main, "text": text});
@@ -258,6 +296,22 @@ impl<'a> Dialogue<'a> {
                     let (_, deferred) = wire.exchange(REQUEST_LAYOUT, "request_layout").await?;
                     self.replay(deferred).await?;
                 }
+                query = async {
+                    match locate.as_mut() {
+                        Some(locate) => locate.recv().await,
+                        None => pending().await,
+                    }
+                } => {
+                    let Some(query) = query else { return Ok(()); };
+                    // A failed lookup must not stop the session over a double-click;
+                    // a broken wire surfaces on the next frame read or exchange.
+                    let (result, deferred) = self
+                        .locate(wire, &query)
+                        .await
+                        .unwrap_or((Located::Unmapped, Vec::new()));
+                    self.replay(deferred).await?;
+                    emit(self.events, LiveEvent::Located { id: query.id, result }).await?;
+                }
                 frame = wire.frame() => {
                     let (input, _) = frame?;
                     match input {
@@ -267,6 +321,61 @@ impl<'a> Dialogue<'a> {
                 }
             }
         }
+    }
+
+    /// Maps a preview row's capture unit to its source span in the entry file.
+    /// The unit binding comes from the installed layout; the span range from the
+    /// current segmentation, whose IDs stay stable across edits that leave the
+    /// span's content unchanged. Ranges are translated out of the guard prefix.
+    async fn locate(
+        &self,
+        wire: &mut Wire<'_, impl AsyncBufRead + Unpin, impl AsyncWrite + Unpin>,
+        query: &LocateQuery,
+    ) -> Result<(Located, Vec<WireEvent>), String> {
+        if self.waiting_for_context {
+            // rtex holds an older entry text than the host; ranges would not
+            // line up with the editor.
+            return Ok((Located::Unmapped, Vec::new()));
+        }
+        let (reply, mut deferred) =
+            send_command(wire, serde_json::json!({"cmd": "units"}), "units").await?;
+        let Reply::Units { units } = reply else {
+            unreachable!("checked by exchange")
+        };
+        let Some(unit) = units.iter().find(|unit| unit.uid == query.unit) else {
+            return Ok((Located::Unmapped, deferred));
+        };
+        let Some(span_id) = unit.span else {
+            return Ok((Located::Unmapped, deferred));
+        };
+        let file = unit.file.as_deref().unwrap_or("./main.tex");
+        if normalize_path(file) != normalize_path(self.main) {
+            // Units from \input-ed files have no block mapping on the host.
+            return Ok((Located::Unmapped, deferred));
+        }
+        let (reply, more) = send_command(
+            wire,
+            serde_json::json!({"cmd": "spans", "path": self.main}),
+            "spans",
+        )
+        .await?;
+        deferred.extend(more);
+        let Reply::Spans { spans } = reply else {
+            unreachable!("checked by exchange")
+        };
+        let Some(span) = spans.iter().find(|span| span.id == span_id) else {
+            return Ok((Located::Unmapped, deferred));
+        };
+        let located = span
+            .range
+            .start
+            .checked_sub(self.sent_prefix)
+            .zip(span.range.end.checked_sub(self.sent_prefix))
+            .filter(|(start, end)| start <= end)
+            .map_or(Located::Unmapped, |(start, end)| {
+                Located::Source(start..end)
+            });
+        Ok((located, deferred))
     }
 
     async fn replay(&mut self, deferred: Vec<WireEvent>) -> Result<(), String> {
@@ -411,6 +520,28 @@ async fn layout_timeout(deadline: Option<Instant>) {
     }
 }
 
+/// Sends one JSON command and waits for its reply, deferring intervening events.
+async fn send_command(
+    wire: &mut Wire<'_, impl AsyncBufRead + Unpin, impl AsyncWrite + Unpin>,
+    value: serde_json::Value,
+    name: &str,
+) -> Result<(Reply, Vec<WireEvent>), String> {
+    let mut line = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
+    line.push(b'\n');
+    wire.exchange(&line, name).await
+}
+
+/// Project-relative path comparison: rtex reports capture files as TeX saw
+/// them, which can carry a leading `./` or platform separators.
+fn normalize_path(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    let mut stripped = path.as_str();
+    while let Some(rest) = stripped.strip_prefix("./") {
+        stripped = rest;
+    }
+    stripped.to_string()
+}
+
 fn summaries(items: &[Diagnostic]) -> Vec<String> {
     items
         .iter()
@@ -551,7 +682,27 @@ fn narrow_coordinates(values: Vec<i64>) -> Option<Vec<i32>> {
 enum Reply {
     SetDocument { result: EditResult },
     RequestLayout,
+    Units { units: Vec<UnitInfo> },
+    Spans { spans: Vec<SpanInfo> },
     Error { message: String },
+}
+
+/// One installed layout unit (`rtex serve` `units`): the capture ID carried on
+/// page rows, bound to its source span when the mapping is unambiguous.
+#[derive(Deserialize)]
+struct UnitInfo {
+    uid: i64,
+    #[serde(default)]
+    file: Option<String>,
+    #[serde(default)]
+    span: Option<u64>,
+}
+
+/// One source span (`rtex serve` `spans`): a byte range in the file rtex holds.
+#[derive(Deserialize)]
+struct SpanInfo {
+    id: u64,
+    range: Range<usize>,
 }
 
 #[derive(Deserialize)]
@@ -725,6 +876,8 @@ impl<'a, R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Wire<'a, R, W> {
                             (&reply, command),
                             (Reply::SetDocument { .. }, "set_document")
                                 | (Reply::RequestLayout, "request_layout")
+                                | (Reply::Units { .. }, "units")
+                                | (Reply::Spans { .. }, "spans")
                         ) {
                             return Ok((reply, deferred));
                         }

@@ -3,7 +3,7 @@
 
 mod compat;
 mod live;
-pub(crate) use live::{LiveEvent, LiveFragment, LivePage, Source, run_live};
+pub(crate) use live::{LiveEvent, LiveFragment, LivePage, LocateQuery, Located, Source, run_live};
 
 use crate::latex_project::Bundle;
 use serde::{Deserialize, de::IgnoredAny};

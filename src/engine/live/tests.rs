@@ -157,9 +157,10 @@ fn maps_events_before_reply_and_coalesces_while_waiting() {
             ));
             drop(updates);
         };
+        let mut locate = None;
         let (result, ()) = timeout(Duration::from_secs(8), async {
             tokio::join!(
-                dialogue.run(&mut wire, &mut incoming, &mut fault_revision),
+                dialogue.run(&mut wire, &mut incoming, &mut locate, &mut fault_revision),
                 driver
             )
         })
@@ -257,9 +258,10 @@ fn no_context_waits_for_a_layout_then_submits_only_latest_text() {
             ));
             drop(updates);
         };
+        let mut locate = None;
         let (result, ()) = timeout(Duration::from_secs(8), async {
             tokio::join!(
-                dialogue.run(&mut wire, &mut incoming, &mut fault_revision),
+                dialogue.run(&mut wire, &mut incoming, &mut locate, &mut fault_revision),
                 driver
             )
         })
@@ -735,7 +737,7 @@ fn a_closed_watch_does_not_start_rtex_even_with_an_unseen_update() {
             .unwrap();
         drop(updates);
         let (events, mut output) = mpsc::channel(1);
-        assert_eq!(run_live(incoming, events, None).await, Ok(()));
+        assert_eq!(run_live(incoming, events, None, None).await, Ok(()));
         assert!(output.recv().await.is_none());
     });
 }
@@ -758,7 +760,7 @@ fn real_rtex_edits_repairs_and_snapshots_in_one_session() {
             text: DOCUMENT.into(),
         });
         let (events, mut outgoing) = mpsc::channel(16);
-        let session = tokio::spawn(run_live(incoming, events, None));
+        let session = tokio::spawn(run_live(incoming, events, None, None));
         let mut pages = BTreeMap::new();
         let initial_pdf = settle(&mut outgoing, &mut pages, 10, false).await;
         assert!(initial_pdf.is_none());
@@ -868,4 +870,188 @@ async fn settle(
     })
     .await
     .expect("timed out waiting for real rtex layout")
+}
+
+#[test]
+fn locate_queries_map_capture_units_to_deguarded_source_ranges() {
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let (host, child) = tokio::io::duplex(8192);
+        let (host_in, host_out) = tokio::io::split(host);
+        let (child_in, mut child_out) = tokio::io::split(child);
+        let mut commands = BufReader::new(child_in);
+        let (updates, mut incoming) = watch::channel(Source {
+            revision: 10,
+            text: "body".into(),
+        });
+        let (events, mut outgoing) = mpsc::channel(8);
+        let (locate_tx, locate_rx) = mpsc::channel(4);
+        let mut wire = Wire::new(BufReader::new(host_in), host_out, root.path(), root.path());
+        let mut dialogue = Dialogue::new(10, &events);
+        dialogue.sent_prefix = PAGE_ORIGIN_GUARD.len();
+        let mut fault_revision = 10;
+        let mut locate = Some(locate_rx);
+        let driver = async {
+            let units = json!({
+                "reply": "units",
+                "units": [
+                    {"uid": 6, "kind": "par", "file": "./main.tex", "first_line": 1, "last_line": 1, "rows": 1, "span": 41},
+                    {"uid": 7, "kind": "par", "file": "./main.tex", "first_line": 2, "last_line": 2, "rows": 1, "span": 42},
+                    {"uid": 8, "kind": "par", "file": "./chapters/one.tex", "first_line": 1, "last_line": 1, "rows": 1, "span": 43},
+                    {"uid": 9, "kind": "par", "file": "./main.tex", "first_line": 3, "last_line": 3, "rows": 1, "span": null}
+                ]
+            });
+            let spans = json!({
+                "reply": "spans",
+                "spans": [
+                    {"id": 41, "range": {"start": 1000, "end": 1100}, "kind": "Body", "hash": 0, "last_revision": 1},
+                    {"id": 42, "range": {"start": 1200, "end": 1250}, "kind": "Body", "hash": 0, "last_revision": 1}
+                ]
+            });
+            let prefix = PAGE_ORIGIN_GUARD.len();
+
+            locate_tx
+                .send(LocateQuery { id: 1, unit: 7 })
+                .await
+                .unwrap();
+            assert_eq!(command(&mut commands).await, json!({"cmd": "units"}));
+            send_line(&mut child_out, units.clone()).await;
+            assert_eq!(
+                command(&mut commands).await,
+                json!({"cmd": "spans", "path": "main.tex"})
+            );
+            send_line(&mut child_out, spans).await;
+            match outgoing.recv().await.unwrap() {
+                LiveEvent::Located {
+                    id,
+                    result: Located::Source(range),
+                } => {
+                    assert_eq!(id, 1);
+                    assert_eq!(range, 1200 - prefix..1250 - prefix);
+                }
+                event => panic!("unexpected event: {event:?}"),
+            }
+
+            // Unknown units and units without an unambiguous span do not map.
+            for (id, unit) in [(2_u64, 99), (3, 9)] {
+                locate_tx.send(LocateQuery { id, unit }).await.unwrap();
+                assert_eq!(command(&mut commands).await, json!({"cmd": "units"}));
+                send_line(&mut child_out, units.clone()).await;
+                assert!(matches!(
+                    outgoing.recv().await.unwrap(),
+                    LiveEvent::Located {
+                        id: got,
+                        result: Located::Unmapped
+                    } if got == id
+                ));
+            }
+
+            // Units from \input-ed files never reach the spans query.
+            locate_tx
+                .send(LocateQuery { id: 4, unit: 8 })
+                .await
+                .unwrap();
+            assert_eq!(command(&mut commands).await, json!({"cmd": "units"}));
+            send_line(&mut child_out, units).await;
+            assert!(matches!(
+                outgoing.recv().await.unwrap(),
+                LiveEvent::Located {
+                    id: 4,
+                    result: Located::Unmapped
+                }
+            ));
+            assert!(
+                timeout(Duration::from_millis(45), commands.fill_buf())
+                    .await
+                    .is_err()
+            );
+            drop(updates);
+        };
+        let (result, ()) = timeout(Duration::from_secs(8), async {
+            tokio::join!(
+                dialogue.run(&mut wire, &mut incoming, &mut locate, &mut fault_revision),
+                driver
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, Ok(()));
+    });
+}
+
+#[test]
+#[ignore = "requires rtex 0.0.9 and provisioned TeX Live"]
+fn real_rtex_locate_queries_map_preview_rows_to_source() {
+    run(async {
+        let (updates, incoming) = watch::channel(Source {
+            revision: 10,
+            text: DOCUMENT.into(),
+        });
+        let (events, mut outgoing) = mpsc::channel(16);
+        let (locate_tx, locate_rx) = mpsc::channel(4);
+        let session = tokio::spawn(run_live(incoming, events, Some(locate_rx), None));
+        let mut pages = BTreeMap::new();
+        settle(&mut outgoing, &mut pages, 10, false).await;
+        assert_eq!(pages.len(), 2);
+
+        let mut units = Vec::new();
+        for page in pages.values() {
+            for line in page.dl["lines"].as_array().into_iter().flatten() {
+                if let Some(unit) = line["unit"].as_i64().filter(|unit| *unit > 0)
+                    && !units.contains(&unit)
+                {
+                    units.push(unit);
+                }
+            }
+        }
+        assert!(!units.is_empty());
+        let mut mapped = Vec::new();
+        timeout(Duration::from_secs(20), async {
+            for (index, unit) in units.iter().enumerate() {
+                let id = index as u64 + 1;
+                locate_tx
+                    .send(LocateQuery { id, unit: *unit })
+                    .await
+                    .unwrap();
+                loop {
+                    match outgoing.recv().await.unwrap() {
+                        LiveEvent::Located { id: got, result } if got == id => {
+                            if let Located::Source(range) = result {
+                                assert!(range.start < range.end && range.end <= DOCUMENT.len());
+                                assert!(
+                                    DOCUMENT.is_char_boundary(range.start)
+                                        && DOCUMENT.is_char_boundary(range.end)
+                                );
+                                mapped.push(DOCUMENT[range].to_string());
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        })
+        .await
+        .expect("locate queries answered");
+        // The de-guarded ranges land on the paragraphs that produced the rows.
+        assert!(
+            mapped.iter().any(|text| text.contains("A short paragraph")),
+            "no row mapped to the first paragraph: {mapped:?}"
+        );
+        assert!(
+            mapped
+                .iter()
+                .any(|text| text.contains("A separate second page")),
+            "no row mapped to the second paragraph: {mapped:?}"
+        );
+        drop(locate_tx);
+        drop(updates);
+        assert_eq!(
+            timeout(Duration::from_secs(4), session)
+                .await
+                .unwrap()
+                .unwrap(),
+            Ok(())
+        );
+    });
 }

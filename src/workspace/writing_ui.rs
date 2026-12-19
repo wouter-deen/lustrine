@@ -996,6 +996,31 @@ impl Workspace {
         }
     }
 
+    /// Opens the section that owns a generated-source offset and places the
+    /// cursor at the matching position in its editor text.
+    pub(super) fn jump_to_source_range(
+        &mut self,
+        offset: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.projects.edits_blocked() || !self.flush_section_edits(window, cx) {
+            return;
+        }
+        let document = self.history.document();
+        let generated = document.generate();
+        let Some((section, cursor)) = document.locate_generated_offset(&generated, offset) else {
+            return;
+        };
+        self.jump_to_section(section, window, cx);
+        if self.selected_section() != section {
+            return;
+        }
+        self.source_editor().update(cx, |input, cx| {
+            input.set_selected_range_with_direction(cursor..cursor, false, cx);
+        });
+    }
+
     pub(super) fn add_section_child(
         &mut self,
         parent: Option<Uuid>,

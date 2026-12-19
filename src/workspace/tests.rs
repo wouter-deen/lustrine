@@ -6,8 +6,8 @@ use std::{
 };
 
 use gpui::{
-    AppContext as _, Bounds, Entity, Focusable as _, Modifiers, MouseButton, Pixels,
-    TestAppContext, VisualTestContext, WindowBounds, WindowOptions, point, px, size,
+    AppContext as _, Bounds, Entity, Focusable as _, Modifiers, MouseButton, MouseDownEvent,
+    Pixels, TestAppContext, VisualTestContext, WindowBounds, WindowOptions, point, px, size,
 };
 
 use super::{EditTarget, InstalledCatalog, Projects, Screen, Workspace};
@@ -16,6 +16,7 @@ use crate::{
         Block, BlockKind, Document, FontSize, Length, Mark, Orientation, PageMargins, PaperSize,
         Template, TextStyle,
     },
+    engine::Located,
     preview::{Frame, Timing, Update},
     storage,
 };
@@ -1015,10 +1016,12 @@ fn preview_footer_indicates_compilation_until_the_current_frame_is_ready(app: &m
             // the previous session's frame at the same document revision.
             view.receive(frame_update(), window);
             let (source, _) = tokio::sync::watch::channel(view.source());
+            let (locate, _) = tokio::sync::mpsc::channel(1);
             let (_, done) = tokio::sync::oneshot::channel();
             view.flight.replace(Some(super::Compilation {
                 awaiting_frame: true,
                 source,
+                locate,
                 done,
                 bundle: None,
             }));
@@ -1808,6 +1811,148 @@ fn section_switch_commits_queued_source_and_name_to_the_outgoing_section(cx: &mu
             Some("Root preface")
         );
         assert_eq!(view.history.document().title, "Root title");
+    });
+}
+
+#[gpui::test]
+fn locate_answers_open_the_section_and_place_the_cursor(cx: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
+    let (methods, results, offset) = cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            let mut document = Document::new();
+            document.blocks = [
+                (BlockKind::RawLatex, "front matter"),
+                (BlockKind::Heading, "Methods"),
+                (BlockKind::RawLatex, "alpha body\nbeta body word"),
+                (BlockKind::Subheading, "Results"),
+                (BlockKind::RawLatex, "deep word"),
+            ]
+            .map(|(kind, text)| Block {
+                text: text.into(),
+                ..Block::new(kind)
+            })
+            .into();
+            let methods = document.blocks[1].id;
+            let results = document.blocks[3].id;
+            view.replace_document(document, window, cx);
+            let generated = view.history.document().generate();
+            let offset = generated.source.find("beta body").unwrap();
+            (methods, results, offset)
+        })
+    });
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| view.jump_to_source_range(offset, window, cx));
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let view = workspace.read(cx);
+        assert_eq!(view.selected_section(), Some(methods));
+        let editor = view.source_editor().read(cx);
+        assert_eq!(editor.value(), "alpha body\nbeta body word");
+        assert_eq!(editor.selected_range(), 11..11);
+        assert!(editor.focus_handle(cx).is_focused(window));
+    });
+
+    // A matching pending answer jumps; a stale revision or unknown id does not.
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            let generated = view.history.document().generate();
+            let deep = generated.source.find("deep word").unwrap();
+            let revision = view.source_revision;
+            view.pending_locate = Some(super::PendingLocate { id: 7, revision });
+            view.receive_located(7, Located::Source(deep..deep + 4), window, cx);
+            assert_eq!(view.selected_section(), Some(results));
+            assert_eq!(view.source_editor().read(cx).selected_range(), 0..0);
+
+            view.jump_to_section(None, window, cx);
+            view.pending_locate = Some(super::PendingLocate {
+                id: 8,
+                revision: revision + 1,
+            });
+            view.receive_located(8, Located::Source(deep..deep + 4), window, cx);
+            assert_eq!(view.selected_section(), None);
+            view.pending_locate = Some(super::PendingLocate { id: 9, revision });
+            view.receive_located(10, Located::Source(deep..deep + 4), window, cx);
+            assert_eq!(view.selected_section(), None);
+            view.receive_located(9, Located::Unmapped, window, cx);
+            assert_eq!(view.selected_section(), None);
+        });
+    });
+}
+
+#[gpui::test]
+fn double_clicking_a_preview_row_sends_a_locate_query(cx: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(cx, px(1200.), data.path());
+    let mut locate_rx = cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            // One native page whose single row belongs to capture unit 7 and
+            // covers page-local x 10..110, y 90..102 logical pixels.
+            let page = crate::render::Page::decode(serde_json::json!({
+                "kind": "page", "unit": "sp",
+                "page_width": 21313290, "page_height": 23681433,
+                "fonts": {}, "flags": {}, "other": [],
+                "lines": [{
+                    "unit": 7, "row": 1, "x": 493540, "y": 4935400,
+                    "w": 4935400, "h": 493540, "d": 98708,
+                    "items": [["r", 493540, 4441860, 4935400, 493540]]
+                }]
+            }))
+            .unwrap();
+            let prepared = crate::preview::PreparedPage {
+                size: page.logical_size(),
+                drawing: crate::preview::Drawing::Native(Arc::new(page)),
+            };
+            let revision = view.source_revision;
+            view.receive(
+                Update::Frame(Frame {
+                    revision,
+                    pages: Arc::from([prepared]),
+                    timing: Timing::Layout {
+                        wall_ms: 0,
+                        converged: true,
+                    },
+                }),
+                window,
+            );
+            cx.notify();
+            let (source, _) = tokio::sync::watch::channel(view.source());
+            let (locate, locate_rx) = tokio::sync::mpsc::channel(4);
+            let (_, done) = tokio::sync::oneshot::channel();
+            view.flight.replace(Some(super::Compilation {
+                awaiting_frame: false,
+                source,
+                locate,
+                done,
+                bundle: None,
+            }));
+            locate_rx
+        })
+    });
+    cx.run_until_parked();
+    let bounds = cx
+        .debug_bounds("preview-page-0")
+        .expect("rendered preview page");
+    // The workspace starts at ZOOM[DEFAULT_ZOOM] = 0.65; click page-local (50, 95).
+    let scale = 0.65;
+    let position = point(
+        bounds.origin.x + px(50. * scale),
+        bounds.origin.y + px(95. * scale),
+    );
+    cx.simulate_event(MouseDownEvent {
+        position,
+        modifiers: Modifiers::default(),
+        button: MouseButton::Left,
+        click_count: 2,
+        first_mouse: false,
+    });
+    let query = locate_rx
+        .try_recv()
+        .expect("double-click sent a locate query");
+    assert_eq!(query.unit, 7);
+    cx.update(|_, cx| {
+        assert!(workspace.read(cx).pending_locate.is_some());
     });
 }
 

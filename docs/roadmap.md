@@ -16,6 +16,8 @@ The operator approved **fine-grained page layout and numeric body size** as anot
 
 **Editor syntax highlighting** is another scoped follow-up at this boundary. The source editor highlights LaTeX commands, brace groups, comments, math delimiters, and section titles with the Kit theme's syntax colors in both appearances, through gpui-kit's `syntect` backend; the section-name field, document details, and other inputs stay plain. This does not open the rest of the v0.3.0 gate.
 
+**Preview reverse search** is another scoped follow-up at this boundary. Double-clicking a word in a natively rendered preview page opens the owning section in the source editor and places the cursor at the start of that paragraph's source, through rtex's `units` and `spans` queries and the generated-source block mapping. PDF-fallback pages, `\input`-ed files, and generated furniture outside the blocks do not jump. See the [reverse search walkthrough](development.md#preview-reverse-search). This does not open the rest of the v0.3.0 gate.
+
 ### v0.2.0 exit criteria
 
 - One native GPUI Kit code editor with line numbers shows only the selected section's immediate body as LaTeX; root selection shows leading content before the first section.

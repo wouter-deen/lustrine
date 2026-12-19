@@ -6,7 +6,7 @@ use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 
 use crate::{
-    engine::{self, LiveEvent, LiveFragment, LivePage, Source},
+    engine::{self, LiveEvent, LiveFragment, LivePage, LocateQuery, Located, Source},
     latex_project::Bundle,
     pdf,
     render::{FontCache, Page, RowPlacement},
@@ -54,18 +54,27 @@ pub(crate) enum Timing {
 
 pub(crate) enum Update {
     Frame(Frame),
-    Status { revision: u64, message: String },
+    Status {
+        revision: u64,
+        message: String,
+    },
+    /// Answer to a host locate query, out of band from frames.
+    Located {
+        id: u64,
+        result: Located,
+    },
     Stopped(Result<(), String>),
 }
 
 #[cfg(test)]
 async fn run(updates: watch::Receiver<Source>, output: mpsc::Sender<Update>) -> Result<(), String> {
-    run_project(updates, output, None).await
+    run_project(updates, output, None, None).await
 }
 
 pub(crate) async fn run_project(
     updates: watch::Receiver<Source>,
     output: mpsc::Sender<Update>,
+    locate: Option<mpsc::Receiver<LocateQuery>>,
     bundle: Option<&Bundle>,
 ) -> Result<(), String> {
     let (events, rx) = mpsc::channel(8);
@@ -78,8 +87,10 @@ pub(crate) async fn run_project(
             result = compose(rx, updates.clone(), output.clone(), bundle) => result,
         }
     };
-    let (engine, preview) =
-        tokio::join!(engine::run_live(updates.clone(), events, bundle), compose);
+    let (engine, preview) = tokio::join!(
+        engine::run_live(updates.clone(), events, locate, bundle),
+        compose
+    );
     preview.and(engine)
 }
 
@@ -230,6 +241,7 @@ async fn compose(
             LiveEvent::Status { revision, message } if revision == requested_revision => {
                 Update::Status { revision, message }
             }
+            LiveEvent::Located { id, result } => Update::Located { id, result },
             _ => continue,
         };
         if output.send(update).await.is_err() {
@@ -569,7 +581,7 @@ mod tests {
         let (output, mut rx) = mpsc::channel(8);
         let bundle = doc.latex_project.clone();
         let worker =
-            tokio::spawn(async move { run_project(input, output, bundle.as_deref()).await });
+            tokio::spawn(async move { run_project(input, output, None, bundle.as_deref()).await });
         let mut diagnostics = Vec::new();
         let laid_out = tokio::time::timeout(Duration::from_secs(120), async {
             while let Some(update) = rx.recv().await {
@@ -690,10 +702,9 @@ mod tests {
             text: doc.generate().source,
         });
         let (out, mut rx) = mpsc::channel(8);
-        let worker =
-            tokio::spawn(
-                async move { run_project(input, out, doc.latex_project.as_deref()).await },
-            );
+        let worker = tokio::spawn(async move {
+            run_project(input, out, None, doc.latex_project.as_deref()).await
+        });
         let rendered = frame(&mut rx, |update| {
             matches!(
                 update.timing,
@@ -734,10 +745,9 @@ mod tests {
             text: doc.generate().source,
         });
         let (output, mut rx) = mpsc::channel(8);
-        let worker =
-            tokio::spawn(
-                async move { run_project(input, output, doc.latex_project.as_deref()).await },
-            );
+        let worker = tokio::spawn(async move {
+            run_project(input, output, None, doc.latex_project.as_deref()).await
+        });
         let laid_out = |update: &Frame| {
             matches!(
                 update.timing,
@@ -789,7 +799,7 @@ mod tests {
         });
         let (output, mut rx) = mpsc::channel(8);
         let worker = tokio::spawn(async move {
-            run_project(input, output, document.latex_project.as_deref()).await
+            run_project(input, output, None, document.latex_project.as_deref()).await
         });
         let rendered = frame(&mut rx, |update| {
             update.revision == 1

@@ -444,6 +444,64 @@ impl Document {
         Some(project_section_body(&self.blocks[range]).into_owned())
     }
 
+    /// The editor text of a section body with each block's byte range in the
+    /// untrimmed projection and the count of leading bytes trimmed, so an
+    /// offset in the generated entry can be mapped back into the editor.
+    pub(crate) fn section_source_mapped(
+        &self,
+        section: Option<Uuid>,
+    ) -> Option<(String, Vec<BlockMapping>, usize)> {
+        let range = self.section_body_range(section)?;
+        let mut mappings = Vec::new();
+        let (text, trim) = project_section_body_mapped(&self.blocks[range], |block_id, range| {
+            mappings.push(BlockMapping { block_id, range });
+        });
+        Some((text.into_owned(), mappings, trim))
+    }
+
+    /// Maps a byte offset in the generated entry source back to the section
+    /// whose editor shows it and the cursor offset in that section's text.
+    /// Heading units open their own section at offset 0; offsets outside every
+    /// block (the preamble, generated furniture, separators) have no editor
+    /// location and return `None`.
+    pub(crate) fn locate_generated_offset(
+        &self,
+        generated: &Generated,
+        offset: usize,
+    ) -> Option<(Option<Uuid>, usize)> {
+        let mapping = generated
+            .blocks
+            .iter()
+            .find(|mapping| mapping.range.contains(&offset))?;
+        let index = self
+            .blocks
+            .iter()
+            .position(|block| block.id == mapping.block_id)?;
+        let block = &self.blocks[index];
+        if is_section_heading(block.kind) {
+            return Some((Some(block.id), 0));
+        }
+        let section = self.blocks[..index]
+            .iter()
+            .rposition(|block| is_section_heading(block.kind))
+            .map(|heading| self.blocks[heading].id);
+        let (text, mappings, trim) = self.section_source_mapped(section)?;
+        let projected = mappings
+            .iter()
+            .find(|projected| projected.block_id == block.id)?;
+        let within = offset - mapping.range.start;
+        let start = projected.range.start.saturating_sub(trim);
+        let end = projected.range.end.saturating_sub(trim);
+        let mut cursor = (projected.range.start + within)
+            .saturating_sub(trim)
+            .clamp(start, end)
+            .min(text.len());
+        while !text.is_char_boundary(cursor) {
+            cursor -= 1;
+        }
+        Some((section, cursor))
+    }
+
     /// Changes only the selected body, keeping its first block ID when possible.
     /// An unchanged projection leaves legacy semantic blocks and marks intact.
     pub(crate) fn replace_section_source(&mut self, section: Option<Uuid>, source: String) -> bool {
@@ -931,11 +989,20 @@ fn heading_command(kind: BlockKind) -> Option<&'static str> {
     }
 }
 
-fn project_section_body(blocks: &[Block]) -> Cow<'_, str> {
+/// Projects a section body for the source editor, reporting each block's byte
+/// range in the untrimmed projection and the leading bytes the projection
+/// trims. Within one block the projected bytes are identical to the generated
+/// entry's, so a generated-source offset maps through the block's ranges.
+fn project_section_body_mapped(
+    blocks: &[Block],
+    mut map: impl FnMut(Uuid, Range<usize>),
+) -> (Cow<'_, str>, usize) {
     match blocks {
-        [] => return Cow::Borrowed(""),
+        [] => return (Cow::Borrowed(""), 0),
         [block] if block.kind == BlockKind::RawLatex => {
-            return Cow::Borrowed(trim_leading_blank_lines(&block.text));
+            map(block.id, 0..block.text.len());
+            let trimmed = trim_leading_blank_lines(&block.text);
+            return (Cow::Borrowed(trimmed), block.text.len() - trimmed.len());
         }
         _ => {}
     }
@@ -944,16 +1011,24 @@ fn project_section_body(blocks: &[Block]) -> Cow<'_, str> {
         source: Some(&mut source),
         len: 0,
     };
-    if write_blocks(blocks, &mut out, |_, _| {}).expect("writing to a String cannot fail") {
+    if write_blocks(blocks, &mut out, &mut map).expect("writing to a String cannot fail") {
         // Drop only the emitter's final separator, not any user-authored whitespace.
         source.truncate(source.len() - BLOCK_SEPARATOR.len());
     }
     let trimmed = trim_leading_blank_lines(&source);
-    if trimmed.len() == source.len() {
-        Cow::Owned(source)
-    } else {
-        Cow::Owned(trimmed.to_owned())
-    }
+    let trim = source.len() - trimmed.len();
+    (
+        if trimmed.len() == source.len() {
+            Cow::Owned(source)
+        } else {
+            Cow::Owned(trimmed.to_owned())
+        },
+        trim,
+    )
+}
+
+fn project_section_body(blocks: &[Block]) -> Cow<'_, str> {
+    project_section_body_mapped(blocks, |_, _| {}).0
 }
 
 /// Drops leading lines that are empty or whitespace-only, so a section's
@@ -2347,5 +2422,132 @@ mod tests {
             assert!(history.redo());
             assert_eq!(history.document().title, index.to_string());
         }
+    }
+
+    fn located(document: &Document, needle: &str) -> Option<(Option<Uuid>, usize)> {
+        let generated = document.generate();
+        let offset = generated.source.find(needle)?;
+        document.locate_generated_offset(&generated, offset)
+    }
+
+    #[test]
+    fn generated_offsets_locate_the_owning_section_and_cursor() {
+        let mut document = Document::new();
+        document.blocks = [
+            (BlockKind::RawLatex, "front matter word"),
+            (BlockKind::Heading, "Methods"),
+            (BlockKind::RawLatex, "first body line\nsecond body line"),
+            (BlockKind::Subheading, "Results"),
+            (BlockKind::RawLatex, "deep body word"),
+        ]
+        .map(|(kind, text)| Block {
+            text: text.into(),
+            ..Block::new(kind)
+        })
+        .into();
+        let methods = document.blocks[1].id;
+        let results = document.blocks[3].id;
+
+        // Root front matter maps to the root editor at the word's offset.
+        let (section, cursor) = located(&document, "front matter").unwrap();
+        assert_eq!(section, None);
+        assert_eq!(
+            &document.section_source(None).unwrap()[cursor..],
+            "front matter word"
+        );
+
+        // A body word maps into its own section at the matching offset.
+        let (section, cursor) = located(&document, "second body").unwrap();
+        assert_eq!(section, Some(methods));
+        let source = document.section_source(Some(methods)).unwrap();
+        assert_eq!(&source[cursor..], "second body line");
+
+        // A nested section owns its body, not its parent's.
+        let (section, cursor) = located(&document, "deep body").unwrap();
+        assert_eq!(section, Some(results));
+        assert_eq!(
+            &document.section_source(Some(results)).unwrap()[cursor..],
+            "deep body word"
+        );
+
+        // A heading unit opens its own section at the start of its body.
+        let generated = document.generate();
+        let heading = generated.source.find(r"\section*{Methods}").unwrap();
+        assert_eq!(
+            document.locate_generated_offset(&generated, heading),
+            Some((Some(methods), 0))
+        );
+
+        // Generated furniture outside every block has no editor location.
+        assert_eq!(located(&document, r"\documentclass"), None);
+        assert_eq!(located(&document, r"\end{document}"), None);
+    }
+
+    #[test]
+    fn generated_offsets_map_through_multi_block_bodies_and_trimming() {
+        let mut document = Document::new();
+        document.blocks = [
+            (BlockKind::Heading, "Methods"),
+            (BlockKind::RawLatex, "\n\nleading blank lines"),
+            (BlockKind::RawLatex, "second block word"),
+        ]
+        .map(|(kind, text)| Block {
+            text: text.into(),
+            ..Block::new(kind)
+        })
+        .into();
+        let methods = document.blocks[0].id;
+        let generated = document.generate();
+
+        // The projection trims the leading blank lines; the cursor accounts for it.
+        let offset = generated.source.find("leading blank").unwrap();
+        let (section, cursor) = document
+            .locate_generated_offset(&generated, offset)
+            .unwrap();
+        assert_eq!(section, Some(methods));
+        let source = document.section_source(Some(methods)).unwrap();
+        assert_eq!(source, "leading blank lines\n\nsecond block word");
+        assert_eq!(
+            &source[cursor..],
+            "leading blank lines\n\nsecond block word"
+        );
+
+        // The second block maps past the projected separator.
+        let offset = generated.source.find("second block").unwrap();
+        let (_, cursor) = document
+            .locate_generated_offset(&generated, offset)
+            .unwrap();
+        assert_eq!(&source[cursor..], "second block word");
+    }
+
+    #[test]
+    fn generated_offsets_locate_imported_project_bodies() {
+        let input = tempfile::tempdir().unwrap();
+        std::fs::write(
+            input.path().join("Fieldwork.tex"),
+            r"\documentclass{article}\begin{document}Front text\section{Methods}Imported body word\end{document}",
+        )
+        .unwrap();
+        let document = crate::latex_project::import(input.path()).unwrap();
+        let methods = document.blocks[1].id;
+        let generated = document.generate();
+        let offset = generated.source.find("Imported body").unwrap();
+        let (section, cursor) = document
+            .locate_generated_offset(&generated, offset)
+            .unwrap();
+        assert_eq!(section, Some(methods));
+        assert_eq!(
+            &document.section_source(Some(methods)).unwrap()[cursor..],
+            "Imported body word"
+        );
+        let offset = generated.source.find("Front text").unwrap();
+        let (section, cursor) = document
+            .locate_generated_offset(&generated, offset)
+            .unwrap();
+        assert_eq!(section, None);
+        assert_eq!(
+            &document.section_source(None).unwrap()[cursor..],
+            "Front text"
+        );
     }
 }
