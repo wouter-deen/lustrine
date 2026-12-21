@@ -17,7 +17,7 @@ use crate::{
         Template, TextStyle,
     },
     engine::{LocateQuery, Located},
-    preview::{Frame, Timing, Update},
+    preview::{Drawing, Frame, PreparedPage, Timing, Update},
     storage,
 };
 
@@ -1915,6 +1915,67 @@ fn locate_answers_open_the_section_and_place_the_cursor(cx: &mut TestAppContext)
             view.receive_located(9, Located::Unmapped, window, cx);
             assert_eq!(view.selected_section(), None);
         });
+    });
+}
+
+#[gpui::test]
+fn cached_preview_frames_yield_to_live_frames_and_stale_revisions(app: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (workspace, mut cx) = open_workspace(app, px(1200.), data.path());
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, _| {
+            let revision = view.source_revision;
+            let cached = |revision| {
+                // One natively decoded page, like the live pipeline produces.
+                let page = crate::render::Page::decode(serde_json::json!({
+                    "kind": "page", "unit": "sp",
+                    "page_width": 21313290, "page_height": 23681433,
+                    "fonts": {}, "flags": {}, "other": [],
+                    "lines": [{
+                        "unit": 7, "row": 1, "x": 493540, "y": 4935400,
+                        "w": 4935400, "h": 493540, "d": 98708,
+                        "items": [["r", 493540, 4441860, 4935400, 493540]]
+                    }]
+                }))
+                .unwrap();
+                Update::CachedFrame(Frame {
+                    revision,
+                    pages: Arc::from([PreparedPage {
+                        size: (432., 480.),
+                        drawing: Drawing::Native(Arc::new(page)),
+                    }]),
+                    timing: Timing::Layout {
+                        wall_ms: 0,
+                        converged: true,
+                    },
+                })
+            };
+            // A cached frame for any other revision never shows.
+            view.receive(cached(revision + 1), window);
+            assert!(view.frame.is_none());
+            // A current cached frame shows while no live frame has arrived.
+            view.receive(cached(revision), window);
+            assert!(matches!(
+                view.frame.as_ref().unwrap().pages[0].drawing,
+                Drawing::Native(_)
+            ));
+            // A live frame replaces it...
+            view.receive(
+                Update::Frame(Frame {
+                    revision,
+                    pages: Arc::from([]),
+                    timing: Timing::Layout {
+                        wall_ms: 0,
+                        converged: true,
+                    },
+                }),
+                window,
+            );
+            assert!(view.frame.as_ref().unwrap().pages.is_empty());
+            // ...and later cached frames are ignored.
+            view.receive(cached(revision), window);
+            assert!(view.frame.as_ref().unwrap().pages.is_empty());
+        })
     });
 }
 

@@ -84,11 +84,16 @@ impl Projects {
             .map_or(self.edited, |baseline| baseline != document)
     }
 
-    pub(super) fn reference_directory(&self) -> Result<PathBuf, String> {
+    /// The app data root for this workspace, overridden per test.
+    pub(super) fn data_root(&self) -> Result<PathBuf, String> {
         self.worker
             .0
             .clone()
             .map_or_else(storage::data_directory, Ok)
+    }
+
+    pub(super) fn reference_directory(&self) -> Result<PathBuf, String> {
+        self.data_root()
     }
 
     pub(super) fn edits_blocked(&self) -> bool {

@@ -179,6 +179,21 @@ impl Bundle {
         }
     }
 
+    /// Digest of everything in the bundle that changes the compiled PDF, for
+    /// the preview cache key. The outline only drives the sidebar and is excluded.
+    pub(crate) fn cache_digest(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.main.hash(&mut hasher);
+        self.generated_entry.hash(&mut hasher);
+        self.bibliography_style.latex_name().hash(&mut hasher);
+        for (path, contents) in &self.files {
+            path.hash(&mut hasher);
+            contents.0.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
     pub(crate) fn generated_entry(&self) -> bool {
         self.generated_entry
     }

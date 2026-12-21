@@ -27,7 +27,7 @@ pub(crate) const MAX_SOURCE_BYTES: usize = 256 * 1024;
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STDOUT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_FRAMES: usize = 128;
-const EXPECTED_VERSION: &[u8] = b"rtex 0.0.9";
+pub(crate) const EXPECTED_VERSION: &[u8] = b"rtex 0.0.9";
 const VERSION_TIMEOUT: Duration = Duration::from_secs(3);
 const PASS_TIMEOUT_MS: &str = "20000";
 const COMPILE_TIMEOUT_MS: &str = "5000";
@@ -341,7 +341,7 @@ fn reusable_tex_cache(vars: &[(&str, OsString)], root: &Path) -> OsString {
     }
 }
 
-fn secure_cache_dir(path: &Path) -> io::Result<()> {
+pub(crate) fn secure_cache_dir(path: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]

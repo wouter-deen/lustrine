@@ -9,6 +9,7 @@ use crate::{
     engine::{self, LiveEvent, LiveFragment, LivePage, LocateQuery, Located, Source},
     latex_project::Bundle,
     pdf,
+    preview_cache::{AssetMemo, Cache as DiskCache, CachedPage, CachedPreview},
     render::{FontCache, Page, RowPlacement},
 };
 
@@ -54,6 +55,9 @@ pub(crate) enum Timing {
 
 pub(crate) enum Update {
     Frame(Frame),
+    /// A frame re-decoded from the persistent native preview cache. The workspace
+    /// applies it only until the live session delivers a frame of its own.
+    CachedFrame(Frame),
     Status {
         revision: u64,
         message: String,
@@ -68,7 +72,7 @@ pub(crate) enum Update {
 
 #[cfg(test)]
 async fn run(updates: watch::Receiver<Source>, output: mpsc::Sender<Update>) -> Result<(), String> {
-    run_project(updates, output, None, None).await
+    run_project(updates, output, None, None, None).await
 }
 
 pub(crate) async fn run_project(
@@ -76,7 +80,9 @@ pub(crate) async fn run_project(
     output: mpsc::Sender<Update>,
     locate: Option<mpsc::Receiver<LocateQuery>>,
     bundle: Option<&Bundle>,
+    disk: Option<&DiskCache>,
 ) -> Result<(), String> {
+    let bundle_digest = bundle.map_or(0, Bundle::cache_digest);
     let (events, rx) = mpsc::channel(8);
     let mut stop = updates.clone();
     let compose = async {
@@ -84,23 +90,85 @@ pub(crate) async fn run_project(
             biased;
             _ = async { while stop.changed().await.is_ok() {} } => Ok(()),
             _ = output.closed() => Ok(()),
-            result = compose(rx, updates.clone(), output.clone(), bundle) => result,
+            result = compose(rx, updates.clone(), output.clone(), bundle, disk, bundle_digest) => result,
         }
     };
-    let (engine, preview) = tokio::join!(
+    // Serve a cached preview of the initial source while the live session compiles.
+    let publish = async {
+        let Some(disk) = disk else {
+            return;
+        };
+        let (revision, key) = {
+            let source = updates.borrow();
+            (source.revision, DiskCache::key(&source.text, bundle_digest))
+        };
+        let Some(cached) = disk.load(&key) else {
+            return;
+        };
+        publish_cached(cached, revision, &output).await;
+    };
+    let (engine, preview, ()) = tokio::join!(
         engine::run_live(updates.clone(), events, locate, bundle),
-        compose
+        compose,
+        publish
     );
     preview.and(engine)
+}
+
+/// Re-decodes a cached preview into native frames the workspace can show
+/// immediately, page one first. Best-effort: any failure simply leaves the
+/// live session to fill the preview.
+async fn publish_cached(cached: CachedPreview, revision: u64, output: &mpsc::Sender<Update>) {
+    let mut fonts = FontCache::default();
+    let mut published: Vec<PreparedPage> = Vec::with_capacity(cached.pages.len());
+    for page in cached.pages.iter().take(MAX_PAGES) {
+        let decoded = serde_json::from_slice(&page.dl)
+            .map_err(|error| format!("Invalid cached display list: {error}"))
+            .and_then(|dl| Page::decode_cached(dl, &mut fonts));
+        let decoded = match decoded {
+            Ok(page) => page,
+            Err(error) => {
+                eprintln!("Lustrine could not decode a cached preview page: {error}");
+                // Pages must stay contiguous from page one; stop at the first gap.
+                break;
+            }
+        };
+        published.push(PreparedPage {
+            size: page.size,
+            drawing: Drawing::Native(Arc::new(decoded)),
+        });
+        if output
+            .send(cached_frame(revision, &published))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+fn cached_frame(revision: u64, pages: &[PreparedPage]) -> Update {
+    Update::CachedFrame(Frame {
+        revision,
+        pages: pages.into(),
+        timing: Timing::Layout {
+            wall_ms: 0,
+            converged: true,
+        },
+    })
 }
 
 #[derive(Default)]
 struct Cache {
     base_revision: u64,
     base: Vec<PreparedPage>,
+    /// Serialized display lists for base pages, retained only when a disk cache
+    /// is configured so a converged layout can be persisted natively.
+    json: Vec<Option<Arc<[u8]>>>,
     overlays: BTreeMap<i64, Patch>,
     fonts: FontCache,
     needs_layout_since: Option<u64>,
+    retain_json: bool,
 }
 
 struct Patch {
@@ -108,6 +176,12 @@ struct Patch {
     dl: Value,
     fragments: Vec<LiveFragment>,
     provisional: bool,
+}
+
+/// A published native layout waiting to be persisted once its frame is sent.
+struct PendingStore {
+    key: String,
+    pages: Vec<CachedPage>,
 }
 
 struct StagedPatch {
@@ -120,11 +194,18 @@ async fn compose(
     latest: watch::Receiver<Source>,
     output: mpsc::Sender<Update>,
     bundle: Option<&Bundle>,
+    disk: Option<&DiskCache>,
+    bundle_digest: u64,
 ) -> Result<(), String> {
-    let mut cache = Cache::default();
+    let mut cache = Cache {
+        retain_json: disk.is_some(),
+        ..Cache::default()
+    };
+    let mut asset_memo = AssetMemo::default();
     let mut pdf_attempt = None;
     while let Some(event) = events.recv().await {
         let requested_revision = latest.borrow().revision;
+        let mut pending_store: Option<PendingStore> = None;
         let update = match event {
             LiveEvent::Edit {
                 revision,
@@ -145,6 +226,22 @@ async fn compose(
                 cache
                     .layout(revision, page_count, pages, pdf.as_deref())
                     .await?;
+                // Persist the latest published native layout for the next open,
+                // keyed by the exact source it rendered. Provisional layouts count:
+                // they are what the user sees, and waiting for convergence would
+                // leave large documents uncached when they close early. Re-read the
+                // watch: layout awaited decoding.
+                if disk.is_some() {
+                    let source = latest.borrow();
+                    if source.revision == revision
+                        && let Some(pages) = cache.native_pages()
+                    {
+                        pending_store = Some(PendingStore {
+                            key: DiskCache::key(&source.text, bundle_digest),
+                            pages,
+                        });
+                    }
+                }
                 if converged
                     && pdf.is_none()
                     && pdf_attempt != Some(revision)
@@ -247,6 +344,12 @@ async fn compose(
         if output.send(update).await.is_err() {
             break;
         }
+        // Store after the frame is on its way so the disk write never delays it.
+        if let Some(disk) = disk
+            && let Some(store) = pending_store
+        {
+            disk.store_native(&store.key, &store.pages, &mut asset_memo);
+        }
     }
     Ok(())
 }
@@ -292,20 +395,27 @@ impl Cache {
             return Err("rtex delivered a page delta older than the current base layout.".into());
         }
         self.base.truncate(page_count);
+        self.json.truncate(page_count);
         let mut changed = pages.into_iter().peekable();
         for number in 1..=page_count {
             if changed.peek().is_some_and(|page| page.number == number) {
-                let page = prepare_page(
+                let (page, json) = prepare_page(
                     changed.next().expect("peeked changed page"),
                     pdf_data,
                     revision,
                     &mut self.fonts,
+                    self.retain_json,
                 )
                 .await;
                 if let Some(slot) = self.base.get_mut(number - 1) {
                     *slot = page;
                 } else {
                     self.base.push(page);
+                }
+                if let Some(slot) = self.json.get_mut(number - 1) {
+                    *slot = json;
+                } else {
+                    self.json.push(json);
                 }
             } else if let Some(page) = self.base.get_mut(number - 1) {
                 // Raw literals can change the PDF without changing an unsupported display list.
@@ -367,6 +477,28 @@ impl Cache {
             true
         });
         (pages, revision)
+    }
+
+    /// The retained display lists of a fully native base layout, ready to persist.
+    fn native_pages(&self) -> Option<Vec<CachedPage>> {
+        if self.json.len() != self.base.len()
+            || self
+                .base
+                .iter()
+                .any(|page| !matches!(page.drawing, Drawing::Native(_)))
+        {
+            return None;
+        }
+        self.base
+            .iter()
+            .zip(&self.json)
+            .map(|(page, json)| {
+                Some(CachedPage {
+                    size: page.size,
+                    dl: json.clone()?,
+                })
+            })
+            .collect()
     }
 }
 
@@ -473,8 +605,16 @@ async fn prepare_page(
     pdf_data: Option<&[u8]>,
     revision: u64,
     fonts: &mut FontCache,
-) -> PreparedPage {
+    retain_json: bool,
+) -> (PreparedPage, Option<Arc<[u8]>>) {
     let size = dimensions(&page.dl);
+    // Retain the serialized display list for the persistent native cache before
+    // decoding consumes it; only natively decoded pages are ever persisted.
+    let json = if retain_json && page.exact {
+        serde_json::to_vec(&page.dl).ok().map(Arc::from)
+    } else {
+        None
+    };
     let native = if page.exact {
         Page::decode_cached(page.dl, fonts)
     } else {
@@ -493,7 +633,12 @@ async fn prepare_page(
             }
         }
     };
-    PreparedPage { size, drawing }
+    let json = if matches!(drawing, Drawing::Native(_)) {
+        json
+    } else {
+        None
+    };
+    (PreparedPage { size, drawing }, json)
 }
 
 fn dimensions(dl: &Value) -> (f32, f32) {
@@ -581,7 +726,9 @@ mod tests {
         let (output, mut rx) = mpsc::channel(8);
         let bundle = doc.latex_project.clone();
         let worker =
-            tokio::spawn(async move { run_project(input, output, None, bundle.as_deref()).await });
+            tokio::spawn(
+                async move { run_project(input, output, None, bundle.as_deref(), None).await },
+            );
         let mut diagnostics = Vec::new();
         let laid_out = tokio::time::timeout(Duration::from_secs(120), async {
             while let Some(update) = rx.recv().await {
@@ -703,7 +850,7 @@ mod tests {
         });
         let (out, mut rx) = mpsc::channel(8);
         let worker = tokio::spawn(async move {
-            run_project(input, out, None, doc.latex_project.as_deref()).await
+            run_project(input, out, None, doc.latex_project.as_deref(), None).await
         });
         let rendered = frame(&mut rx, |update| {
             matches!(
@@ -746,7 +893,7 @@ mod tests {
         });
         let (output, mut rx) = mpsc::channel(8);
         let worker = tokio::spawn(async move {
-            run_project(input, output, None, doc.latex_project.as_deref()).await
+            run_project(input, output, None, doc.latex_project.as_deref(), None).await
         });
         let laid_out = |update: &Frame| {
             matches!(
@@ -799,7 +946,7 @@ mod tests {
         });
         let (output, mut rx) = mpsc::channel(8);
         let worker = tokio::spawn(async move {
-            run_project(input, output, None, document.latex_project.as_deref()).await
+            run_project(input, output, None, document.latex_project.as_deref(), None).await
         });
         let rendered = frame(&mut rx, |update| {
             update.revision == 1
@@ -1066,6 +1213,239 @@ mod tests {
             unreachable!()
         };
         assert_ne!(page.as_bytes(0), rotated.as_bytes(0));
+        drop(source);
+        worker.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "reproduction: requires LUSTRINE_REPRO_LUS pointing at a saved .lus project"]
+    async fn repro_app_flow_cache_round_trip() {
+        let path = std::env::var_os("LUSTRINE_REPRO_LUS").expect("set LUSTRINE_REPRO_LUS");
+        let doc = crate::storage::load_project(std::path::Path::new(&path)).unwrap();
+        let text = doc.generate().source.clone();
+        let bundle = doc.latex_project.clone();
+        let digest = bundle
+            .as_deref()
+            .map_or(0, crate::latex_project::Bundle::cache_digest);
+        // A fresh load must generate the byte-identical source, or reopen keys miss.
+        let doc2 = crate::storage::load_project(std::path::Path::new(&path)).unwrap();
+        let text2 = doc2.generate().source.clone();
+        let digest2 = doc2
+            .latex_project
+            .as_deref()
+            .map_or(0, crate::latex_project::Bundle::cache_digest);
+        eprintln!(
+            "source: {} bytes, reload identical: {} (digest {digest:#x} vs {digest2:#x})",
+            text.len(),
+            text == text2
+        );
+        assert_eq!(text, text2, "reloaded document generates different source");
+        assert_eq!(digest, digest2);
+
+        let temp = tempfile::tempdir().unwrap();
+        let disk = DiskCache::new(temp.path().join("preview-cache"));
+        let key = DiskCache::key(&text, digest);
+
+        // Phase 1: compile, then close as soon as the first layout renders —
+        // the app flow of a user who closes before convergence.
+        let (source, input) = watch::channel(Source {
+            revision: 0,
+            text: text.clone(),
+        });
+        let (output, mut rx) = mpsc::channel(8);
+        let worker_disk = disk.clone();
+        let worker_bundle = bundle.clone();
+        let worker = tokio::spawn(async move {
+            run_project(
+                input,
+                output,
+                None,
+                worker_bundle.as_deref(),
+                Some(&worker_disk),
+            )
+            .await
+        });
+        let started = tokio::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(240), async {
+            while let Some(update) = rx.recv().await {
+                match update {
+                    Update::Frame(frame) => {
+                        if let Timing::Layout { converged, wall_ms } = frame.timing {
+                            eprintln!(
+                                "layout at {:?}: converged={converged} wall_ms={wall_ms} pages={}",
+                                started.elapsed(),
+                                frame.pages.len()
+                            );
+                        }
+                        return frame;
+                    }
+                    Update::Status { message, .. } => eprintln!("status: {message}"),
+                    _ => {}
+                }
+            }
+            panic!("session closed before the first frame");
+        })
+        .await
+        .expect("timed out waiting for the first layout");
+        eprintln!("closing after the first layout at {:?}", started.elapsed());
+        drop(source);
+        worker.await.unwrap().unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let stored = loop {
+            if let Some(cached) = disk.load(&key) {
+                break Some(cached);
+            }
+            if tokio::time::Instant::now() > deadline {
+                break None;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        match &stored {
+            Some(cached) => eprintln!(
+                "STORED: {} pages, {} dl bytes",
+                cached.pages.len(),
+                cached.pages.iter().map(|page| page.dl.len()).sum::<usize>()
+            ),
+            None => eprintln!("NOT STORED"),
+        }
+        assert!(
+            stored.is_some(),
+            "closing after the first rendered layout must still persist the preview"
+        );
+
+        // Phase 2: reopen — cached native frames must arrive before live frames.
+        let (source, input) = watch::channel(Source {
+            revision: 0,
+            text: text.clone(),
+        });
+        let (output, mut rx) = mpsc::channel(8);
+        let worker_disk = disk.clone();
+        let worker_bundle = bundle.clone();
+        let worker = tokio::spawn(async move {
+            run_project(
+                input,
+                output,
+                None,
+                worker_bundle.as_deref(),
+                Some(&worker_disk),
+            )
+            .await
+        });
+        let mut live_seen = false;
+        let cached = tokio::time::timeout(Duration::from_secs(60), async {
+            while let Some(update) = rx.recv().await {
+                match update {
+                    Update::CachedFrame(frame) => return frame,
+                    Update::Frame(_) => live_seen = true,
+                    _ => {}
+                }
+            }
+            panic!("session closed before the cached frame");
+        })
+        .await
+        .expect("timed out waiting for the cached frame");
+        assert!(!live_seen, "the live layout beat the cached preview");
+        assert!(
+            cached
+                .pages
+                .iter()
+                .all(|page| matches!(page.drawing, Drawing::Native(_))),
+            "cached pages must re-decode as native pages"
+        );
+        eprintln!("reopen served {} cached native pages", cached.pages.len());
+        // Stop draining so the publisher's remaining sends fail instead of blocking.
+        drop(rx);
+        drop(source);
+        worker.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires rtex 0.0.9 and TeX Live"]
+    async fn real_pipeline_reopen_serves_the_cached_native_preview() {
+        let sample = include_str!("../fixtures/realtime.tex");
+        let temp = tempfile::tempdir().unwrap();
+        let disk = DiskCache::new(temp.path().join("preview-cache"));
+        let key = DiskCache::key(sample, 0);
+
+        // First session: close as soon as the first layout renders, like a user
+        // who closes before convergence — the preview must still be persisted.
+        let (source, input) = watch::channel(Source {
+            revision: 1,
+            text: sample.into(),
+        });
+        let (output, mut rx) = mpsc::channel(8);
+        let worker_disk = disk.clone();
+        let worker = tokio::spawn(async move {
+            run_project(input, output, None, None, Some(&worker_disk)).await
+        });
+        let first = frame(&mut rx, |frame| {
+            matches!(frame.timing, Timing::Layout { .. })
+        })
+        .await;
+        drop(source);
+        worker.await.unwrap().unwrap();
+
+        // The store follows the frame send; poll briefly for the entry.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let cached = loop {
+            if let Some(cached) = disk.load(&key) {
+                break cached;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the first rendered layout was not persisted"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(cached.pages.len(), first.pages.len());
+        let entry_bytes: usize = cached.pages.iter().map(|page| page.dl.len()).sum();
+        eprintln!(
+            "cached native entry: {} pages, {entry_bytes} display-list bytes",
+            cached.pages.len()
+        );
+
+        // Second session: the cached native frames arrive before any live frame.
+        let (source, input) = watch::channel(Source {
+            revision: 1,
+            text: sample.into(),
+        });
+        let (output, mut rx) = mpsc::channel(8);
+        let worker_disk = disk.clone();
+        let worker = tokio::spawn(async move {
+            run_project(input, output, None, None, Some(&worker_disk)).await
+        });
+        let mut live_seen = false;
+        let mut first_pages = 0;
+        let cached = tokio::time::timeout(Duration::from_secs(50), async {
+            while let Some(update) = rx.recv().await {
+                match update {
+                    Update::CachedFrame(frame) => {
+                        if first_pages == 0 {
+                            first_pages = frame.pages.len();
+                        }
+                        if frame.pages.len() == first.pages.len() {
+                            return frame;
+                        }
+                    }
+                    Update::Frame(_) => live_seen = true,
+                    _ => {}
+                }
+            }
+            panic!("the preview session closed before the full cached frame");
+        })
+        .await
+        .expect("timed out waiting for the cached frame");
+        assert!(!live_seen, "the live layout beat the cached preview");
+        assert_eq!(first_pages, 1, "page one should publish before the rest");
+        assert_eq!(cached.revision, 1);
+        assert!(
+            cached
+                .pages
+                .iter()
+                .all(|page| matches!(page.drawing, Drawing::Native(_))),
+            "cached pages must re-decode as native pages"
+        );
         drop(source);
         worker.await.unwrap().unwrap();
     }

@@ -59,6 +59,7 @@ use crate::{
     engine::{LocateQuery, Located, Source},
     latex_project::Bundle,
     preview::{self, Drawing, Frame, PreparedPage, Timing, Update},
+    preview_cache::Cache as DiskCache,
 };
 
 actions!(lustrine, [InsertCitation]);
@@ -92,6 +93,8 @@ pub(crate) struct Workspace {
     active_page: WorkspacePage,
     editor_split: Entity<ResizableState>,
     frame: Option<Frame>,
+    /// Whether the live session has delivered a frame; cached frames yield to it.
+    live_frame: bool,
     message: Option<String>,
     source_revision: u64,
     session: u64,
@@ -253,6 +256,7 @@ impl Workspace {
             active_page: WorkspacePage::Editor,
             editor_split: cx.new(|_| ResizableState::default()),
             frame: None,
+            live_frame: false,
             message: None,
             source_revision: 0,
             session: 0,
@@ -374,6 +378,7 @@ impl Workspace {
         }
         self.scroll = VirtualListScrollHandle::new();
         self.source_revision = 0;
+        self.live_frame = false;
         self.message = None;
         self.trusted = false;
         self.trust_pending = false;
@@ -473,11 +478,17 @@ impl Workspace {
     fn start_live_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.session += 1;
         self.message = None;
+        self.live_frame = false;
         let session = self.session;
         let (source, input) = watch::channel(self.source());
         let (locate, locate_rx) = mpsc::channel(4);
         let bundle = self.history.document().latex_project.clone();
         let staged = bundle.clone();
+        let disk = self
+            .projects
+            .data_root()
+            .ok()
+            .map(|root| DiskCache::new(root.join("preview-cache")));
         let (complete, done) = oneshot::channel();
         let (output, mut rx) = mpsc::channel(8);
         let started = thread::Builder::new()
@@ -493,6 +504,7 @@ impl Workspace {
                             output.clone(),
                             Some(locate_rx),
                             staged.as_deref(),
+                            disk.as_ref(),
                         ))
                     });
                 let _ = output.blocking_send(Update::Stopped(result));
@@ -771,27 +783,15 @@ impl Workspace {
     fn receive(&mut self, update: Update, window: &mut Window) {
         match update {
             Update::Frame(frame) => {
-                if self
-                    .frame
-                    .as_ref()
-                    .is_some_and(|shown| shown.revision > frame.revision)
-                {
-                    return;
+                self.live_frame = true;
+                self.apply_frame(frame, window);
+            }
+            Update::CachedFrame(frame) => {
+                // Cached pages are a stopgap: never replace a live frame, and only
+                // show while the document is unchanged since the session started.
+                if !self.live_frame && frame.revision == self.source_revision {
+                    self.apply_frame(frame, window);
                 }
-                if frame.revision == self.source_revision {
-                    self.message = None;
-                    if let Some(flight) = self.flight.borrow_mut().as_mut() {
-                        flight.awaiting_frame = false;
-                    }
-                }
-                if let Some(old) = &self.frame {
-                    let retained: std::collections::HashSet<_> =
-                        frame_images(&frame).map(|image| image.id).collect();
-                    for image in frame_images(old).filter(|image| !retained.contains(&image.id)) {
-                        let _ = window.drop_image(image.clone());
-                    }
-                }
-                self.frame = Some(frame);
             }
             Update::Status { revision, message } if revision == self.source_revision => {
                 self.message = (message != "Starting rtex…").then_some(message);
@@ -804,6 +804,30 @@ impl Workspace {
             }
             _ => {}
         }
+    }
+
+    fn apply_frame(&mut self, frame: Frame, window: &mut Window) {
+        if self
+            .frame
+            .as_ref()
+            .is_some_and(|shown| shown.revision > frame.revision)
+        {
+            return;
+        }
+        if frame.revision == self.source_revision {
+            self.message = None;
+            if let Some(flight) = self.flight.borrow_mut().as_mut() {
+                flight.awaiting_frame = false;
+            }
+        }
+        if let Some(old) = &self.frame {
+            let retained: std::collections::HashSet<_> =
+                frame_images(&frame).map(|image| image.id).collect();
+            for image in frame_images(old).filter(|image| !retained.contains(&image.id)) {
+                let _ = window.drop_image(image.clone());
+            }
+        }
+        self.frame = Some(frame);
     }
 
     fn zoom_to(&mut self, index: usize, cx: &mut Context<Self>) {
